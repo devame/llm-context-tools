@@ -3,14 +3,16 @@
   (:require [clojure.edn :as edn]
             [llm-context.config :as config]
             [llm-context.context :as context]
-            [llm-context.export :as export]
             [llm-context.global.client :as global-client]
             [llm-context.global.git :as git]
             [llm-context.global.lifecycle :as lifecycle]
+            [llm-context.global.merged-query :as merged-query]
+            [llm-context.global.overlay :as overlay]
             [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
             [llm-context.global.semantic-pool :as semantic-pool]
             [llm-context.global.transport :as transport]
+            [llm-context.intent :as intent]
             [llm-context.project :as project]
             [llm-context.query :as query]
             [llm-context.semantic.reconcile :as semantic-reconcile]
@@ -19,7 +21,7 @@
             [llm-context.store :as store])
   (:import [java.io InputStreamReader PrintWriter PushbackReader]
            [java.net SocketException]
-           [java.nio.file Files]
+           [java.nio.file Paths]
            [java.util UUID]
            [java.util.concurrent ArrayBlockingQueue RejectedExecutionException
             ThreadFactory ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit]))
@@ -53,53 +55,148 @@
       (config/load-config proj))
     (config/defaults)))
 
-(defn- resolve-workspace-state [registry pool workspace-root settings {:keys [repo-id force-full? promote-base?]}]
+(defn- resolve-workspace-state
+  [registry pool workspace-root settings {:keys [repo-id force-full? promote-base? overlay-only?]}]
   (let [{:keys [repo-entry repo-info base-handle analysis-result]}
         (repo/resolve-base! registry workspace-root settings
                             {:repo-id-override (or repo-id (get-in settings [:service :repo-id]))
                              :force-full? force-full?
                              :promote-base? promote-base?})
-        delta (git/workspace-delta workspace-root (:base-sha base-handle) settings)]
-    (when-not (or force-full? promote-base?)
+        delta (git/workspace-delta workspace-root (:base-sha base-handle) settings)
+        ov (overlay/ensure-overlay! registry repo-entry base-handle workspace-root settings delta
+                                    {:force-refresh? overlay-only?})]
+    (when-not (or force-full? promote-base? overlay-only?)
       (repo/maybe-schedule-promotion! registry repo-entry workspace-root settings
                                       (:base-sha base-handle) delta))
     {:repo-entry repo-entry
      :repo-info repo-info
      :base-handle base-handle
      :delta delta
+     :overlay ov
      :analysis-result analysis-result
      :meta {:repo-id (:repo-id repo-info)
             :base-sha (:base-sha base-handle)
             :overlay-files (:changed-count delta 0)
-            :source (if (pos? (:changed-count delta 0)) :base+overlay :base)
+            :source (if ov :base+overlay :base)
             :semantic-freshness (repo/semantic-freshness base-handle settings)
             :workspace-root (str (paths/canonical-path workspace-root))}}))
 
-(defn- base-query-value [graph semantic-client settings subcommand args]
+(defn- attach-workspace-files [workspace-root value]
+  (let [ws-path (paths/canonical-path workspace-root)
+        add-path (fn [m]
+                   (if (and (map? m) (string? (:file m)))
+                     (assoc m :workspace-file (str (.normalize (.resolve ws-path ^String (:file m)))))
+                     m))]
+    (cond
+      (vector? value) (mapv add-path value)
+      (and (map? value) (vector? (:results value)))
+      (update value :results #(mapv add-path %))
+      (and (map? value) (vector? (:matches value)))
+      (update value :matches #(mapv add-path %))
+      :else value)))
+
+(defn- advisory-attempt [router term]
+  (if router
+    (try
+      ((resolve 'llm-context.intent.router/classify) router term)
+      (catch Throwable error
+        {:provider :mixedbread-32m :status :failed :detail (.getMessage error)}))
+    {:provider :mixedbread-32m :status :unavailable :reason :router-not-ready}))
+
+(defn- merged-query-value
+  [base-graph overlay semantic-client pool settings subcommand args]
   (let [argument (fn []
                    (or (first args)
                        (throw (ex-info (str "query " subcommand " requires an argument")
                                        {:exit-code 2}))))]
     (case subcommand
-      "stats" (query/stats graph)
-      "find-symbol" (query/find-symbol graph (argument))
+      "stats" (merged-query/stats base-graph overlay)
+      "find-symbol" (merged-query/find-symbol base-graph overlay (argument))
       "search"
       (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms]}
-            (query/parse-search-args args)]
-        (query/search-explain graph semantic-client settings term
-                              {:mode mode
-                               :source-preference source-preference
-                               :intent-rerank? intent-rerank?
-                               :semantic-timeout-ms semantic-timeout-ms}))
-      "callers" (query/callers graph (argument))
-      "callees" (query/callees-command graph args)
-      "trace" (query/trace-command graph settings args)
-      "entry-points" (query/entry-points graph)
-      "effects" (query/effects graph)
-      "unresolved" (query/unresolved-command graph args)
+            (query/parse-search-args args)
+            plan (intent/analyze
+                  term {:seed-mode (if intent-rerank?
+                                     (get-in settings [:context :intent-seed-mode])
+                                     :single)
+                        :default-max-seeds (get-in settings [:context :intent-max-seeds])
+                        :default-candidate-count (get-in settings [:semantic :lateon-code :candidate-count])
+                        :multi-candidate-count (get-in settings [:context :intent-candidate-count])})
+            sem-future (future
+                         (query/semantic-search-attempt
+                          semantic-client settings term
+                          {:mode mode
+                           :semantic-timeout-ms semantic-timeout-ms
+                           :candidate-count (:candidate-count plan)}))
+            ov-sem-future (when (and overlay (not= :fts-only mode))
+                            (when-let [search-ov (requiring-resolve
+                                                  'llm-context.global.overlay-semantic/search-overlay-semantic)]
+                              (future
+                                (try
+                                  (search-ov pool overlay settings term
+                                             {:top-k (:candidate-count plan)
+                                              :timeout-ms semantic-timeout-ms})
+                                  (catch Throwable _ [])))))
+            adv-future (when intent-rerank?
+                         (future (advisory-attempt (semantic-pool/query-router pool) term)))
+            semantic-attempt @sem-future
+            overlay-candidates (if ov-sem-future @ov-sem-future [])
+            advisory (when adv-future @adv-future)]
+        (merged-query/search-explain-with-attempt
+         base-graph overlay settings term semantic-attempt overlay-candidates
+         {:mode mode
+          :source-preference source-preference
+          :intent-rerank? intent-rerank?
+          :intent-advisory advisory
+          :candidate-reranker (semantic-pool/candidate-reranker pool)
+          :seed-mode (when intent-rerank? (get-in settings [:context :intent-seed-mode]))}))
+      "callers" (merged-query/callers base-graph overlay (argument))
+      "callees"
+      (let [source (first args)
+            opts (set (next args))]
+        (when-not source
+          (throw (ex-info "query callees requires an argument" {:exit-code 2})))
+        (when-let [unknown (first (remove #{"--include-external"} opts))]
+          (throw (ex-info (str "Unknown query callees option: " unknown) {:exit-code 2})))
+        (merged-query/callees base-graph overlay source
+                              {:include-external? (contains? opts "--include-external")}))
+      "trace"
+      (let [source (first args)
+            _ (when-not source
+                (throw (ex-info "query trace requires an argument" {:exit-code 2})))
+            opts (loop [rem (next args) res {}]
+                   (if-let [o (first rem)]
+                     (if-let [v (second rem)]
+                       (recur (nnext rem) (assoc res o v))
+                       (throw (ex-info (str o " requires a value") {:exit-code 2})))
+                     res))
+            depth (if-let [d (get opts "--depth")] (parse-long d) (get-in settings [:context :trace-depth] 4))
+            limit (if-let [l (get opts "--limit")] (parse-long l) (get-in settings [:context :trace-limit] 200))]
+        (merged-query/transitive-callees base-graph overlay source {:depth depth :limit limit}))
+      "entry-points" (merged-query/entry-points base-graph overlay)
+      "effects" (merged-query/effects base-graph overlay)
+      "unresolved"
+      (let [opts (loop [rem (seq args) res {}]
+                   (if-let [o (first rem)]
+                     (if-let [v (second rem)]
+                       (recur (nnext rem) (assoc res o v))
+                       (throw (ex-info (str o " requires a value") {:exit-code 2})))
+                     res))]
+        (merged-query/unresolved
+         base-graph overlay
+         (cond-> {}
+           (opts "--file") (assoc :file (opts "--file"))
+           (opts "--platform") (assoc :platform (keyword (opts "--platform")))
+           (opts "--kind") (assoc :kind (keyword "edge.kind" (opts "--kind")))
+           (opts "--classification") (assoc :classification (keyword (opts "--classification"))))))
       ("topics" "registrations" "dispatchers" "subscribers"
        "state-readers" "state-writers")
-      (query/topics-command graph subcommand args)
+      (let [topic (first args)
+            _ (when-not topic
+                (throw (ex-info (str "query " subcommand " requires a topic ID or key") {:exit-code 2})))
+            kind (get query/topic-command-kinds subcommand)]
+        (merged-query/topic-relationships
+         base-graph overlay topic (cond-> {} kind (assoc :edge-kind kind))))
       (throw (ex-info (str "Unknown query: " subcommand) {:exit-code 2})))))
 
 (defn- handle-status [registry pool descriptor started-at request]
@@ -114,7 +211,8 @@
                                        @(:bases repo-entry))
                            overlays (into {}
                                           (map (fn [[ws ov]]
-                                                 [ws (select-keys @(:state ov) [:base-sha :fingerprint :overlay-files :last-used])]))
+                                                 [ws (select-keys @(:state ov)
+                                                                  [:base-sha :fingerprint :overlay-files :last-used])]))
                                           @(:overlays repo-entry))]
                        [repo-id {:repo-info @(:repo-info repo-entry)
                                  :bases (keys bases)
@@ -133,6 +231,40 @@
              :loaded-repos (vec (sort (keys repos)))}
       all? (assoc :repos repos))))
 
+(defn- handle-maintenance [registry pool request]
+  (let [data-dir (:data-dir registry)]
+    (case (:op request)
+      :maintenance-repos
+      (let [list-fn (requiring-resolve 'llm-context.global.maintenance/list-repos)]
+        {:value (list-fn data-dir)})
+
+      :maintenance-gc
+      (let [apply-fn (requiring-resolve 'llm-context.global.maintenance/apply-gc!)
+            plan-fn (requiring-resolve 'llm-context.global.maintenance/gc-plan)
+            opts (:options request)]
+        (if (:dry-run? opts)
+          {:value (plan-fn data-dir opts)}
+          {:value (apply-fn data-dir opts
+                            {:on-evict-base
+                             (fn [repo-id base-sha]
+                               (when-let [repo-entry (get @(:repos registry) repo-id)]
+                                 (when-let [handle (get @(:bases repo-entry) base-sha)]
+                                   (when-let [client (semantic-pool/client-for-base pool handle)]
+                                     (try
+                                       ((requiring-resolve 'llm-context.semantic.next-plaid/delete-index!) client)
+                                       (catch Throwable _)))
+                                   (repo/close-base-handle! repo-entry base-sha))))
+                             :on-evict-overlay
+                             (fn [repo-id ws-root]
+                               (when-let [repo-entry (get @(:repos registry) repo-id)]
+                                 (swap! (:overlays repo-entry) dissoc ws-root)))})}))
+
+      :maintenance-import-local
+      (let [import-fn (requiring-resolve 'llm-context.global.maintenance/import-local!)
+            ws-root (:workspace-root request)
+            settings (load-workspace-config ws-root)]
+        {:value (import-fn data-dir ws-root settings (:repo-id request))}))))
+
 (defn- dispatch [registry pool descriptor started-at request]
   (case (:op request)
     :ping {:value :pong}
@@ -143,6 +275,9 @@
     :service-status {:value (handle-status registry pool descriptor started-at request)}
     :stop {:value :stopping}
 
+    (:maintenance-gc :maintenance-repos :maintenance-import-local)
+    (handle-maintenance registry pool request)
+
     (:query :context :analyze :export :semantic-status :semantic-sync
      :semantic-failures :semantic-dirty :semantic-retry-failed)
     (let [workspace-root (:workspace-root request)
@@ -152,58 +287,108 @@
           op (:op request)
           force-full? (and (= :analyze op) (true? (:full? request)))
           promote-base? (and (= :analyze op) (true? (:promote-base? request)))
+          overlay-only? (and (= :analyze op) (true? (:overlay-only? request)))
           ws-state (resolve-workspace-state
                     registry pool workspace-root settings
                     {:repo-id (:repo-id request)
                      :force-full? force-full?
-                     :promote-base? promote-base?})
+                     :promote-base? promote-base?
+                     :overlay-only? overlay-only?})
           base-handle (:base-handle ws-state)
+          ov (:overlay ws-state)
           sem-client (semantic-pool/client-for-base pool base-handle)
           value
           (case op
             :analyze
-            (or (:analysis-result ws-state)
-                (let [counts (read-consistently base-handle false query/stats)]
-                  {:mode :base-ready
-                   :files (:files counts 0)
-                   :entities (:entities counts 0)
-                   :diagnostics []
-                   :semantic {:enabled? (semantic-reconcile/enabled? settings)}}))
+            (cond
+              overlay-only?
+              (let [counts (read-consistently base-handle false #(merged-query/stats % ov))]
+                {:mode :overlay
+                 :files (:files counts 0)
+                 :changed (get-in ws-state [:delta :changed-count] 0)
+                 :deleted (count (get-in ws-state [:delta :deleted] []))
+                 :entities (count (:entities ov []))
+                 :diagnostics (vec (:diagnostics ov []))
+                 :semantic {:enabled? (semantic-reconcile/enabled? settings)}})
+
+              (:analysis-result ws-state)
+              (:analysis-result ws-state)
+
+              :else
+              (let [counts (read-consistently base-handle false #(merged-query/stats % ov))]
+                {:mode :base-ready
+                 :files (:files counts 0)
+                 :entities (:entities counts 0)
+                 :diagnostics (vec (:diagnostics ov []))
+                 :semantic {:enabled? (semantic-reconcile/enabled? settings)}}))
 
             :query
-            (read-consistently
-             base-handle true
-             #(base-query-value % sem-client settings (:subcommand request) (:args request)))
+            (let [res (read-consistently
+                       base-handle true
+                       #(merged-query-value % ov sem-client pool settings
+                                            (:subcommand request) (:args request)))]
+              (attach-workspace-files workspace-root res))
 
             :context
             (let [options (:options request)
                   packet
                   (if (:intent? options)
                     (let [term (:focus options)
-                          attempt (query/semantic-search-attempt
-                                   sem-client settings term
-                                   {:mode :hybrid
-                                    :semantic-timeout-ms (:semantic-timeout-ms options)
-                                    :candidate-count (get-in settings [:context :intent-candidate-count])})]
+                          plan (intent/analyze
+                                term {:seed-mode (:seed-mode options)
+                                      :max-seeds (:max-seeds options)
+                                      :default-max-seeds (get-in settings [:context :intent-max-seeds])
+                                      :default-candidate-count (get-in settings [:semantic :lateon-code :candidate-count])
+                                      :multi-candidate-count (get-in settings [:context :intent-candidate-count])})
+                          sem-future (future
+                                       (query/semantic-search-attempt
+                                        sem-client settings term
+                                        {:mode :hybrid
+                                         :semantic-timeout-ms (:semantic-timeout-ms options)
+                                         :candidate-count (:candidate-count plan)}))
+                          ov-sem-future (when ov
+                                          (when-let [search-ov (requiring-resolve
+                                                                'llm-context.global.overlay-semantic/search-overlay-semantic)]
+                                            (future
+                                              (try
+                                                (search-ov pool ov settings term
+                                                           {:top-k (:candidate-count plan)
+                                                            :timeout-ms (:semantic-timeout-ms options)})
+                                                (catch Throwable _ [])))))
+                          adv-future (when (:intent-rerank? options)
+                                       (future (advisory-attempt (semantic-pool/query-router pool) term)))
+                          semantic-attempt @sem-future
+                          ov-candidates (if ov-sem-future @ov-sem-future [])
+                          advisory (when adv-future @adv-future)]
                       (read-consistently
                        base-handle true
                        (fn [g]
-                         (let [search (query/search-explain-with-attempt
-                                       g settings term attempt
+                         (let [search (merged-query/search-explain-with-attempt
+                                       g ov settings term semantic-attempt ov-candidates
                                        {:source-preference (:source-preference options)
                                         :intent-rerank? (:intent-rerank? options)
+                                        :intent-advisory advisory
                                         :candidate-reranker (semantic-pool/candidate-reranker pool)
                                         :seed-mode (:seed-mode options)
-                                        :max-seeds (:max-seeds options)})
-                               resolution (context/resolve-intent-focus term search)]
-                           (context/build-from-seeds g options resolution)))))
-                    (read-consistently base-handle true #(context/build % options)))]
+                                        :max-seeds (:max-seeds options)})]
+                           (merged-query/build-context
+                            g ov options
+                            (fn [_] (context/resolve-intent-focus term search)))))))
+                    (read-consistently
+                     base-handle true
+                     (fn [g]
+                       (merged-query/build-context
+                        g ov options
+                        #(merged-query/resolve-symbol-focus
+                          g ov (:focus options)
+                          (max 1 (quot (:max-tokens options 8000) 8)))))))]
               (if (= :markdown (:format options))
                 (context/markdown packet)
                 packet))
 
             :export
-            (read-consistently base-handle true #(export/render % (:format request)))
+            (read-consistently base-handle true
+                               #(merged-query/export-render % ov (:format request)))
 
             :semantic-status
             (read-consistently
@@ -212,6 +397,7 @@
                       % semantic-reconcile/provider (System/currentTimeMillis))
                      :graph-state :ready
                      :service-state :running
+                     :overlay-files (get-in ws-state [:delta :changed-count] 0)
                      :runtime (semantic-pool/sidecar-status pool)))
 
             :semantic-sync
@@ -333,7 +519,26 @@
                                 :pid (lifecycle/current-pid)
                                 :runtime-dir (str runtime-dir)
                                 :data-dir (str data-dir)})
-             requests (request-executor settings)]
+             requests (request-executor settings)
+             gc-interval-ms (long (get-in settings [:global :gc-interval-ms] 3600000))
+             gc-future (future
+                         (while @running
+                           (try
+                             (Thread/sleep (min 60000 gc-interval-ms))
+                             (when @running
+                               (when-let [apply-fn (requiring-resolve 'llm-context.global.maintenance/apply-gc!)]
+                                 (apply-fn data-dir {:overlay-ttl-days (get-in settings [:global :overlay-ttl-days] 7)
+                                                     :keep-bases (get-in settings [:global :keep-bases] 2)}
+                                           {:on-evict-base
+                                            (fn [repo-id base-sha]
+                                              (when-let [repo-entry (get @(:repos registry) repo-id)]
+                                                (repo/close-base-handle! repo-entry base-sha)))
+                                            :on-evict-overlay
+                                            (fn [repo-id ws-root]
+                                              (when-let [repo-entry (get @(:repos registry) repo-id)]
+                                                (swap! (:overlays repo-entry) dissoc ws-root)))})))
+                             (catch InterruptedException _)
+                             (catch Throwable _))))]
          (try
            (lifecycle/write-descriptor! runtime-dir descriptor)
            (.addShutdownHook (Runtime/getRuntime) shutdown-hook)
@@ -359,6 +564,8 @@
                  (when @running (throw error)))))
            0
            (finally
+             (reset! running false)
+             (future-cancel gc-future)
              (.shutdown requests)
              (when-not (.awaitTermination requests 10 TimeUnit/SECONDS)
                (.shutdownNow requests))
