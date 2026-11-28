@@ -501,7 +501,7 @@
                         (assoc-in [:context :candidate-reranker :enabled] false)))
          _ (paths/ensure-dir-0700! runtime-dir)
          _ (paths/ensure-dir-0700! data-dir)
-         probe (global-client/probe (assoc opts :runtime-dir runtime-dir))
+         probe (global-client/probe (assoc opts :runtime-dir (str runtime-dir)))
          _ (when (= :ready (:status probe))
              (throw (ex-info "Global llm-context daemon is already running"
                              {:exit-code 2 :type :global-service/already-owned})))

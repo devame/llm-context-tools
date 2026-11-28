@@ -20,7 +20,7 @@
    :edge.kind/protocol-implements 1.25
    :edge.kind/implements 1.25
    :edge.kind/imports 2.0
-   :edge.kind/contains 0.25})
+   :edge.kind/contains 1.5})
 
 (def default-edge-kinds (set (keys edge-costs)))
 
@@ -40,14 +40,16 @@
 (defn- node-neighbor [step current-id]
   (if (= current-id (:from step)) (:to step) (:from step)))
 
+(defn- container-kind? [kind]
+  (contains? #{:symbol.kind/namespace :symbol.kind/module} kind))
+
 (defn- expandable-step?
   [catalog current-id step]
-  ;; Containment may find a namespace owner, but a namespace is never expanded
-  ;; through every member it contains.
+  ;; Containment may find a namespace/module owner, but a container is never
+  ;; expanded downward through every member it contains.
   (not (and (= :edge.kind/contains (:kind step))
             (= current-id (:from step))
-            (= :symbol.kind/namespace
-               (:kind (get catalog current-id))))))
+            (container-kind? (:kind (get catalog current-id))))))
 
 (defn- queue-comparator []
   (reify Comparator
@@ -137,10 +139,29 @@
                                :path (conj (:path entry) path-step)})))
                     (recur selected)))))))))))
 
-(defn- packet-for
-  [focus focus-resolution max-tokens traversal n db]
-  (let [selected (vec (take n (:order traversal)))
-        selected-ids (set (map :id selected))
+(def ^:private max-inline-container-members 12)
+(def ^:private max-tail-pack-candidates 64)
+(def ^:private min-tail-pack-headroom 40)
+
+(defn- compact-containers
+  [containers seed-ids selected-ids]
+  (mapv (fn [{:keys [id members] :as container}]
+          (let [total (count members)]
+            (if (or (contains? seed-ids id)
+                    (<= total max-inline-container-members))
+              container
+              (let [kept (filterv #(contains? selected-ids (:id %)) members)
+                    omitted (- total (count kept))]
+                (assoc container
+                       :members kept
+                       :total-members total
+                       :omitted-members omitted)))))
+        containers))
+
+(defn- packet-for-entries
+  [focus focus-resolution max-tokens traversal selected db]
+  (let [selected-ids (set (map :id selected))
+        seed-ids (set (map :id (:selected focus-resolution)))
         selected-symbols (filter #(str/starts-with? (:id %) "symbol:")
                                  selected)
         selected-topics (filter #(str/starts-with? (:id %) "topic:")
@@ -159,7 +180,9 @@
         aggregates
         (->> (graph-read/aggregates-for-symbols db symbol-ids)
              vals (apply concat) (sort-by :id) vec)
-        containers (graph-read/containers-for-symbols db symbol-ids)
+        containers (compact-containers
+                    (graph-read/containers-for-symbols db symbol-ids)
+                    seed-ids selected-ids)
         packet
         {:packet/version 4
          :focus focus
@@ -194,23 +217,63 @@
                        (graph-read/reference-summary db symbol-ids)}
          :truncation
          {:graph? (:graph-truncated? traversal)
-          :token-budget? (< n (count (:order traversal)))}}]
+          :token-budget? (< (count selected) (count (:order traversal)))}}]
     (-> packet
         (assoc :truncated? (boolean
                             (some true? (vals (:truncation packet)))))
         (assoc-in [:budget :estimated-tokens] (estimate-tokens packet)))))
 
+(defn- entry-connected?
+  [selected-ids {:keys [id path]}]
+  (every? (fn [{:keys [from to]}]
+            (and (or (= from id) (contains? selected-ids from))
+                 (or (= to id) (contains? selected-ids to))))
+          path))
+
 (defn- largest-fitting-prefix
-  [focus focus-resolution max-tokens traversal db]
-  (loop [low 1 high (count (:order traversal)) best nil]
+  [focus focus-resolution max-tokens traversal order db]
+  (loop [low 1 high (count order) best nil]
     (if (> low high)
       best
       (let [middle (quot (+ low high) 2)
-            packet (packet-for focus focus-resolution max-tokens
-                               traversal middle db)]
+            packet (packet-for-entries focus focus-resolution max-tokens
+                                       traversal (subvec order 0 middle) db)]
         (if (<= (get-in packet [:budget :estimated-tokens]) max-tokens)
-          (recur (inc middle) high middle)
+          (recur (inc middle) high {:count middle :packet packet})
           (recur low (dec middle) best))))))
+
+(defn- select-fitting-packet
+  "Pack the longest fitting traversal prefix, then skip oversized candidates so
+  smaller connected neighbors still use remaining token headroom."
+  [focus focus-resolution max-tokens traversal db]
+  (let [order (vec (:order traversal))]
+    (when-let [{best-k :count best-packet :packet}
+               (largest-fitting-prefix focus focus-resolution max-tokens
+                                       traversal order db)]
+      (if (= best-k (count order))
+        best-packet
+        (loop [remaining (seq (take max-tail-pack-candidates
+                                    (subvec order (inc best-k))))
+               accepted (subvec order 0 best-k)
+               selected-ids (set (map :id accepted))
+               best-packet best-packet]
+          (let [headroom (- (long max-tokens)
+                            (long (get-in best-packet [:budget :estimated-tokens])))]
+            (if (or (empty? remaining) (< headroom min-tail-pack-headroom))
+              best-packet
+              (let [entry (first remaining)]
+                (if-not (entry-connected? selected-ids entry)
+                  (recur (next remaining) accepted selected-ids best-packet)
+                  (let [next-accepted (conj accepted entry)
+                        candidate (packet-for-entries
+                                   focus focus-resolution max-tokens
+                                   traversal next-accepted db)]
+                    (if (<= (get-in candidate [:budget :estimated-tokens]) max-tokens)
+                      (recur (next remaining)
+                             next-accepted
+                             (conj selected-ids (:id entry))
+                             candidate)
+                      (recur (next remaining) accepted selected-ids best-packet))))))))))))
 
 (defn- focus-candidate [rank matched-by symbol]
   {:id (:id symbol)
@@ -323,19 +386,18 @@
     (let [traversal
           (traverse db seeds {:depth depth :max-nodes max-nodes
                               :directions (set directions)
-                              :edge-kinds (set edge-kinds)})
-          best-count (largest-fitting-prefix
-                      focus focus-resolution max-tokens traversal db)]
-      (if best-count
-        (packet-for focus focus-resolution max-tokens traversal best-count db)
-        (let [minimum (packet-for focus focus-resolution Long/MAX_VALUE
-                                  traversal 1 db)
-              tokens (get-in minimum [:budget :estimated-tokens])]
-          (throw
-           (ex-info
-            (str "Context token budget is too small; minimum is approximately "
-                 tokens)
-            {:exit-code 2 :minimum-tokens tokens})))))))
+                              :edge-kinds (set edge-kinds)})]
+      (or (select-fitting-packet
+           focus focus-resolution max-tokens traversal db)
+          (let [minimum (packet-for-entries
+                         focus focus-resolution Long/MAX_VALUE
+                         traversal (subvec (vec (:order traversal)) 0 1) db)
+                tokens (get-in minimum [:budget :estimated-tokens])]
+            (throw
+             (ex-info
+              (str "Context token budget is too small; minimum is approximately "
+                   tokens)
+              {:exit-code 2 :minimum-tokens tokens})))))))
 
 (defn build
   [graph {:keys [focus max-tokens] :as options
@@ -470,19 +532,22 @@
          (str "## Containers\n\n"
               (str/join
                "\n"
-               (for [{:keys [id name kind completeness members]}
+               (for [{:keys [id name kind completeness members omitted-members]}
                      (:containers packet)]
                  (str "- `" name "` — " (clojure.core/name kind)
                       ", " (clojure.core/name completeness)
                       " (`" id "`)"
-                      (when (seq members)
+                      (when (or (seq members) (pos? (long (or omitted-members 0))))
                         (str "\n  - Contains: "
                              (str/join
                               ", "
-                              (map (fn [{:keys [qualified-name kind]}]
-                                     (str "`" qualified-name "` ["
-                                          (clojure.core/name kind) "]"))
-                                   members)))))))
+                              (concat
+                               (map (fn [{:keys [qualified-name kind]}]
+                                      (str "`" qualified-name "` ["
+                                           (clojure.core/name kind) "]"))
+                                    members)
+                               (when (pos? (long (or omitted-members 0)))
+                                 [(str "… (+" omitted-members " other members)")]))))))))
               "\n\n"))
        (when (seq (get-in packet [:focus-resolution :inventory]))
          (str "## Structurally qualified inventory\n\n"

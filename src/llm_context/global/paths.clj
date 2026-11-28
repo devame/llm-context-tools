@@ -9,8 +9,8 @@
   (.startsWith (.toLowerCase (System/getProperty "os.name" "")) "windows"))
 
 (defn- non-blank [value]
-  (when (and (string? value) (not (str/blank? value)))
-    (str/trim value)))
+  (when (and (some? value) (not (str/blank? (str value))))
+    (str/trim (str value))))
 
 (defn- normalize-path ^Path [value]
   (.normalize (.toAbsolutePath (Paths/get (str value) (make-array String 0)))))

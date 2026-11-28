@@ -15,7 +15,7 @@
             [llm-context.store :as store])
   (:import [java.nio.file Files LinkOption Path]))
 
-(def overlay-version 1)
+(def overlay-version 2)
 
 (defn- read-workspace-input [^Path root relative-path]
   (let [full (.normalize (.resolve root ^String relative-path))
@@ -143,11 +143,12 @@
                          base-db (vec tombstone-file-ids))
                     [])
         file-langs (frequencies
-                    (when (seq file-eids)
-                      (d/q '[:find [?lang ...]
-                             :in $ [?f ...]
-                             :where [?f :file/language ?lang]]
-                           base-db file-eids)))
+                    (map second
+                         (when (seq file-eids)
+                           (d/q '[:find ?f ?lang
+                                  :in $ [?f ...]
+                                  :where [?f :file/language ?lang]]
+                                base-db file-eids))))
         sym-rows (if (seq file-eids)
                    (d/q '[:find ?s ?sid ?kind
                           :in $ [?f ...]

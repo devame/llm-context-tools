@@ -610,3 +610,58 @@
       (finally
         (try (global-client/stop! {:runtime-dir (str rt)}) (catch Throwable _))
         (delete-tree! tmp)))))
+
+(deftest overlay-stats-languages-and-files-stay-consistent
+  (let [tmp (temp-dir "llm-context-e2e-stats-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [bare (.resolve tmp "origin.git")
+            seed (.resolve tmp "seed")
+            c1 (.resolve tmp "c1")]
+        (Files/createDirectories bare (make-array FileAttribute 0))
+        (git! bare "init" "--bare" "-b" "main")
+        (git! tmp "clone" (str bare) (str seed))
+        (configure-git-user! seed)
+        (Files/createDirectories (.resolve seed "src/app") (make-array FileAttribute 0))
+        (spit (str (.resolve seed "src/app/a.cljc")) "(ns app.a)\n(defn fa [x] x)\n")
+        (spit (str (.resolve seed "src/app/b.cljc")) "(ns app.b)\n(defn fb [x] x)\n")
+        (spit (str (.resolve seed "src/app/c.clj")) "(ns app.c)\n(defn fc [x] x)\n")
+        (git! seed "add" ".")
+        (git! seed "commit" "-m" "initial")
+        (git! seed "push" "-u" "origin" "main")
+        (git! tmp "clone" (str bare) (str c1))
+        (configure-git-user! c1)
+
+        (with-test-daemon rt dd {}
+          (fn [_]
+            (let [base-stats (req (str rt) c1 {:op :query :subcommand "stats" :args []})]
+              (is (= :base (get-in base-stats [:meta :source])))
+              (is (= 3 (get-in base-stats [:value :files])))
+              (is (= {:language/clojure 1 :language/clojure-common 2}
+                     (get-in base-stats [:value :languages]))))
+
+            ;; Modify both .cljc files: counts must NOT double-count :language/clojure-common
+            (spit (str (.resolve c1 "src/app/a.cljc")) "(ns app.a)\n(defn fa [x] (inc x))\n")
+            (spit (str (.resolve c1 "src/app/b.cljc")) "(ns app.b)\n(defn fb [x] (dec x))\n")
+            (let [mod-stats (req (str rt) c1 {:op :query :subcommand "stats" :args []})]
+              (is (= :base+overlay (get-in mod-stats [:meta :source])))
+              (is (= 2 (get-in mod-stats [:meta :overlay-files])))
+              (is (= 3 (get-in mod-stats [:value :files])))
+              (is (= {:language/clojure 1 :language/clojure-common 2}
+                     (get-in mod-stats [:value :languages])))
+              (is (= (get-in mod-stats [:value :files])
+                     (reduce + 0 (vals (get-in mod-stats [:value :languages]))))))
+
+            ;; Delete one .cljc file and add one .janet file: old language decrements, no zeros
+            (Files/delete (.resolve c1 "src/app/b.cljc"))
+            (spit (str (.resolve c1 "src/app/d.janet")) "(defn fd [x] (+ x 1))\n")
+            (let [del-add-stats (req (str rt) c1 {:op :query :subcommand "stats" :args []})]
+              (is (= :base+overlay (get-in del-add-stats [:meta :source])))
+              (is (= 3 (get-in del-add-stats [:value :files])))
+              (is (= {:language/clojure 1 :language/clojure-common 1 :language/janet 1}
+                     (get-in del-add-stats [:value :languages])))
+              (is (= (get-in del-add-stats [:value :files])
+                     (reduce + 0 (vals (get-in del-add-stats [:value :languages])))))))))
+      (finally
+        (delete-tree! tmp)))))
