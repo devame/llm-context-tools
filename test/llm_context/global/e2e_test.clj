@@ -2,6 +2,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [datalevin.core :as d]
             [llm-context.config :as config]
             [llm-context.global.client :as global-client]
             [llm-context.global.git :as git]
@@ -14,10 +15,14 @@
             [llm-context.intent.reranker :as candidate-reranker]
             [llm-context.intent.router :as intent-router]
             [llm-context.project :as project]
-            [llm-context.semantic.index :as semantic-index])
-  (:import [java.io File]
+            [llm-context.semantic.document :as semantic-document]
+            [llm-context.semantic.index :as semantic-index]
+            [llm-context.semantic.state :as semantic-state]
+            [llm-context.store :as store])
+  (:import [java.io Closeable File]
            [java.lang ProcessHandle]
-           [java.nio.file Files FileVisitOption LinkOption Path Paths]))
+           [java.nio.file Files FileVisitOption LinkOption Path Paths]
+           [java.nio.file.attribute FileAttribute FileTime]))
 
 (defn- delete-tree! [^Path dir]
   (when (Files/exists dir (make-array LinkOption 0))
@@ -395,17 +400,96 @@
           (let [fresh-dd (.resolve tmp "dd-import")
                 local-ws (.resolve tmp "repo/ws-c")
                 proj (project/context (str local-ws))
-                settings (config/defaults)]
+                settings (config/defaults)
+                sem-index-dir (.resolve (.resolve local-ws ".llm-context/semantic/next-plaid")
+                                        "llm-context-v4")
+                router-index-dir (.resolve (.resolve local-ws ".llm-context/query-router/next-plaid")
+                                           "llm-context-query-shapes-v1")
+                chunk-meta (.resolve sem-index-dir "0.metadata.json")
+                expected-mtime-ms 1700000000000]
             ((requiring-resolve 'llm-context.analysis.full/analyze!) proj settings nil)
             (is (Files/isRegularFile (.resolve (:db-dir proj) "data.mdb")
                                      (make-array LinkOption 0)))
-            (let [imported (maintenance/import-local! fresh-dd (str local-ws) settings nil)]
+            ;; Seed 100% semantic coverage plus a stale :degraded watermark and local NextPlaid files.
+            (with-open [local-g (store/open proj settings)]
+              (store/reset-semantic-state! local-g)
+              (let [db (store/database local-g)
+                    rows (d/q '[:find ?sid ?fid
+                                :where
+                                [?s :symbol/id ?sid]
+                                [?s :symbol/indexable? true]
+                                [?s :symbol/file ?f]
+                                [?f :file/id ?fid]]
+                              db)
+                    now (System/currentTimeMillis)]
+                (doseq [[sid fid] rows]
+                  (semantic-state/put-indexed!
+                   local-g
+                   {:provider :lateon-code
+                    :symbol-id sid
+                    :file-id fid
+                    :document-hash "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    :model-revision (get-in settings [:semantic :lateon-code :model-revision])
+                    :document-version (get-in settings [:semantic :lateon-code :document-version] 4)
+                    :chunk-count 1
+                    :updated-at now}))
+                (semantic-state/record-watermark!
+                 local-g
+                 {:provider :lateon-code
+                  :state :degraded
+                  :last-error "/mnt/c: Input/output error"
+                  :last-error-at 1000
+                  :index-generation "gen-import-test-1"
+                  :graph-revision (semantic-document/graph-revision (store/database local-g))})))
+            (Files/createDirectories sem-index-dir (make-array FileAttribute 0))
+            (spit (str (.resolve sem-index-dir "metadata.json")) "{\"num_documents\":3}\n")
+            (spit (str (.resolve sem-index-dir "metadata.db")) "sqlite-main")
+            (spit (str (.resolve sem-index-dir "metadata.db-wal")) "sqlite-wal-bytes")
+            (spit (str chunk-meta) "[{\"llm_symbol_id\":\"test\"}]\n")
+            (Files/setLastModifiedTime chunk-meta (FileTime/fromMillis expected-mtime-ms))
+            (Files/createDirectories router-index-dir (make-array FileAttribute 0))
+            (spit (str (.resolve router-index-dir "metadata.json")) "{\"num_documents\":3}\n")
+
+            (let [imported (maintenance/import-local! fresh-dd (str local-ws) settings nil)
+                  target-db-dir (paths/base-db-dir fresh-dd (:repo-id imported) (:base-sha imported))
+                  target-sem-dir (.resolve (paths/shared-semantic-index-dir fresh-dd)
+                                           (:semantic-index-name imported))
+                  target-router-dir (.resolve (paths/shared-router-index-dir fresh-dd)
+                                              "llm-context-query-shapes-v1")
+                  copied-chunk-meta (.resolve target-sem-dir "0.metadata.json")]
               (is (true? (:verified? imported)))
-              (is (Files/isRegularFile
-                   (.resolve (paths/base-db-dir fresh-dd (:repo-id imported)
-                                                (:base-sha imported))
-                             "data.mdb")
-                   (make-array LinkOption 0)))
+              (is (true? (:semantic-imported? imported)))
+              (is (true? (:router-imported? imported)))
+              (is (true? (:watermark-reset? imported)))
+              (is (Files/isRegularFile (.resolve target-db-dir "data.mdb")
+                                       (make-array LinkOption 0)))
+              (is (Files/isRegularFile (.resolve target-sem-dir "metadata.db")
+                                       (make-array LinkOption 0)))
+              (is (Files/isRegularFile (.resolve target-sem-dir "metadata.db-wal")
+                                       (make-array LinkOption 0)))
+              (is (Files/isRegularFile copied-chunk-meta (make-array LinkOption 0)))
+              (is (= expected-mtime-ms
+                     (.toMillis (Files/getLastModifiedTime copied-chunk-meta
+                                                            (make-array LinkOption 0)))))
+              (is (Files/isRegularFile (.resolve target-router-dir "metadata.json")
+                                       (make-array LinkOption 0)))
+              (with-open [global-g (store/open
+                                    (repo/base-project-context fresh-dd (:repo-id imported)
+                                                               (:base-sha imported) local-ws nil)
+                                    (repo/base-config fresh-dd (:repo-id imported)
+                                                      (:base-sha imported) settings))]
+                (let [meta (store/graph-metadata global-g)
+                      wm (semantic-state/watermark global-g :lateon-code)]
+                  (is (= (:semantic-index-name imported)
+                         (:llm-context/semantic-index-name meta)))
+                  (is (not= "llm-context-v4" (:llm-context/semantic-index-name meta)))
+                  (is (= :idle (:semantic.watermark/state wm)))
+                  (is (= "gen-import-test-1" (:semantic.watermark/index-generation wm)))
+                  (is (nil? (:semantic.watermark/last-error wm)))
+                  (is (nil? (:semantic.watermark/last-error-at wm)))))
+              ;; Local .llm-context/ artifacts remain intact as rollback backup
+              (is (Files/isRegularFile (.resolve sem-index-dir "metadata.db-wal")
+                                       (make-array LinkOption 0)))
               ;; Attempting second import rejects cleanly
               (is (thrown-with-msg? clojure.lang.ExceptionInfo
                                     #"already exists"

@@ -264,8 +264,12 @@
       :maintenance-import-local
       (let [import-fn (requiring-resolve 'llm-context.global.maintenance/import-local!)
             ws-root (:workspace-root request)
-            settings (load-workspace-config ws-root)]
-        {:value (import-fn data-dir ws-root settings (:repo-id request))}))))
+            settings (load-workspace-config ws-root)
+            res (import-fn data-dir ws-root settings (:repo-id request))
+            sidecar-running? (= :ready (:status (semantic-pool/sidecar-status pool)))]
+        {:value (cond-> res
+                  (and (:semantic-imported? res) sidecar-running?)
+                  (assoc :restart-recommended? true))}))))
 
 (defn- dispatch [registry pool descriptor started-at request]
   (case (:op request)

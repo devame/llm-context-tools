@@ -213,19 +213,10 @@
           (let [local-graph (store/open ws-proj local-settings)]
             (try
               (store/assert-query-compatible! local-graph)
-              (paths/ensure-dir-0700! (paths/base-dir data-dir repo-id base-sha))
-              (store/compact-copy! local-graph target-db)
-              (repo/write-edn-atomic!
-               (paths/base-semantic-meta-path data-dir repo-id base-sha)
-               {:status :ready
-                :repo-id repo-id
-                :base-sha base-sha
-                :imported-from (str local-db)
-                :index-name (paths/base-index-name
-                             repo-id base-sha
-                             (get-in settings [:semantic :lateon-code :document-version] 4))
-                :created-at (System/currentTimeMillis)})
-              (let [meta-path (paths/repo-meta-path data-dir repo-id)
+              (let [imported (repo/import-local-snapshot!
+                              data-dir repo-id base-sha ws-proj
+                              local-settings settings local-graph)
+                    meta-path (paths/repo-meta-path data-dir repo-id)
                     existing (or (repo/read-edn-safe meta-path) {})
                     shas (vec (distinct (conj (or (:base-shas existing) []) base-sha)))]
                 (repo/write-edn-atomic!
@@ -234,11 +225,7 @@
                         (select-keys repo-info [:repo-id :source :canonical-name
                                                 :remote-name :remote-url])
                         {:base-shas shas
-                         :updated-at (System/currentTimeMillis)})))
-              {:repo-id repo-id
-               :base-sha base-sha
-               :source-path (str local-db)
-               :target-path (str target-db)
-               :verified? true}
+                         :updated-at (System/currentTimeMillis)}))
+                imported)
               (finally
                 (.close ^Closeable local-graph)))))))))
