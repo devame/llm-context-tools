@@ -456,8 +456,13 @@
                      :candidate-count 0 :cache-hits 0 :cache-misses 0
                      :latency-ms 0
                      :reordered? false})
+         minimum-margin (get-in config [:context :query-router :minimum-margin])
+         advisory-shape (when (= :auto (:requested-seed-mode plan))
+                          (intent/confident-advisory-shape
+                           intent-advisory minimum-margin))
          qualification-plan
-         (assoc plan :advisory-shape (:suggested-shape intent-advisory))
+         (cond-> plan
+           advisory-shape (assoc :advisory-shape advisory-shape))
          qualified (if intent-rerank?
                      (intent/qualify term (:results reranked)
                                      qualification-plan)
@@ -470,8 +475,7 @@
             plan (:results qualified)
             {:advisory (or intent-advisory
                            {:provider :none :status :not-requested})
-             :minimum-advisory-margin
-             (get-in config [:context :query-router :minimum-margin])
+             :minimum-advisory-margin minimum-margin
              :exact-relationship-count
              (exact-relationship-count graph (:results qualified))})
            plan)]

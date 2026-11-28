@@ -110,9 +110,288 @@
        "  stats                Show graph statistics\n"
        "  entry-points         Show inferred entry points\n"
        "  side-effects         Show classified side effects\n"
-       "  doctor               Check runtime capabilities\n"
-       "  setup                Check GPU/CUDA prerequisites and offer safe fixes\n"
-       "  version              Print the application version\n"))
+        "  doctor               Check runtime capabilities\n"
+        "  setup                Check GPU/CUDA prerequisites and offer safe fixes\n"
+        "  version              Print the application version\n\n"
+        "Run 'llm-context <command> --help' or 'llm-context help <command> [subcommand]' for command options.\n"))
+
+(def ^:private query-subcommand-help
+  (let [topic-help
+        (fn [subcommand]
+          (str "Usage: llm-context query " subcommand " <topic-id-or-key> [--limit N] [--format edn|compact]\n\n"
+               "Inspect exact graph relationships for a typed event, subscription, or state topic.\n\n"
+               "Options:\n"
+               "  --limit N         Maximum relationships to display\n"
+               "  --format FORMAT   Output format: edn (default) or compact\n"))]
+    {"stats"
+     (str "Usage: llm-context query stats [--format edn|compact]\n\n"
+          "Show repository graph entity, language, symbol-kind, edge, and reference counts.\n\n"
+          "Options:\n"
+          "  --format FORMAT   Output format: edn (default) or compact\n")
+     "find-symbol"
+     (str "Usage: llm-context query find-symbol <term> [--limit N] [--format edn|compact]\n\n"
+          "Find symbols by exact name, substring, or full-text relevance.\n"
+          "Returns edit-distance suggestions when no direct match exists.\n\n"
+          "Options:\n"
+          "  --limit N         Maximum matches (or suggestions) to display\n"
+          "  --format FORMAT   Output format: edn (default) or compact\n")
+     "search"
+     (str "Usage: llm-context query search <query> [options]\n\n"
+          "Search symbols using hybrid (LateOn semantic + Datalevin FTS), FTS-only,\n"
+          "or LateOn-only retrieval.\n\n"
+          "Options:\n"
+          "  --mode MODE                    hybrid (default), fts-only, or lateon-only\n"
+          "  --source-preference PREF       none (default), auto, production, or test\n"
+          "  --intent-rerank                Enable learned reranking and structural qualification\n"
+          "  --semantic-timeout-ms N        Override semantic query timeout in milliseconds\n"
+          "  --limit N                      Maximum results to display\n"
+          "  --format FORMAT                Output format: edn (default) or compact\n"
+          "  --explain                      Include retrieval telemetry and query plan\n\n"
+          "Examples:\n"
+          "  llm-context query search \"backward GOTO loop\" --source-preference production --format compact --limit 5\n"
+          "  llm-context query search \"authentication\" --mode fts-only --explain\n")
+     "callers"
+     (str "Usage: llm-context query callers <symbol-id> [--limit N] [--format edn|compact]\n\n"
+          "List exact callers of a symbol.\n\n"
+          "Options:\n"
+          "  --limit N         Maximum callers to display\n"
+          "  --format FORMAT   Output format: edn (default) or compact\n")
+     "callees"
+     (str "Usage: llm-context query callees <symbol-id> [--include-external] [--limit N] [--format edn|compact]\n\n"
+          "List exact callees (and optionally external references) of a symbol.\n\n"
+          "Options:\n"
+          "  --include-external  Include unresolved external library targets\n"
+          "  --limit N           Maximum callees to display\n"
+          "  --format FORMAT     Output format: edn (default) or compact\n")
+     "trace"
+     (str "Usage: llm-context query trace <symbol-id> [--depth N] [--limit N] [--format edn|compact]\n\n"
+          "Breadth-first trace over exact call edges starting from <symbol-id>.\n\n"
+          "Options:\n"
+          "  --depth N         Maximum call depth (default: configured trace-depth, usually 4)\n"
+          "  --limit N         Maximum reached symbols (default: configured trace-limit, usually 200)\n"
+          "  --format FORMAT   Output format: edn (default) or compact\n")
+     "entry-points"
+     (str "Usage: llm-context query entry-points [--limit N] [--format edn|compact]\n\n"
+          "Show inferred entry-point functions and methods (zero incoming call edges).\n\n"
+          "Options:\n"
+          "  --limit N         Maximum entry points to display\n"
+          "  --format FORMAT   Output format: edn (default) or compact\n")
+     "effects"
+     (str "Usage: llm-context query effects [--limit N] [--format edn|compact]\n\n"
+          "Show statically classified side effects across analyzed symbols.\n\n"
+          "Options:\n"
+          "  --limit N         Maximum side effects to display\n"
+          "  --format FORMAT   Output format: edn (default) or compact\n")
+     "unresolved"
+     (str "Usage: llm-context query unresolved [options]\n\n"
+          "Inspect external, dynamic, ambiguous, and unresolved references.\n\n"
+          "Options:\n"
+          "  --file PATH              Filter by repository-relative file path\n"
+          "  --platform LANG          Filter by platform (clj, cljs, janet)\n"
+          "  --kind KIND              Filter by reference edge kind\n"
+          "  --classification CLASS   Filter by unresolved, ambiguous, dynamic, or external\n"
+          "  --limit N                Maximum references to display\n"
+          "  --format FORMAT          Output format: edn (default) or compact\n")
+     "topics" (topic-help "topics")
+     "registrations" (topic-help "registrations")
+     "dispatchers" (topic-help "dispatchers")
+     "subscribers" (topic-help "subscribers")
+     "state-readers" (topic-help "state-readers")
+     "state-writers" (topic-help "state-writers")}))
+
+(def ^:private command-help-specs
+  {"query"
+   {:text
+    (str "Usage: llm-context query <subcommand> [arguments] [--limit N] [--format edn|compact]\n\n"
+         "Query the semantic code graph.\n\n"
+         "Subcommands:\n"
+         "  stats                         Show graph entity and language counts (default)\n"
+         "  find-symbol <term>            Find symbols by exact name, substring, or FTS\n"
+         "  search <query>                Hybrid (LateOn + FTS) or single-channel search\n"
+         "  callers <symbol-id>           List exact callers of a symbol\n"
+         "  callees <symbol-id>           List exact callees (optional --include-external)\n"
+         "  trace <symbol-id>             Breadth-first transitive call trace\n"
+         "  entry-points                  List functions/methods with no incoming calls\n"
+         "  effects                       List statically classified side effects\n"
+         "  unresolved                    List external, dynamic, ambiguous, unresolved refs\n"
+         "  topics <id-or-key>            List all relationships for a topic\n"
+         "  registrations|dispatchers|subscribers|state-readers|state-writers <topic>\n\n"
+         "Display options (all query subcommands):\n"
+         "  --limit N                     Maximum results to display\n"
+         "  --format FORMAT               Output format: edn (default) or compact\n\n"
+         "Run 'llm-context query <subcommand> --help' for subcommand options.\n")
+    :subcommands query-subcommand-help}
+
+   "context"
+   {:text
+    (str "Usage:\n"
+         "  llm-context context <symbol-or-id> [options]\n"
+         "  llm-context context --intent \"<natural-language query>\" [options]\n\n"
+         "Build a token-bounded context packet using exact call, macro, protocol,\n"
+         "and event/state topic graph traversal.\n\n"
+         "Options:\n"
+         "  --intent                    Resolve seeds from natural-language intent retrieval\n"
+         "  --max-tokens N              Token budget (default: configured default-max-tokens, usually 8000)\n"
+         "  --depth N                   Max graph traversal depth (default: configured trace-depth, usually 4)\n"
+         "  --format FORMAT             markdown (default) or edn\n"
+         "  --source-preference PREF    auto (default for intent), production, test, or none\n"
+         "  --seed-mode MODE            auto (default), single, or multi\n"
+         "  --max-seeds N               Max seed symbols for multi-root plans (default: 4)\n"
+         "  --semantic-timeout-ms N     Override semantic query timeout in milliseconds\n"
+         "  --direction DIR             outgoing, incoming, or both (default: both)\n"
+         "  --edge-kind KIND            Restrict traversal to given edge kinds (repeatable)\n\n"
+         "Examples:\n"
+         "  llm-context context authenticate --depth 3 --max-tokens 4000\n"
+         "  llm-context context --intent \"where are jump limits enforced?\" --source-preference production --max-tokens 1200\n")}
+
+   "analyze"
+   {:text
+    (str "Usage: llm-context analyze [options]\n\n"
+         "Discover, analyze, and persist canonical project graph facts and queue\n"
+         "semantic indexing work.\n\n"
+         "Options:\n"
+         "  --promote-base   Build or advance the shared global base snapshot for HEAD\n"
+         "  --overlay-only   Refresh only the calling workspace's delta overlay\n"
+         "  --full           Rebuild the active snapshot from scratch\n"
+         "  --check          Validate sources without opening or modifying any graph DB\n"
+         "  --no-service     Run local analysis one-shot without starting a daemon\n")}
+
+   "semantic"
+   {:text
+    (str "Usage: llm-context semantic <subcommand> [options]\n\n"
+         "Inspect or synchronize LateOn semantic indexing.\n\n"
+         "Subcommands:\n"
+         "  status [--watch] [--interval-ms N] [--verbose]  Show indexing status (default)\n"
+         "  sync [--wait] [--timeout-ms N]                  Trigger or wait for sync\n"
+         "  failures                                        List failed indexing jobs\n"
+         "  dirty                                           List dirty pending files\n"
+         "  retry --failed [--wait]                         Requeue failed indexing jobs\n")
+    :subcommands
+    {"status" "Usage: llm-context semantic status [--watch] [--interval-ms N] [--verbose]\n\nShow LateOn semantic indexing status, coverage, and accelerator health.\n"
+     "sync" "Usage: llm-context semantic sync [--wait] [--timeout-ms N]\n\nMark indexing work ready and optionally block until pending/dirty counts hit 0.\n"
+     "failures" "Usage: llm-context semantic failures\n\nList terminal failed LateOn semantic indexing jobs.\n"
+     "dirty" "Usage: llm-context semantic dirty\n\nList dirty files awaiting semantic reconciliation.\n"
+     "retry" "Usage: llm-context semantic retry --failed [--wait]\n\nRequeue failed LateOn semantic indexing jobs.\n"}}
+
+   "maintenance"
+   {:text
+    (str "Usage: llm-context maintenance <subcommand> [options]\n\n"
+         "Inspect local or global storage, run GC, create compact copies, or import local graphs.\n\n"
+         "Subcommands:\n"
+         "  status                                     Inspect local/project storage usage (default)\n"
+         "  compact-copy [--output PATH]               Create a verified compact local DB copy\n"
+         "  cleanup --older-than-days N [--apply]      Plan or apply local artifact cleanup\n"
+         "  repos                                      List registered global repository stores\n"
+         "  gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]  Garbage-collect global overlays/bases\n"
+         "  import-local [PATH]                        Import local .llm-context/ DB & indexes into global store\n")
+    :subcommands
+    {"status" "Usage: llm-context maintenance status\n\nInventory project-owned graph, semantic index, staging, recovery, and log storage.\n"
+     "compact-copy" "Usage: llm-context maintenance compact-copy [--output PATH]\n\nCreate a provider-native compact graph copy without modifying the live DB.\n"
+     "cleanup" "Usage: llm-context maintenance cleanup --older-than-days N [--apply]\n\nDry-run by default; pass --apply to delete eligible old recovery/staging archives.\n"
+     "repos" "Usage: llm-context maintenance repos\n\nList repositories, base snapshots, and overlays in the global store.\n"
+     "gc" "Usage: llm-context maintenance gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]\n\nPrune stale global workspace overlays and old base snapshots.\n"
+     "import-local" "Usage: llm-context maintenance import-local [PATH]\n\nLosslessly import a workspace's local .llm-context/ graph and semantic indexes into the global store.\n"}}
+
+   "service"
+   {:text
+    (str "Usage: llm-context service <subcommand> [options]\n\n"
+         "Manage the global multi-worktree daemon or local project service.\n\n"
+         "Subcommands:\n"
+         "  start                          Start the daemon (default mode: global unless --local)\n"
+         "  stop                           Stop the daemon\n"
+         "  restart                        Restart the daemon\n"
+         "  status [--all]                 Show service and sidecar status (--all shows all global repos)\n"
+         "  foreground [--systemd-socket]  Run the daemon in the foreground\n"
+         "  supervisor --format <type>     Generate systemd|launchd|windows service definition\n"
+         "  install-systemd [--enable] [--executable PATH]  Install user systemd socket + service units\n"
+         "  uninstall-systemd              Remove installed user systemd units\n")
+    :subcommands
+    {"start" "Usage: llm-context service start\n\nStart the global daemon (or local service with --local).\n"
+     "stop" "Usage: llm-context service stop\n\nStop the running global daemon (or local service with --local).\n"
+     "restart" "Usage: llm-context service restart\n\nStop and restart the running daemon.\n"
+     "status" "Usage: llm-context service status [--all]\n\nInspect daemon PID, socket, sidecar readiness, and loaded repositories.\n"
+     "foreground" "Usage: llm-context service foreground [--systemd-socket]\n\nRun the daemon in the foreground (supports systemd socket activation).\n"
+     "supervisor" "Usage: llm-context service supervisor --format systemd|launchd|windows [--executable PATH] [--output PATH]\n\nRender a host supervisor unit file.\n"
+     "install-systemd" "Usage: llm-context service install-systemd [--enable] [--executable PATH]\n\nInstall ~/.config/systemd/user/llm-context.{socket,service}.\n"
+     "uninstall-systemd" "Usage: llm-context service uninstall-systemd\n\nDisable and remove user systemd units for llm-context.\n"}}
+
+   "models"
+   {:text
+    (str "Usage: llm-context models install|status [options]\n\n"
+         "Install or inspect verified retrieval and routing model packages.\n\n"
+         "Subcommands:\n"
+         "  install [--cache PATH] [--manifest PATH] [--manifest-sha256 HASH] [--roles ROLES] [--source-root ROLE=PATH]\n"
+         "  status [--registry PATH]\n")}
+
+   "export"
+   {:text
+    (str "Usage: llm-context export [--format edn|json|jsonl|markdown] [--output PATH|-]\n\n"
+         "Export canonical graph entities or a Markdown summary.\n")}
+
+   "summary"
+   {:text
+    (str "Usage: llm-context summary [--output PATH|-]\n\n"
+         "Export a human-readable Markdown summary of the repository graph.\n")}
+
+   "init"
+   {:text
+    (str "Usage: llm-context init [--yes]\n\n"
+         "Confirm the canonical project root and write llm-context.edn.\n")}
+
+   "integrate"
+   {:text
+    (str "Usage: llm-context integrate <claude|codex|generic> [--force]\n\n"
+         "Install agent guidance templates into the repository.\n")}
+
+   "doctor"
+   {:text
+    (str "Usage: llm-context doctor\n\n"
+         "Check JVM, native parser, GPU/CUDA, and model package runtime health.\n")}
+
+   "setup"
+   {:text
+    (str "Usage: llm-context setup [--install-cudnn] [--yes]\n\n"
+         "Check GPU/CUDA prerequisites and offer safe fixes.\n")}
+
+   "stats"
+   {:text
+    (str "Usage: llm-context stats [--format edn|compact]\n\n"
+         "Alias for 'llm-context query stats'.\n")}
+
+   "entry-points"
+   {:text
+    (str "Usage: llm-context entry-points [--limit N] [--format edn|compact]\n\n"
+         "Alias for 'llm-context query entry-points'.\n")}
+
+   "side-effects"
+   {:text
+    (str "Usage: llm-context side-effects [--limit N] [--format edn|compact]\n\n"
+         "Alias for 'llm-context query effects'.\n")}
+
+   "version"
+   {:text "Usage: llm-context version\n\nPrint the llm-context version.\n"}
+
+   "help"
+   {:text "Usage: llm-context help [<command> [subcommand]]\n\nShow top-level or command-specific help.\n"}})
+
+(defn command-usage
+  "Return top-level or per-command/subcommand help text."
+  [args]
+  (let [cmd (first (remove #(str/starts-with? % "-") args))]
+    (if-not cmd
+      (usage)
+      (let [spec (get command-help-specs cmd)]
+        (when-not spec
+          (throw (ex-info (str "Unknown command: " cmd)
+                          {:exit-code 2 :command cmd})))
+        (let [candidate-sub (second args)
+              subcmd (when (and candidate-sub (not (str/starts-with? candidate-sub "-")))
+                       candidate-sub)]
+          (if (and subcmd (:subcommands spec))
+            (or (get (:subcommands spec) subcmd)
+                (throw (ex-info (str "Unknown " cmd " subcommand: " subcmd)
+                                {:exit-code 2 :command cmd :subcommand subcmd})))
+            (:text spec)))))))
 
 (defn parse-args
   "Parse global options without interpreting command-specific arguments."
@@ -144,19 +423,27 @@
         (recur (next remaining) (assoc parsed :quiet? true))
 
         (#{"-h" "--help"} arg)
-        (recur (next remaining) (assoc parsed :command "help"))
+        (recur (next remaining) (assoc parsed :help? true))
 
         (nil? (:command parsed))
         (recur (next remaining) (assoc parsed :command arg))
 
         :else
         (recur (next remaining) (update parsed :args conj arg)))
-      (update parsed :command #(or % "help")))))
+      (if (:help? parsed)
+        (let [command (:command parsed)
+              help-args (if (and command (not= "help" command))
+                          (into [command] (:args parsed))
+                          (:args parsed))]
+          (-> parsed
+              (dissoc :help?)
+              (assoc :command "help" :args help-args)))
+        (update parsed :command #(or % "help"))))))
 
 (defmulti execute (fn [_context command _args] command))
 
-(defmethod execute "help" [_ _ _]
-  (print (usage))
+(defmethod execute "help" [_ _ args]
+  (print (command-usage args))
   0)
 
 (defmethod execute "version" [_ _ _]
@@ -589,60 +876,274 @@
     ((resolve-fn 'llm-context.query/topics-command) graph subcommand args)
     (throw (ex-info (str "Unknown query: " subcommand) {:exit-code 2}))))
 
+(defn- extract-query-display-options
+  "Strip CLI display options (--format, --limit) from query subcommand arguments
+  without changing the underlying service/local query argument contracts."
+  [subcommand args]
+  (loop [remaining (seq args)
+         forwarded []
+         format :edn
+         limit nil]
+    (if-let [arg (first remaining)]
+      (cond
+        (= "--format" arg)
+        (let [value (second remaining)]
+          (when-not (contains? #{"edn" "compact"} value)
+            (throw (ex-info "query --format requires edn or compact"
+                            {:exit-code 2 :format value})))
+          (recur (nnext remaining) forwarded (keyword value) limit))
+
+        (and (= "--limit" arg) (not= "trace" subcommand))
+        (let [value (second remaining)
+              parsed (some-> value parse-long)]
+          (when-not (pos-int? parsed)
+            (throw (ex-info "query --limit requires a positive integer"
+                            {:exit-code 2 :limit value})))
+          (recur (nnext remaining) forwarded format parsed))
+
+        :else
+        (recur (next remaining) (conj forwarded arg) format limit))
+      (do
+        (when (and limit (= "stats" subcommand))
+          (throw (ex-info "query stats does not accept --limit" {:exit-code 2})))
+        {:args forwarded :format format :limit limit}))))
+
+(defn- limit-query-value
+  [subcommand value limit]
+  (cond
+    (= "search" subcommand)
+    (let [results (vec (:results value))
+          total (count results)]
+      {:value (if limit (assoc value :results (vec (take limit results))) value)
+       :total-count total})
+
+    (and (= "find-symbol" subcommand) (map? value))
+    (let [suggestions (vec (:suggestions value))
+          total (count suggestions)]
+      {:value (if limit
+                (assoc value :suggestions (vec (take limit suggestions)))
+                value)
+       :total-count total})
+
+    (= "trace" subcommand)
+    {:value value :total-count (count (:results value))}
+
+    (sequential? value)
+    (let [items (vec value)
+          total (count items)]
+      {:value (if limit (vec (take limit items)) items)
+       :total-count total})
+
+    :else
+    {:value value :total-count nil}))
+
+(defn- compact-tag [kind platform]
+  (str/join "/" (keep #(some-> % clojure.core/name) [kind platform])))
+
+(defn- print-compact-symbol-lines! [items total-count {:keys [with-search-meta?]}]
+  (if (empty? items)
+    (println "No matches.")
+    (do
+      (doseq [[idx item] (map-indexed vector items)]
+        (let [label (or (:qualified-name item) (:name item) (:id item))
+              loc (str (:file item "?") (when (:line item) (str ":" (:line item))))
+              tag (compact-tag (:kind item) (:platform item))
+              channels (when (and with-search-meta? (seq (:matched-by item)))
+                         (str/join "+" (sort (map clojure.core/name (:matched-by item)))))
+              role (when with-search-meta? (some-> (:source-role item) clojure.core/name))
+              meta-parts (vec (keep identity [channels role]))]
+          (println
+           (format "%d. %s  %s  [%s]  %s%s"
+                   (inc idx) label loc tag (:id item)
+                   (if (seq meta-parts)
+                     (str "  (" (str/join ", " meta-parts) ")")
+                     "")))))
+      (when (and total-count (< (count items) total-count))
+        (println (format "# showing %d of %d results" (count items) total-count))))))
+
+(defn- print-compact-query!
+  [subcommand value {:keys [explain? total-count]}]
+  (case subcommand
+    "search"
+    (let [results (:results value)
+          retrieval (:retrieval value)]
+      (when explain?
+        (println
+         (format "# search: %s status=%s latency=%dms shown=%d/%d source-pref=%s%s"
+                 (name (or (:mode retrieval) :hybrid))
+                 (name (or (:status retrieval) :unknown))
+                 (long (or (:latency-ms retrieval) 0))
+                 (count results)
+                 (long (or total-count (count results)))
+                 (name (or (:resolved-source-preference retrieval) :none))
+                 (if-let [qp (:query-plan retrieval)]
+                   (format " plan=%s/%s (%s)"
+                           (name (or (:shape qp) :unknown))
+                           (name (or (:seed-mode qp) :single))
+                           (name (or (:reason qp) :unknown)))
+                   ""))))
+      (print-compact-symbol-lines! results (when-not explain? total-count)
+                                   {:with-search-meta? true}))
+
+    "find-symbol"
+    (if (map? value)
+      (do
+        (println "No matches.")
+        (when-let [suggestions (seq (:suggestions value))]
+          (println "Suggestions:")
+          (doseq [{:keys [id qualified-name platform edit-distance]} suggestions]
+            (println (format "  %s  [%s]  %s  (distance %d)"
+                             qualified-name
+                             (or (some-> platform clojure.core/name) "unknown")
+                             id
+                             (long (or edit-distance 0)))))
+          (when (and total-count (< (count suggestions) total-count))
+            (println (format "# showing %d of %d suggestions"
+                             (count suggestions) total-count)))))
+      (print-compact-symbol-lines! value total-count {:with-search-meta? false}))
+
+    "stats"
+    (do
+      (println (format "files=%d symbols=%d edges=%d references=%d topics=%d effects=%d aggregates=%d"
+                       (long (:files value 0))
+                       (long (:symbols value 0))
+                       (long (:edges value 0))
+                       (long (:references value 0))
+                       (long (:topics value 0))
+                       (long (:effects value 0))
+                       (long (:aggregates value 0))))
+      (when-let [langs (seq (:languages value))]
+        (println (str "languages: "
+                      (str/join ", "
+                                (map (fn [[k v]] (str (clojure.core/name k) "=" v))
+                                     (sort-by (comp clojure.core/name key) langs)))))))
+
+    "trace"
+    (do
+      (println (format "# trace: %s depth=%d limit=%d results=%d%s"
+                       (:source value)
+                       (long (:depth value 0))
+                       (long (:limit value 0))
+                       (count (:results value))
+                       (if (:truncated? value) " (truncated)" "")))
+      (if (empty? (:results value))
+        (println "No results.")
+        (doseq [{:keys [id name depth]} (:results value)]
+          (println (format "  depth %d: %s  %s" (long depth) name id)))))
+
+    (let [items (vec (or value []))]
+      (if (empty? items)
+        (println "No results.")
+        (do
+          (doseq [item items]
+            (case subcommand
+              "callers"
+              (println (format "%s  %s:%s  [%s]  %s  (%s)"
+                               (:name item)
+                               (:file item "?")
+                               (or (:line item) 1)
+                               (or (some-> (:platform item) clojure.core/name) "unknown")
+                               (:id item)
+                               (or (some-> (:evidence item) clojure.core/name) "exact")))
+
+              "callees"
+              (if (= :external (:classification item))
+                (println (format "%s  line:%s  [%s/external]  (%s)"
+                                 (:target item)
+                                 (or (:line item) 1)
+                                 (or (some-> (:kind item) clojure.core/name) "ref")
+                                 (or (some-> (:evidence item) clojure.core/name) "external")))
+                (println (format "%s  line:%s  [%s]  %s  (%s)"
+                                 (:name item)
+                                 (or (:line item) 1)
+                                 (compact-tag (:kind item) (:platform item))
+                                 (:id item)
+                                 (or (some-> (:evidence item) clojure.core/name) "exact"))))
+
+              "entry-points"
+              (println (format "%s  %s:%s  [%s]  %s"
+                               (or (:qualified-name item) (:name item) (:id item))
+                               (:file item "?")
+                               (or (:line item) 1)
+                               (compact-tag (:kind item) (:platform item))
+                               (:id item)))
+
+              "effects"
+              (println (format "[%s]  %s  %s:%s  %s  %s"
+                               (or (some-> (:kind item) clojure.core/name) "effect")
+                               (or (:symbol item) (:symbol-id item))
+                               (:file item "?")
+                               (or (:line item) 1)
+                               (:symbol-id item)
+                               (or (:detail item) "")))
+
+              "unresolved"
+              (println (format "[%s]  %s  %s  %s:%s  %s"
+                               (compact-tag (:classification item) (:kind item))
+                               (:target item)
+                               (or (:from item) (:from-id item))
+                               (:file item "?")
+                               (or (:line item) 1)
+                               (:from-id item)))
+
+              (println (format "[%s]  %s  %s  %s:%s  %s  (%s)"
+                               (or (some-> (:relationship item) clojure.core/name) "topic")
+                               (:key item)
+                               (or (:symbol item) (:symbol-id item))
+                               (:file item "?")
+                               (or (:line item) 1)
+                               (:symbol-id item)
+                               (:topic-id item)))))
+          (when (and total-count (< (count items) total-count))
+            (println (format "# showing %d of %d results" (count items) total-count))))))))
+
 (defmethod execute "query" [context _ args]
   (let [subcommand (or (first args) "stats")
-        command-args (vec (next args))
+        {:keys [args format limit]} (extract-query-display-options
+                                     subcommand (vec (next args)))
         settings (config/load-config context)
-        mode (effective-mode context settings)]
-    (if (= :global mode)
-      (let [resp (global-response context {:op :query :subcommand subcommand
-                                           :args command-args})
-            value (response-value resp)]
-        (if (= "search" subcommand)
-          (let [explain? (some #{"--explain"} command-args)
-                retrieval (:retrieval value)]
-            (when (and (not explain?)
-                       (contains? #{:timeout :unavailable :error}
-                                  (:status retrieval)))
-              (binding [*out* *err*]
-                (println
-                 (str "warning: semantic retrieval "
-                      (name (:status retrieval))
-                      "; returning Datalevin FTS results"
-                      (when-let [detail (:error retrieval)]
-                        (str " (" detail ")"))))))
-            (pprint/pprint (if explain?
-                             (cond-> value
-                               (:meta resp) (assoc :global (:meta resp)))
-                             (:results value))))
-          (let [out (if (and (= "stats" subcommand) (map? value) (:meta resp))
-                      (assoc value :global (:meta resp))
-                      value)]
-            (pprint/pprint out)))
-        0)
-      (let [remote (remote-value context {:op :query :subcommand subcommand
-                                          :args command-args})
-            value
-            (if-not (= unavailable remote)
-              remote
-              (with-compatible-graph context settings
-                #(execute-query % nil settings subcommand command-args)))]
-        (if (= "search" subcommand)
-          (let [explain? (some #{"--explain"} command-args)
-                retrieval (:retrieval value)]
-            (when (and (not explain?)
-                       (contains? #{:timeout :unavailable :error}
-                                  (:status retrieval)))
-              (binding [*out* *err*]
-                (println
-                 (str "warning: semantic retrieval "
-                      (name (:status retrieval))
-                      "; returning Datalevin FTS results"
-                      (when-let [detail (:error retrieval)]
-                        (str " (" detail ")"))))))
-            (pprint/pprint (if explain? value (:results value))))
-          (pprint/pprint value))
-        0))))
+        mode (effective-mode context settings)
+        [value global-meta]
+        (if (= :global mode)
+          (let [resp (global-response context {:op :query :subcommand subcommand
+                                               :args args})]
+            [(response-value resp) (:meta resp)])
+          (let [remote (remote-value context {:op :query :subcommand subcommand
+                                              :args args})
+                v (if-not (= unavailable remote)
+                    remote
+                    (with-compatible-graph context settings
+                      #(execute-query % nil settings subcommand args)))]
+            [v nil]))
+        {:keys [value total-count]} (limit-query-value subcommand value limit)]
+    (if (= "search" subcommand)
+      (let [explain? (boolean (some #{"--explain"} args))
+            retrieval (:retrieval value)]
+        (when (and (not explain?)
+                   (contains? #{:timeout :unavailable :error}
+                              (:status retrieval)))
+          (binding [*out* *err*]
+            (println
+             (str "warning: semantic retrieval "
+                  (name (:status retrieval))
+                  "; returning Datalevin FTS results"
+                  (when-let [detail (:error retrieval)]
+                    (str " (" detail ")"))))))
+        (if (= :compact format)
+          (print-compact-query! subcommand value
+                                {:explain? explain? :total-count total-count})
+          (pprint/pprint (if explain?
+                           (cond-> value
+                             global-meta (assoc :global global-meta))
+                           (:results value)))))
+      (let [out (if (and (= "stats" subcommand) (map? value) global-meta)
+                  (assoc value :global global-meta)
+                  value)]
+        (if (= :compact format)
+          (print-compact-query! subcommand out
+                                {:explain? false :total-count total-count})
+          (pprint/pprint out))))
+    0))
 
 (defn- local-semantic-status [context settings]
   (let [progress (analysis-progress/read-state context)]
@@ -999,14 +1500,14 @@
                       {:exit-code 2})))
     0))
 
-(defmethod execute "stats" [context _ _]
-  (execute context "query" ["stats"]))
+(defmethod execute "stats" [context _ args]
+  (execute context "query" (into ["stats"] args)))
 
-(defmethod execute "entry-points" [context _ _]
-  (execute context "query" ["entry-points"]))
+(defmethod execute "entry-points" [context _ args]
+  (execute context "query" (into ["entry-points"] args)))
 
-(defmethod execute "side-effects" [context _ _]
-  (execute context "query" ["effects"]))
+(defmethod execute "side-effects" [context _ args]
+  (execute context "query" (into ["effects"] args)))
 
 (defn- parse-context-args [args defaults]
   (loop [remaining (seq args) result defaults]

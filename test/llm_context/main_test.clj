@@ -631,3 +631,137 @@
     (is (zero? (cli/execute context "init" ["--yes"])))
     (is (Files/exists (:config-file context)
                       (make-array java.nio.file.LinkOption 0)))))
+
+(deftest per-command-and-subcommand-help-output
+  (is (= {:project "." :quiet? false :command "help" :args ["query"]}
+         (cli/parse-args ["query" "--help"])))
+  (is (= {:project "." :quiet? false :command "help" :args ["query" "search"]}
+         (cli/parse-args ["query" "search" "--help"])))
+  (is (= {:project "/tmp/repo" :quiet? false :command "help" :args ["context"]}
+         (cli/parse-args ["-C" "/tmp/repo" "context" "-h"])))
+  (with-redefs [project/context (fn [_]
+                                  (throw (ex-info "help must not inspect project" {})))]
+    (let [query-help (with-out-str (is (zero? (main/run ["query" "--help"]))))
+          search-help (with-out-str (is (zero? (main/run ["query" "search" "--help"]))))
+          search-via-help (with-out-str (is (zero? (main/run ["help" "query" "search"]))))
+          context-help (with-out-str (is (zero? (main/run ["context" "--help"]))))]
+      (is (str/includes? query-help "Subcommands:"))
+      (is (str/includes? query-help "--limit"))
+      (is (str/includes? query-help "--format"))
+      (is (str/includes? search-help "--source-preference"))
+      (is (str/includes? search-help "--mode"))
+      (is (= search-help search-via-help))
+      (is (str/includes? context-help "--intent"))
+      (is (str/includes? context-help "--max-tokens"))
+      (is (str/includes? context-help "--source-preference"))
+      (is (not (str/includes? search-help "install-systemd")))))
+  (is (= 2 (main/run ["help" "unknown-command"]))))
+
+(deftest query-compact-format-and-limit-options
+  (let [root (Files/createTempDirectory
+              "llm-context-query-compact-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
+        sent (atom [])
+        search-resp {:results [{:id "symbol:1"
+                                :qualified-name "app.core/fn-1"
+                                :file "src/app/core.clj" :line 10
+                                :kind :symbol.kind/function :platform :clj
+                                :matched-by #{:lateon :fts}
+                                :source-role :production}
+                               {:id "symbol:2"
+                                :qualified-name "app.core/fn-2"
+                                :file "src/app/core.clj" :line 20
+                                :kind :symbol.kind/function :platform :clj
+                                :matched-by #{:lateon}
+                                :source-role :production}
+                               {:id "symbol:3"
+                                :qualified-name "app.core/fn-3"
+                                :file "src/app/core.clj" :line 30
+                                :kind :symbol.kind/function :platform :clj
+                                :matched-by #{:fts}
+                                :source-role :production}]
+                     :retrieval {:mode :hybrid :status :ok :latency-ms 15
+                                 :resolved-source-preference :production
+                                 :query-plan {:shape :adaptive :seed-mode :multi
+                                              :reason :shape-neutral-retrieval}}}]
+    (with-redefs [service-client/request
+                  (fn [_ payload]
+                    (swap! sent conj payload)
+                    (case (:subcommand payload)
+                      "search" {:ok true :value search-resp}
+                      "find-symbol" (if (= ["missing"] (:args payload))
+                                      {:ok true
+                                       :value {:matches []
+                                               :suggestions [{:id "symbol:1"
+                                                              :qualified-name "app.core/fn-1"
+                                                              :platform :clj
+                                                              :edit-distance 2}]}}
+                                      {:ok true :value (:results search-resp)})
+                      "callers" {:ok true
+                                 :value [{:id "symbol:1" :name "app.core/fn-1"
+                                          :file "src/app/core.clj" :line 12
+                                          :platform :clj :evidence :clj-kondo-var-usage}]}
+                      "callees" {:ok true
+                                 :value [{:id "symbol:2" :name "app.core/fn-2"
+                                          :line 14 :platform :clj
+                                          :kind :edge.kind/calls :evidence :exact}
+                                         {:target "clojure.core/inc"
+                                          :line 15 :kind :edge.kind/calls
+                                          :classification :external :evidence :ref}]}
+                      "trace" {:ok true
+                               :value {:source "symbol:1" :depth 2 :limit 1
+                                       :truncated? true
+                                       :results [{:id "symbol:2"
+                                                  :name "app.core/fn-2" :depth 1}]}}
+                      "stats" {:ok true
+                               :value {:files 3 :symbols 10 :edges 5 :references 2
+                                       :topics 0 :effects 1 :aggregates 0
+                                       :languages {:language/clojure 3}}}))]
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["search" "loop" "--source-preference" "production"
+                                           "--format" "compact" "--limit" "2"]))))]
+        (is (= ["loop" "--source-preference" "production"] (:args (last @sent))))
+        (is (str/includes? out "1. app.core/fn-1  src/app/core.clj:10  [function/clj]  symbol:1  (fts+lateon, production)"))
+        (is (str/includes? out "2. app.core/fn-2  src/app/core.clj:20  [function/clj]  symbol:2  (lateon, production)"))
+        (is (not (str/includes? out "app.core/fn-3")))
+        (is (str/includes? out "# showing 2 of 3 results")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["search" "loop" "--explain"
+                                           "--format" "compact" "--limit" "1"]))))]
+        (is (str/includes? out "# search: hybrid status=ok latency=15ms shown=1/3 source-pref=production"))
+        (is (str/includes? out "1. app.core/fn-1")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["find-symbol" "missing" "--format" "compact"]))))]
+        (is (str/includes? out "No matches."))
+        (is (str/includes? out "Suggestions:"))
+        (is (str/includes? out "app.core/fn-1  [clj]  symbol:1  (distance 2)")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["callers" "symbol:2" "--format" "compact"]))))]
+        (is (str/includes? out "app.core/fn-1  src/app/core.clj:12  [clj]  symbol:1")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["callees" "symbol:1" "--include-external" "--format" "compact"]))))]
+        (is (str/includes? out "app.core/fn-2  line:14  [calls/clj]  symbol:2"))
+        (is (str/includes? out "clojure.core/inc  line:15  [calls/external]")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["trace" "symbol:1" "--limit" "1" "--format" "compact"]))))]
+        (is (= ["symbol:1" "--limit" "1"] (:args (last @sent))))
+        (is (str/includes? out "# trace: symbol:1 depth=2 limit=1 results=1 (truncated)"))
+        (is (str/includes? out "depth 1: app.core/fn-2  symbol:2")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query" ["stats" "--format" "compact"]))))]
+        (is (str/includes? out "files=3 symbols=10 edges=5"))
+        (is (str/includes? out "languages: clojure=3"))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"edn or compact"
+                          (cli/execute context "query" ["stats" "--format" "json"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive integer"
+                          (cli/execute context "query" ["find-symbol" "x" "--limit" "0"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not accept --limit"
+                          (cli/execute context "query" ["stats" "--limit" "5"])))))

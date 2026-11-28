@@ -565,7 +565,12 @@
                    (learned-reranker/safely-rerank candidate-reranker term (:results preferred))
                    {:results (:results preferred) :provider :none :status :not-requested
                     :candidate-count 0 :cache-hits 0 :cache-misses 0 :latency-ms 0 :reordered? false})
-        qplan (assoc plan :advisory-shape (:suggested-shape intent-advisory))
+        minimum-margin (get-in config [:context :query-router :minimum-margin])
+        advisory-shape (when (= :auto (:requested-seed-mode plan))
+                         (intent/confident-advisory-shape
+                          intent-advisory minimum-margin))
+        qplan (cond-> plan
+                advisory-shape (assoc :advisory-shape advisory-shape))
         qualified (if intent-rerank?
                     (intent/qualify term (:results reranked) qplan)
                     {:results (:results reranked) :provider :none :status :not-requested :reordered? false})
@@ -573,7 +578,7 @@
                         (intent/resolve-plan
                          plan (:results qualified)
                          {:advisory (or intent-advisory {:provider :none :status :not-requested})
-                          :minimum-advisory-margin (get-in config [:context :query-router :minimum-margin])
+                          :minimum-advisory-margin minimum-margin
                           :exact-relationship-count (exact-relationship-count-merged merged-graph (:results qualified))})
                         plan)]
     (assoc response

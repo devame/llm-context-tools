@@ -94,6 +94,15 @@
   (contains? #{:complete-static :complete-resolved}
              (:completeness aggregate)))
 
+(defn confident-advisory-shape
+  "Return the advisory shape only when the router is :available and its
+  margin meets or exceeds minimum-advisory-margin."
+  [advisory minimum-advisory-margin]
+  (when (and (= :available (:status advisory))
+             (>= (double (or (:margin advisory) 0.0))
+                 (double (or minimum-advisory-margin 0.0))))
+    (:suggested-shape advisory)))
+
 (defn resolve-plan
   "Resolve an evidence plan from an explicit override or an advisory model
   prior plus retrieved structure. The advisory result never changes the
@@ -103,9 +112,7 @@
   (let [minimum-margin (double (or minimum-advisory-margin 0.0))
         margin (double (or (:margin advisory) 0.0))
         confident? (>= margin minimum-margin)
-        raw-suggestion (when (= :available (:status advisory))
-                         (:suggested-shape advisory))
-        suggestion (when confident? raw-suggestion)
+        suggestion (confident-advisory-shape advisory minimum-margin)
         relevant-count (count (filter relevance-qualified? candidates))
         qualified-count (count (filter materially-qualified? candidates))
         relationship-count (long (or exact-relationship-count 0))
@@ -114,7 +121,8 @@
         set-evidence? (or (pos? complete-aggregate-count)
                           (>= qualified-count 2))
         set-required? (or (= :set (:shape plan))
-                          (= :set raw-suggestion))
+                          (and (= :auto (:requested-seed-mode plan))
+                               (= :set suggestion)))
         answerability
         (cond
           (and set-required? set-evidence?)

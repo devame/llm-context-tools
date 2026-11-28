@@ -490,3 +490,128 @@
         (is (= 1.0 (:path-cost (get jby-id "symbol:jcallee"))))
         (is (>= (count (:relationships jpacket)) 2))
         (is (not-any? #(re-find #"jsibling-" (:id %)) (:symbols jpacket)))))))
+
+(deftest intent-tight-budget-compacts-large-aggregates-and-resolution
+  (let [root (Files/createTempDirectory
+              "llm-context-intent-tight-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:limits.clj"
+              :file/path "src/limits.clj" :file/language :language/clojure
+              :file/content-hash (ids/content-hash "limits")
+              :file/size 100 :file/modified-at 1}
+        focus {:entity/type :entity.type/symbol
+               :symbol/id "symbol:focus"
+               :symbol/name "enforce-limit"
+               :symbol/qualified-name "limits/enforce-limit"
+               :symbol/kind :symbol.kind/function
+               :symbol/file (:file/id file)
+               :symbol/platform :clj :symbol/analyzer :test
+               :symbol/scope :scope/top-level :symbol/role :role/definition
+               :symbol/indexable? true
+               :symbol/signature "[limit]"
+               :symbol/doc "Enforces backward jump loop limits cleanly."
+               :source/start-line 1 :source/start-column 1
+               :source/end-line 5 :source/end-column 1}
+        callee {:entity/type :entity.type/symbol
+                :symbol/id "symbol:helper"
+                :symbol/name "check-bounds"
+                :symbol/qualified-name "limits/check-bounds"
+                :symbol/kind :symbol.kind/function
+                :symbol/file (:file/id file)
+                :symbol/platform :clj :symbol/analyzer :test
+                :symbol/scope :scope/top-level :symbol/role :role/definition
+                :symbol/indexable? true
+                :source/start-line 10 :source/start-column 1
+                :source/end-line 12 :source/end-column 1}
+        edge {:entity/type :entity.type/edge :edge/id "edge:call"
+              :edge/kind :edge.kind/calls
+              :edge/from "symbol:focus" :edge/to "symbol:helper"
+              :edge/target-text "check-bounds"
+              :edge/resolution :resolution/exact :edge/confidence 1.0
+              :edge/evidence :test-exact
+              :source/start-line 2 :source/start-column 1}
+        long-val (apply str (repeat 25 "very-long-literal-token-"))
+        agg {:entity/type :entity.type/aggregate
+             :aggregate/id "aggregate:huge"
+             :aggregate/name "huge-keys"
+             :aggregate/kind :aggregate.kind/literal-vector
+             :aggregate/owner "symbol:focus"
+             :aggregate/file (:file/id file)
+             :aggregate/completeness :complete-static
+             :aggregate/member-count 20
+             :aggregate/member-kind :string
+             :aggregate/analyzer :test
+             :source/start-line 1 :source/start-column 1
+             :source/end-line 5 :source/end-column 1}
+        members (mapv (fn [idx]
+                        {:entity/type :entity.type/membership
+                         :membership/id (str "membership:m-" idx)
+                         :membership/aggregate "aggregate:huge"
+                         :membership/value (str "item-" idx "-" long-val)
+                         :membership/value-kind :string
+                         :membership/ordinal idx
+                         :membership/evidence :literal
+                         :source/start-line 2 :source/start-column 2})
+                      (range 20))
+        raw-members (mapv #(hash-map :value (:membership/value %)) members)
+        search-results
+        (into [{:id "symbol:focus" :name "enforce-limit"
+                :qualified-name "limits/enforce-limit" :file "src/limits.clj"
+                :matched-by #{:lateon :fts} :score 0.03 :source-role :production
+                :fused-rank 1 :final-rank 1 :learned-score 0.94
+                :intent-score 3.0 :relevance-qualified? true
+                :structurally-qualified? true
+                :structural-reasons [:canonical-definition]
+                :intent-qualified? true
+                :aggregates [{:id "aggregate:huge" :name "huge-keys"
+                              :kind :aggregate.kind/literal-vector
+                              :completeness :complete-static
+                              :member-count 20 :member-kind :string
+                              :members raw-members}]}]
+              (map (fn [i]
+                     {:id "symbol:helper" :name (str "alt-" i)
+                      :qualified-name (str "limits/alt-" i)
+                      :file "src/limits.clj"
+                      :matched-by #{:lateon} :score 0.01 :source-role :production
+                      :aggregates [{:id (str "agg-" i) :name (str "alt-agg-" i)
+                                    :members raw-members}]})
+                   (range 4)))
+        retrieval {:status :ok :mode :hybrid :latency-ms 40
+                   :effective-timeout-ms 1500
+                   :requested-source-preference :production
+                   :resolved-source-preference :production
+                   :source-preference-reason :explicit-preference
+                   :reranker {:provider :mixedbread :status :shadow :latency-ms 12
+                              :candidate-count 5 :cache-hits 1 :cache-misses 4}
+                   :query-plan {:shape :adaptive :seed-mode :multi :max-seeds 4
+                                :planning-authority :shape-neutral-fallback
+                                :reason :advisory-below-margin
+                                :evidence-status :structural-evidence
+                                :seed-selection-authority :structural
+                                :structural-support {:qualified-candidates 1
+                                                     :exact-relationships 0
+                                                     :complete-aggregates 1}
+                                :answerability {:status :unknown
+                                                :reason :no-enforced-requirement}}}
+        resolution (context/resolve-intent-focus
+                    "where are backward jump limits enforced"
+                    {:results search-results :retrieval retrieval})]
+    (is (nil? (get-in resolution [:selected 0 :aggregates 0 :members])))
+    (is (nil? (get-in resolution [:alternatives 0 :aggregates 0 :members])))
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file (into [focus callee edge agg] members))
+      (let [generous (context/build-from-seeds
+                      graph {:focus "where are backward jump limits enforced"
+                             :depth 2 :max-tokens 8000}
+                      resolution)
+            tight (context/build-from-seeds
+                   graph {:focus "where are backward jump limits enforced"
+                          :depth 2 :max-tokens 800}
+                   resolution)
+            tight-md (context/markdown tight)]
+        (is (= resolution (:focus-resolution generous)))
+        (is (<= (get-in tight [:budget :estimated-tokens]) 800))
+        (is (pos? (long (or (get-in tight [:aggregates 0 :omitted-members]) 0))))
+        (is (re-find #"other members" tight-md))
+        (is (re-find #"Focus resolution:" tight-md))))))

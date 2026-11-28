@@ -348,3 +348,59 @@
                       (throw (ex-info "fallback should not run" {})))]
         (is (= "sample/caller"
                (:qualified-name (first (query/symbols graph "caller")))))))))
+
+(deftest below-margin-advisory-does-not-disqualify-canonical-functions
+  (let [{:keys [project file entities]} (fixture)
+        owner (first entities)
+        agg {:entity/type :entity.type/aggregate
+             :aggregate/id "aggregate:keys"
+             :aggregate/name "stub-keys"
+             :aggregate/kind :aggregate.kind/literal-set
+             :aggregate/owner (:symbol/id owner)
+             :aggregate/file (:file/id file)
+             :aggregate/completeness :complete-static
+             :aggregate/member-count 2
+             :aggregate/member-kind :keyword
+             :aggregate/analyzer :neutral-fixture
+             :aggregate/search-text "stub keys alpha beta"
+             :source/start-line 1 :source/start-column 1
+             :source/end-line 2 :source/end-column 1}
+        member {:entity/type :entity.type/membership
+                :membership/id "membership:alpha"
+                :membership/aggregate (:aggregate/id agg)
+                :membership/value ":alpha"
+                :membership/value-kind :keyword
+                :membership/ordinal 1
+                :membership/evidence :literal
+                :source/start-line 1 :source/start-column 2}
+        fn-candidate {:id "symbol:callee" :name "callee"
+                      :qualified-name "sample/callee" :file "src/a.clj"
+                      :scope :scope/top-level :role :role/definition}
+        owner-candidate {:id "symbol:caller" :name "caller"
+                         :qualified-name "sample/caller" :file "src/a.clj"
+                         :scope :scope/top-level :role :role/definition}]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file (into entities [agg member]))
+      (with-redefs [query/symbols (fn [_ _ _] [fn-candidate owner-candidate])
+                    query/aggregate-symbols (fn [_ _ _] [])]
+        (let [response
+              (query/search-explain-with-attempt
+               graph (config/defaults) "where is callee implemented"
+               {:mode :fts-only :status :not-requested :candidates []}
+               {:mode :fts-only
+                :intent-rerank? true
+                :intent-advisory {:provider :mixedbread-32m
+                                  :status :available
+                                  :suggested-shape :set
+                                  :margin 0.017}})
+              results (:results response)
+              by-id (into {} (map (juxt :id identity)) results)]
+          (is (true? (get-in by-id ["symbol:callee" :structurally-qualified?])))
+          (is (= [:canonical-definition]
+                 (get-in by-id ["symbol:callee" :structural-reasons])))
+          (is (= :adaptive (get-in response [:retrieval :query-plan :shape])))
+          (is (= :advisory-below-margin
+                 (get-in response [:retrieval :query-plan :reason])))
+          (is (= :unknown
+                 (get-in response [:retrieval :query-plan
+                                   :answerability :status]))))))))

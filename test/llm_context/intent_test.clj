@@ -203,3 +203,41 @@
     (is (= :supported (get-in resolved [:answerability :status])))
     (is (= 1 (get-in resolved [:structural-support
                                :complete-aggregates])))))
+
+(deftest below-margin-set-advice-does-not-trigger-set-requirement
+  (let [plan (intent/analyze "where are backward jump limits enforced")
+        low-margin-set {:provider :mixedbread-32m
+                        :status :available
+                        :suggested-shape :set
+                        :scores {:set 10.14 :lookup 10.12 :flow 10.11}
+                        :margin 0.017}
+        candidates [{:id "symbol:fn"
+                     :name "check-jump-limit"
+                     :qualified-name "app.eval/check-jump-limit"
+                     :file "src/eval.clj"
+                     :scope :scope/top-level
+                     :role :role/definition}]
+        advisory-shape (intent/confident-advisory-shape low-margin-set 0.02)
+        qualified (:results
+                   (intent/qualify
+                    "where are backward jump limits enforced"
+                    candidates
+                    (cond-> plan
+                      advisory-shape (assoc :advisory-shape advisory-shape))))
+        resolved (intent/resolve-plan
+                  plan qualified
+                  {:advisory low-margin-set
+                   :minimum-advisory-margin 0.02
+                   :exact-relationship-count 0})]
+    (is (nil? advisory-shape))
+    (is (nil? (intent/confident-advisory-shape
+               {:status :unavailable :suggested-shape :set :margin 0.9}
+               0.02)))
+    (is (= :set (intent/confident-advisory-shape
+                 {:status :available :suggested-shape :set :margin 0.02}
+                 0.02)))
+    (is (true? (:structurally-qualified? (first qualified))))
+    (is (= [:canonical-definition] (:structural-reasons (first qualified))))
+    (is (= :adaptive (:shape resolved)))
+    (is (= :advisory-below-margin (:reason resolved)))
+    (is (= :unknown (get-in resolved [:answerability :status])))))
