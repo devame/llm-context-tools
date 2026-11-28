@@ -16,13 +16,22 @@
   :free-space-probe-path nil}
 
  :service
- {:watch true
+ {:mode :global
+  :repo-id nil
+  :watch true
   :watch-initial true
- :watch-debounce-ms 750
+  :watch-debounce-ms 750
   :request-threads 4
   :request-queue-capacity 32
   :log-max-bytes 10485760
   :log-retained-files 3}
+
+ :global
+ {:base-ref :auto
+  :overlay-max-files 200
+  :overlay-ttl-days 7
+  :keep-bases 2
+  :gc-interval-ms 3600000}
 
  :semantic
  {:providers [:lateon-code]

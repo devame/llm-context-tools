@@ -266,7 +266,8 @@
         index-path (.normalize
                     (.resolve ^Path (:root project) (:index-path settings)))
         log-directory (.resolve ^Path (:state-dir project) "logs")
-        log-path (.resolve log-directory "next-plaid.log")
+        log-path (.resolve log-directory (or (:log-filename settings)
+                                             "next-plaid.log"))
         _ (Files/createDirectories
            index-path (make-array java.nio.file.attribute.FileAttribute 0))
         _ (Files/createDirectories
@@ -291,8 +292,8 @@
         process (.start builder)
         endpoint (str "http://127.0.0.1:" port)
         client (next-plaid/create endpoint settings)
-        runtime {:status :starting :process process :client client
-                 :endpoint endpoint :log-path log-path
+        runtime {:status :starting :process process :pid (.pid process)
+                 :client client :endpoint endpoint :log-path log-path
                  :log-offset log-offset
                  :inference selection}]
     (try

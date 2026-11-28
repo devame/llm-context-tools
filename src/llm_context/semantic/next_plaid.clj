@@ -370,6 +370,33 @@
 
   (close-index! [_] nil))
 
+(defn for-index
+  "Return a NextPlaidClient targeting a different index name on the same
+  loopback sidecar while reusing its underlying HTTP client."
+  [client index-name]
+  (when-not (re-matches #"[A-Za-z0-9_-]+" (str index-name))
+    (throw (ex-info "Unsafe NextPlaid index name" {:index-name index-name})))
+  (->NextPlaidClient (:base-uri client)
+                     index-name
+                     (:expected-model client)
+                     (:expected-revision client)
+                     (assoc (:settings client) :index-name index-name)
+                     (:transport client)))
+
+(defn delete-index!
+  "Delete the index targeted by this client if it exists on the sidecar."
+  [client]
+  (try
+    (request! client
+              {:method :delete
+               :path (str "/indices/" (:index-name client))
+               :timeout-ms (or (get-in client [:settings :update-timeout-ms]) 30000)})
+    true
+    (catch clojure.lang.ExceptionInfo error
+      (if (metadata-missing? error)
+        false
+        (throw error)))))
+
 (defn create
   "Create a loopback-only NextPlaid client. A transport function may be
   injected for deterministic tests."
