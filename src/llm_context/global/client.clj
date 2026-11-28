@@ -143,17 +143,19 @@
          (lifecycle/cleanup-stale-if-dead! runtime-dir)
          nil)
        (if (and valid? (usable-descriptor? value) (lifecycle/pid-alive? pid))
-         (let [response (try
+         (let [same-pid? (= (long pid) (lifecycle/current-pid))
+               response (try
                           (raw-send value {:op :stop} {:request-timeout 10000})
                           (catch Throwable error
                             {:ok false :error (.getMessage error)}))]
-           (when-not (await-exit? pid 10000)
-             (when-let [handle (.orElse (ProcessHandle/of (long pid)) nil)]
-               (.destroy ^ProcessHandle handle)
-               (when-not (await-exit? pid 3000)
-                 (.destroyForcibly ^ProcessHandle handle)
-                 (await-exit? pid 3000))))
-           (lifecycle/cleanup-stale-if-dead! runtime-dir)
+           (when-not same-pid?
+             (when-not (await-exit? pid 10000)
+               (when-let [handle (.orElse (ProcessHandle/of (long pid)) nil)]
+                 (.destroy ^ProcessHandle handle)
+                 (when-not (await-exit? pid 3000)
+                   (.destroyForcibly ^ProcessHandle handle)
+                   (await-exit? pid 3000))))
+             (lifecycle/cleanup-stale-if-dead! runtime-dir))
            (if (:ok response) response {:ok true :value :stopped}))
          (do
            (lifecycle/cleanup-stale-if-dead! runtime-dir)
@@ -190,6 +192,9 @@
         (.put env "LLM_CONTEXT_INSTALL_DIR" install-dir))
       (when-let [mode (System/getenv "LLM_CONTEXT_MODE")]
         (.put env "LLM_CONTEXT_MODE" mode))
+      (when-let [disable (or (when (:disable-sidecars? opts) "1")
+                             (System/getenv "LLM_CONTEXT_DISABLE_SIDECARS"))]
+        (.put env "LLM_CONTEXT_DISABLE_SIDECARS" disable))
       (let [process (.start builder)
             deadline (+ (System/currentTimeMillis) start-timeout-ms)]
         (loop []

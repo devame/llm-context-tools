@@ -151,7 +151,8 @@
   (let [{:keys [exists? value]} (descriptor-snapshot runtime-dir)]
     (when (and exists? (= instance-id (:instance-id value)))
       (Files/deleteIfExists (paths/descriptor-path runtime-dir))
-      (when (= :unix (:transport value))
+      (when (and (= :unix (:transport value))
+                 (not (:systemd-socket? value)))
         (let [sock (paths/socket-path runtime-dir)]
           (when (= (str sock) (or (:socket value) (:socket-path value)))
             (Files/deleteIfExists sock))))

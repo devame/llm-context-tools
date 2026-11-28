@@ -98,7 +98,7 @@
 (defn- advisory-attempt [router term]
   (if router
     (try
-      ((resolve 'llm-context.intent.router/classify) router term)
+      ((requiring-resolve 'llm-context.intent.router/classify) router term)
       (catch Throwable error
         {:provider :mixedbread-32m :status :failed :detail (.getMessage error)}))
     {:provider :mixedbread-32m :status :unavailable :reason :router-not-ready}))
@@ -231,6 +231,21 @@
              :loaded-repos (vec (sort (keys repos)))}
       all? (assoc :repos repos))))
 
+(defn- gc-callbacks [registry pool]
+  {:on-evict-base
+   (fn [repo-id base-sha]
+     (when-let [repo-entry (get @(:repos registry) repo-id)]
+       (when-let [handle (get @(:bases repo-entry) base-sha)]
+         (when-let [client (semantic-pool/client-for-base pool handle)]
+           (try
+             ((requiring-resolve 'llm-context.semantic.next-plaid/delete-index!) client)
+             (catch Throwable _)))
+         (repo/close-base-handle! repo-entry base-sha))))
+   :on-evict-overlay
+   (fn [repo-id ws-root]
+     (when-let [repo-entry (get @(:repos registry) repo-id)]
+       (swap! (:overlays repo-entry) dissoc ws-root)))})
+
 (defn- handle-maintenance [registry pool request]
   (let [data-dir (:data-dir registry)]
     (case (:op request)
@@ -244,20 +259,7 @@
             opts (:options request)]
         (if (:dry-run? opts)
           {:value (plan-fn data-dir opts)}
-          {:value (apply-fn data-dir opts
-                            {:on-evict-base
-                             (fn [repo-id base-sha]
-                               (when-let [repo-entry (get @(:repos registry) repo-id)]
-                                 (when-let [handle (get @(:bases repo-entry) base-sha)]
-                                   (when-let [client (semantic-pool/client-for-base pool handle)]
-                                     (try
-                                       ((requiring-resolve 'llm-context.semantic.next-plaid/delete-index!) client)
-                                       (catch Throwable _)))
-                                   (repo/close-base-handle! repo-entry base-sha))))
-                             :on-evict-overlay
-                             (fn [repo-id ws-root]
-                               (when-let [repo-entry (get @(:repos registry) repo-id)]
-                                 (swap! (:overlays repo-entry) dissoc ws-root)))})}))
+          {:value (apply-fn data-dir opts (gc-callbacks registry pool))}))
 
       :maintenance-import-local
       (let [import-fn (requiring-resolve 'llm-context.global.maintenance/import-local!)
@@ -481,10 +483,18 @@
 (defn start!
   "Start the resident user-level global multi-worktree daemon."
   ([] (start! {}))
-  ([{:keys [systemd-socket? runtime-factory router-factory encode-fn settings] :as opts}]
+  ([{:keys [systemd-socket? runtime-factory router-factory encode-fn settings
+            disable-sidecars?] :as opts}]
    (let [runtime-dir (paths/runtime-dir opts)
          data-dir (paths/data-dir opts)
-         settings (or settings (config/defaults))
+         sidecars-disabled? (or disable-sidecars?
+                                (= "1" (System/getenv "LLM_CONTEXT_DISABLE_SIDECARS")))
+         settings (cond-> (or settings (config/defaults))
+                    sidecars-disabled?
+                    (-> (assoc-in [:semantic :providers] [])
+                        (assoc-in [:semantic :lateon-code :enabled] false)
+                        (assoc-in [:context :query-router :enabled] false)
+                        (assoc-in [:context :candidate-reranker :enabled] false)))
          _ (paths/ensure-dir-0700! runtime-dir)
          _ (paths/ensure-dir-0700! data-dir)
          probe (global-client/probe (assoc opts :runtime-dir runtime-dir))
@@ -522,23 +532,24 @@
              requests (request-executor settings)
              gc-interval-ms (long (get-in settings [:global :gc-interval-ms] 3600000))
              gc-future (future
-                         (while @running
-                           (try
-                             (Thread/sleep (min 60000 gc-interval-ms))
-                             (when @running
-                               (when-let [apply-fn (requiring-resolve 'llm-context.global.maintenance/apply-gc!)]
-                                 (apply-fn data-dir {:overlay-ttl-days (get-in settings [:global :overlay-ttl-days] 7)
-                                                     :keep-bases (get-in settings [:global :keep-bases] 2)}
-                                           {:on-evict-base
-                                            (fn [repo-id base-sha]
-                                              (when-let [repo-entry (get @(:repos registry) repo-id)]
-                                                (repo/close-base-handle! repo-entry base-sha)))
-                                            :on-evict-overlay
-                                            (fn [repo-id ws-root]
-                                              (when-let [repo-entry (get @(:repos registry) repo-id)]
-                                                (swap! (:overlays repo-entry) dissoc ws-root)))})))
-                             (catch InterruptedException _)
-                             (catch Throwable _))))]
+                         (loop [next-gc-at (+ (System/currentTimeMillis) gc-interval-ms)]
+                           (when @running
+                             (try
+                               (let [remaining (- next-gc-at (System/currentTimeMillis))]
+                                 (if (pos? remaining)
+                                   (do
+                                     (Thread/sleep (min 1000 remaining))
+                                     (recur next-gc-at))
+                                   (do
+                                     (when-let [apply-fn (requiring-resolve 'llm-context.global.maintenance/apply-gc!)]
+                                       (apply-fn data-dir {:overlay-ttl-days (get-in settings [:global :overlay-ttl-days] 7)
+                                                           :keep-bases (get-in settings [:global :keep-bases] 2)}
+                                                 (gc-callbacks registry pool)))
+                                     (recur (+ (System/currentTimeMillis) gc-interval-ms)))))
+                               (catch InterruptedException _)
+                               (catch Throwable _
+                                 (when @running
+                                   (recur (+ (System/currentTimeMillis) gc-interval-ms))))))))]
          (try
            (lifecycle/write-descriptor! runtime-dir descriptor)
            (.addShutdownHook (Runtime/getRuntime) shutdown-hook)

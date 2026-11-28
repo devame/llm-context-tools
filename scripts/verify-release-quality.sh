@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+export LLM_CONTEXT_MODE=local
 JAR_PATH=${1:-"$ROOT_DIR/dist/llm-context.jar"}
 FIXTURE_DIR="$ROOT_DIR/quality/release-corpus"
 CHECKER="$ROOT_DIR/script/verify-release-graph.clj"

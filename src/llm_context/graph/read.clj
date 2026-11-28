@@ -268,7 +268,7 @@
            (into {}
                  (map (fn [[owner-id rows]]
                         [owner-id
-                         (->> rows (map second) (sort-by :id) vec)])))))))
+                         (->> rows (map second) (sort-by :id) vec)]))))))))
 
 (defn containers-for-symbols
   "Return exact namespace/module membership for selected container symbols.

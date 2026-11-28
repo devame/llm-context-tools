@@ -347,7 +347,8 @@
            :raw-aggregates raw-aggregates
            :raw-memberships raw-memberships
            :aggregates-by-owner aggregates-by-owner
-           :overlay-counts overlay-counts)))
+           :overlay-counts overlay-counts
+           :embeddings-cache (atom nil))))
 
 (defn- build-overlay-data [registry repo-entry base-handle workspace-root settings delta]
   (let [data-dir (:data-dir registry)
@@ -381,13 +382,15 @@
                                  tombstone-paths))
             all-inputs (vec (concat changed-inputs janet-base-inputs))
             surviving-syms (surviving-base-symbols base-db tombstone-file-ids)
+            clojure-external-syms (filterv #(contains? #{:clj :cljs} (:symbol/platform %))
+                                           surviving-syms)
             overlay-proj {:root ws-root
                           :root-str (str ws-root)
                           :state-dir (paths/overlay-state-dir data-dir repo-id ws-root)}
             _ (paths/ensure-dir-0700! (:state-dir overlay-proj))
             snapshot (project-analyzer/analyze
                       overlay-proj all-inputs nil
-                      {:external-symbols surviving-syms
+                      {:external-symbols clojure-external-syms
                        :defer-finalization? true})
             parse-set (set parse-paths)
             outputs (filterv #(contains? parse-set (get-in % [:file :file/path]))
@@ -406,13 +409,15 @@
                                   canonical-entities)
             overlay-sym-ids (set (map :symbol/id overlay-syms))
             ;; First compute base tombstone symbol IDs before cross-boundary scan
-            pre-tombstone-syms (set (d/q '[:find [?sid ...]
-                                           :in $ [?fid ...]
-                                           :where
-                                           [?f :file/id ?fid]
-                                           [?s :symbol/file ?f]
-                                           [?s :symbol/id ?sid]]
-                                         base-db (vec tombstone-file-ids)))
+            pre-tombstone-syms (if (seq tombstone-file-ids)
+                                 (set (d/q '[:find [?sid ...]
+                                             :in $ [?fid ...]
+                                             :where
+                                             [?f :file/id ?fid]
+                                             [?s :symbol/file ?f]
+                                             [?s :symbol/id ?sid]]
+                                           base-db (vec tombstone-file-ids)))
+                                 #{})
             {:keys [edges suppressed-ref-ids]}
             (cross-boundary-inbound-edges base-db pre-tombstone-syms surviving-syms overlay-syms)
             all-entities (into canonical-entities edges)
@@ -487,7 +492,8 @@
                                         (= fp (:fingerprint disk-meta)))
                                (repo/read-edn-safe data-path))]
                (if (and disk-data (= overlay-version (:version disk-data)))
-                 (let [indexed (index-overlay base-db disk-data ws-root)]
+                 (let [indexed (assoc (index-overlay base-db disk-data ws-root)
+                                      :embeddings-path (str (paths/overlay-embeddings-path data-dir repo-id ws-root)))]
                    (repo/write-edn-atomic! meta-path (assoc disk-meta :last-used now))
                    (reset! (:state slot) {:base-sha base-sha
                                           :fingerprint fp
@@ -496,7 +502,8 @@
                                           :overlay indexed})
                    indexed)
                  (let [data (build-overlay-data registry repo-entry base-handle ws-root settings delta)
-                       indexed (index-overlay base-db data ws-root)
+                       indexed (assoc (index-overlay base-db data ws-root)
+                                      :embeddings-path (str (paths/overlay-embeddings-path data-dir repo-id ws-root)))
                        meta {:version overlay-version
                              :workspace-root (str ws-root)
                              :base-sha base-sha
