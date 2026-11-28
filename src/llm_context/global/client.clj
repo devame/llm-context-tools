@@ -255,7 +255,7 @@
                                               (try-socket-trigger! runtime-dir))
                        after-trigger
                        (when socket-triggered?
-                         (let [deadline (+ (System/currentTimeMillis) 5000)]
+                         (let [deadline (+ (System/currentTimeMillis) start-timeout-ms)]
                            (loop []
                              (let [p (probe opts)]
                                (cond
