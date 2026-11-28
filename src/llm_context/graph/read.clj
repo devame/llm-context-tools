@@ -316,7 +316,7 @@
                                     :file path :line line}))
                             (sort-by (juxt :qualified-name :id)) vec)})))
              (sort-by :name)
-             vec))))))
+             vec)))))
 
 (defn adjacent-exact
   "Return a bounded exact-edge frontier over symbol and topic IDs. Filtering
@@ -365,7 +365,7 @@
                          (contains? kinds (:kind %))))
            (sort-by (juxt :kind :from :to :edge-id :direction))
            (take limit)
-           (mapv #(dissoc % ::resolution))))))
+           (mapv #(dissoc % ::resolution)))))))
 
 (defn outgoing-call-targets
   "Return at most limit distinct exact call targets from a frontier, excluding

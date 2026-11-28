@@ -252,10 +252,20 @@
                          (filter #(supported-project-path? % config)))]
           (count paths))))))
 
+(defn- best-base-candidate [workspace-root shas match-kind max-files config]
+  (->> shas
+       (map (fn [sha]
+              {:base-sha sha
+               :match match-kind
+               :changed-count (changed-file-count workspace-root sha config)}))
+       (filter #(<= (:changed-count %) max-files))
+       (sort-by (juxt :changed-count :base-sha))
+       first))
+
 (defn select-best-base
   "Select the best existing indexed base SHA for workspace-root:
   1. exact match with HEAD
-  2. nearest indexed ancestor minimizing changed files
+  2. nearest indexed ancestor within overlay-max-files minimizing changed files
   3. nearest reachable base within overlay-max-files"
   [workspace-root indexed-shas config]
   (let [shas (vec (distinct indexed-shas))]
@@ -263,27 +273,17 @@
       (when (some #{"working-tree"} shas)
         {:base-sha "working-tree" :match :exact :changed-count 0})
       (when-let [head (head-sha workspace-root)]
-        (let [shas (remove #{"working-tree"} shas)]
+        (let [shas (remove #{"working-tree"} shas)
+              max-files (get-in config [:global :overlay-max-files] 200)]
           (if (some #{head} shas)
             {:base-sha head :match :exact
              :changed-count (changed-file-count workspace-root head config)}
-            (let [ancestors (->> shas
-                                 (filter #(ancestor? workspace-root % head))
-                                 (map (fn [sha]
-                                        {:base-sha sha :match :ancestor
-                                         :changed-count (changed-file-count workspace-root sha config)}))
-                                 (sort-by (juxt :changed-count :base-sha)))]
-              (if-let [best (first ancestors)]
-                best
-                (let [max-files (get-in config [:global :overlay-max-files] 200)
-                      reachable (->> shas
-                                     (filter #(commit-exists? workspace-root %))
-                                     (map (fn [sha]
-                                            {:base-sha sha :match :reachable
-                                             :changed-count (changed-file-count workspace-root sha config)}))
-                                     (filter #(<= (:changed-count %) max-files))
-                                     (sort-by (juxt :changed-count :base-sha)))]
-                  (first reachable))))))))))
+            (or (best-base-candidate workspace-root
+                                     (filter #(ancestor? workspace-root % head) shas)
+                                     :ancestor max-files config)
+                (best-base-candidate workspace-root
+                                     (filter #(commit-exists? workspace-root %) shas)
+                                     :reachable max-files config))))))))
 
 (defn- parse-name-status-z [stdout]
   (let [tokens (str/split (or stdout "") #"\u0000")]

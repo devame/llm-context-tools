@@ -1,0 +1,528 @@
+(ns llm-context.global.e2e-test
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [llm-context.config :as config]
+            [llm-context.global.client :as global-client]
+            [llm-context.global.git :as git]
+            [llm-context.global.lifecycle :as lifecycle]
+            [llm-context.global.maintenance :as maintenance]
+            [llm-context.global.paths :as paths]
+            [llm-context.global.repo :as repo]
+            [llm-context.global.server :as server]
+            [llm-context.global.systemd :as systemd]
+            [llm-context.intent.reranker :as candidate-reranker]
+            [llm-context.intent.router :as intent-router]
+            [llm-context.project :as project]
+            [llm-context.semantic.index :as semantic-index])
+  (:import [java.io File]
+           [java.lang ProcessHandle]
+           [java.nio.file Files FileVisitOption LinkOption Path Paths]))
+
+(defn- delete-tree! [^Path dir]
+  (when (Files/exists dir (make-array LinkOption 0))
+    (with-open [stream (Files/walk dir (make-array FileVisitOption 0))]
+      (doseq [^Path p (sort-by #(.getNameCount ^Path %) >
+                               (iterator-seq (.iterator stream)))]
+        (Files/deleteIfExists p)))))
+
+(defn- temp-dir [prefix]
+  (Files/createTempDirectory
+   prefix (make-array java.nio.file.attribute.FileAttribute 0)))
+
+(defn- git! [dir & args]
+  (let [res (git/run-git dir args)]
+    (when-not (:ok? res)
+      (throw (ex-info (str "git failed: " (pr-str args) " -> " (:stderr res))
+                      res)))
+    (:stdout res)))
+
+(defn- configure-git-user! [dir]
+  (git! dir "config" "user.name" "Test User")
+  (git! dir "config" "user.email" "test@example.com")
+  (git! dir "config" "commit.gpgsign" "false"))
+
+(defn- write-project-files! [^Path dir]
+  (Files/createDirectories (.resolve dir "src/app")
+                           (make-array java.nio.file.attribute.FileAttribute 0))
+  (spit (str (.resolve dir "src/app/math.clj"))
+        (str "(ns app.math)\n\n"
+             "(defn sum-values\n"
+             "  \"Sum numeric values in a sequence.\"\n"
+             "  [xs]\n"
+             "  (reduce + 0 xs))\n\n"
+             "(defn helper-unused\n"
+             "  \"Standalone helper function for deletion or rename tests.\"\n"
+             "  [x]\n"
+             "  (inc x))\n"))
+  (spit (str (.resolve dir "src/app/format.clj"))
+        (str "(ns app.format)\n\n"
+             "(defn format-total\n"
+             "  \"Render the computed numeric total.\"\n"
+             "  [n]\n"
+             "  (str \"total=\" n))\n"))
+  (spit (str (.resolve dir "src/app/core.clj"))
+        (str "(ns app.core\n"
+             "  (:require [app.math :as math]\n"
+             "            [app.format :as fmt]))\n\n"
+             "(defn compute-report\n"
+             "  \"Compute formatted total from raw values.\"\n"
+             "  [xs]\n"
+             "  (let [total (math/sum-values xs)]\n"
+             "    (fmt/format-total total)))\n")))
+
+(defn- init-bare-and-clones! [^Path root & clone-names]
+  (let [bare (.resolve root "origin.git")
+        seed (.resolve root "seed")]
+    (Files/createDirectories bare (make-array java.nio.file.attribute.FileAttribute 0))
+    (git! bare "init" "--bare" "-b" "main")
+    (git! root "clone" (str bare) (str seed))
+    (configure-git-user! seed)
+    (write-project-files! seed)
+    (git! seed "add" ".")
+    (git! seed "commit" "-m" "initial")
+    (git! seed "push" "-u" "origin" "main")
+    (let [clones (into {}
+                       (map (fn [cname]
+                              (let [p (.resolve root cname)]
+                                (git! root "clone" (str bare) (str p))
+                                (configure-git-user! p)
+                                [cname p])))
+                       clone-names)]
+      {:bare bare :seed seed :clones clones})))
+
+(defn- stub-semantic-client []
+  (let [docs (atom {})]
+    (reify semantic-index/SemanticIndex
+      (index-health [_] {:healthy? true :model-ready? true :version-ready? true :ready? true})
+      (ensure-index! [_] {:created? false})
+      (add-documents! [_ ds]
+        (doseq [d ds]
+          (swap! docs assoc (:id d) d))
+        {:ok true})
+      (delete-symbols! [_ ids]
+        (let [id-set (set ids)]
+          (swap! docs #(into {} (remove (fn [[_ d]] (contains? id-set (:symbol-id d))) %))))
+        {:ok true})
+      (indexed-documents [_ ids]
+        (let [id-set (set ids)]
+          (->> (vals @docs)
+               (filter #(contains? id-set (:symbol-id %)))
+               vec)))
+      (indexed-chunk-count [_ sym-id doc-hash]
+        (count (filter #(and (= sym-id (:symbol-id %))
+                             (or (nil? doc-hash) (= doc-hash (:document-hash %))))
+                       (vals @docs))))
+      (search-text [_ _ _] [])
+      (close-index! [_] nil))))
+
+(def ^:private embed-dim 128)
+
+(defn- deterministic-encode-fn [texts _opts]
+  (mapv (fn [text]
+          (let [tokens (->> (re-seq #"[a-z0-9_-]+" (str/lower-case (or text "")))
+                            distinct
+                            (take 64)
+                            vec)
+                tokens (if (seq tokens) tokens ["empty"])
+                n (count tokens)
+                arr (float-array (* n embed-dim))]
+            (doseq [[idx tok] (map-indexed vector tokens)]
+              (let [bucket (Math/floorMod (.hashCode ^String tok) embed-dim)]
+                (aset-float arr (+ (* idx embed-dim) bucket) 1.0)))
+            {:tokens n :dimension embed-dim :values arr}))
+        texts))
+
+(defn- wait-daemon-ready! [runtime-dir timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (loop []
+      (let [p (global-client/probe {:runtime-dir (str runtime-dir)})]
+        (cond
+          (= :ready (:status p)) (:descriptor p)
+          (>= (System/currentTimeMillis) deadline)
+          (throw (ex-info "Timed out waiting for test global daemon" {:probe p}))
+          :else (do (Thread/sleep 40) (recur)))))))
+
+(defn- with-test-daemon [rt dd opts f]
+  (let [client (stub-semantic-client)
+        runtime-starts (atom 0)
+        router-starts (atom 0)
+        settings (-> (config/defaults)
+                     (assoc-in [:semantic :providers] [:lateon-code])
+                     (assoc-in [:semantic :lateon-code :enabled] true)
+                     (assoc-in [:semantic :lateon-code :idle-poll-ms] 100)
+                     (assoc-in [:context :query-router :enabled] true)
+                     (assoc-in [:context :candidate-reranker :enabled] false))
+        srv-opts (merge {:runtime-dir (str rt)
+                         :data-dir (str dd)
+                         :settings settings
+                         :encode-fn deterministic-encode-fn
+                         :runtime-factory (fn [_ _]
+                                            (swap! runtime-starts inc)
+                                            {:status :ready
+                                             :client client
+                                             :client-for-index (fn [_] client)
+                                             :endpoint "http://127.0.0.1:0"
+                                             :inference {:accelerator :cpu :quantization :int8}})
+                         :router-factory (fn [_ _]
+                                           (swap! router-starts inc)
+                                           {:status :ready
+                                            :client (intent-router/unavailable :test-stub)
+                                            :reranker (candidate-reranker/unavailable :test-stub)
+                                            :process nil})}
+                        opts)
+        srv-future (future (server/start! srv-opts))]
+    (try
+      (wait-daemon-ready! rt 15000)
+      (f {:rt (str rt)
+          :dd (str dd)
+          :runtime-starts runtime-starts
+          :router-starts router-starts
+          :srv-future srv-future})
+      (finally
+        (try (global-client/stop! {:runtime-dir (str rt)}) (catch Throwable _))
+        (try (deref srv-future 10000 nil) (catch Throwable _))))))
+
+(defn- req [rt ws-root payload]
+  (let [ctx (when ws-root (project/context (str ws-root)))
+        resp (global-client/request! ctx payload {:runtime-dir rt :ensure-running? false})]
+    (when-not (:ok resp)
+      (throw (ex-info (or (:error resp) "Request failed") (or resp {}))))
+    resp))
+
+(deftest phase-1-base-sharing-and-single-sidecar-pool
+  (let [tmp (temp-dir "llm-context-e2e-p1-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo1") "c1" "c2")
+            c1 (get clones "c1")
+            c2 (get clones "c2")
+            repo2 (.resolve tmp "repo2")]
+        (Files/createDirectories (.resolve repo2 "src/other")
+                                 (make-array java.nio.file.attribute.FileAttribute 0))
+        (git! repo2 "init" "-b" "main")
+        (configure-git-user! repo2)
+        (spit (str (.resolve repo2 "src/other/alpha.clj"))
+              "(ns other.alpha)\n(defn ping [] :pong)\n")
+        (git! repo2 "add" ".")
+        (git! repo2 "commit" "-m" "other")
+
+        (with-test-daemon rt dd {}
+          (fn [{:keys [runtime-starts]}]
+            ;; 1. First query on c1 builds shared base snapshot.
+            (let [r1 (req (str rt) c1 {:op :query :subcommand "stats" :args []})
+                  t0 (System/nanoTime)
+                  ;; 2. Immediate query on c2 hits shared base directly (<200ms).
+                  r2 (req (str rt) c2 {:op :query :subcommand "stats" :args []})
+                  elapsed-ms (/ (- (System/nanoTime) t0) 1000000.0)
+                  f1 (req (str rt) c1 {:op :query :subcommand "find-symbol" :args ["compute-report"]})
+                  f2 (req (str rt) c2 {:op :query :subcommand "find-symbol" :args ["compute-report"]})]
+              (is (= :base (get-in r1 [:meta :source])))
+              (is (= :base (get-in r2 [:meta :source])))
+              (is (= 0 (get-in r2 [:meta :overlay-files])))
+              (is (= (get-in r1 [:meta :repo-id]) (get-in r2 [:meta :repo-id])))
+              (is (= (get-in r1 [:meta :base-sha]) (get-in r2 [:meta :base-sha])))
+              (is (< elapsed-ms 200.0) (str "Expected instant base hit <200ms, got " elapsed-ms))
+
+              ;; Repo-relative :file, caller-resolved :workspace-file
+              (let [hit1 (first (:value f1))
+                    hit2 (first (:value f2))]
+                (is (= "src/app/core.clj" (:file hit1)))
+                (is (= (:file hit1) (:file hit2)))
+                (is (= (str (.normalize (.resolve c1 "src/app/core.clj"))) (:workspace-file hit1)))
+                (is (= (str (.normalize (.resolve c2 "src/app/core.clj"))) (:workspace-file hit2))))
+
+              ;; Zero .llm-context/ pollution in either clone
+              (is (not (Files/exists (.resolve c1 ".llm-context") (make-array LinkOption 0))))
+              (is (not (Files/exists (.resolve c2 ".llm-context") (make-array LinkOption 0))))
+
+              ;; Second distinct repo shares single daemon & single sidecar
+              (let [r3 (req (str rt) repo2 {:op :query :subcommand "stats" :args []})
+                    st (req (str rt) nil {:op :service-status :all? true})]
+                (is (not= (get-in r1 [:meta :repo-id]) (get-in r3 [:meta :repo-id])))
+                (is (= 2 (count (get-in st [:value :loaded-repos]))))
+                (is (= 1 @runtime-starts)))))))
+      (finally
+        (delete-tree! tmp)))))
+
+(deftest phase-2-per-workspace-overlay-isolation-and-cross-boundary-edges
+  (let [tmp (temp-dir "llm-context-e2e-p2-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo") "ws-a" "ws-b" "ws-c")
+            ws-a (get clones "ws-a")
+            ws-b (get clones "ws-b")
+            ws-c (get clones "ws-c")]
+        (with-test-daemon rt dd {}
+          (fn [_]
+            ;; Warm base cleanly from ws-c first
+            (let [base-stats (req (str rt) ws-c {:op :query :subcommand "stats" :args []})]
+              (is (= :base (get-in base-stats [:meta :source]))))
+
+            ;; Workspace A adds a new file calling a base symbol (uncommitted)
+            (spit (str (.resolve ws-a "src/app/audit.clj"))
+                  (str "(ns app.audit\n"
+                       "  (:require [app.math :as math]))\n\n"
+                       "(defn audit-sum\n"
+                       "  \"Verify regional ledger sum.\"\n"
+                       "  [xs]\n"
+                       "  (+ 1 (math/sum-values xs)))\n"))
+
+            ;; Workspace B deletes src/app/format.clj and renames compute-report -> generate-ledger-report
+            (Files/delete (.resolve ws-b "src/app/format.clj"))
+            (spit (str (.resolve ws-b "src/app/core.clj"))
+                  (str "(ns app.core\n"
+                       "  (:require [app.math :as math]))\n\n"
+                       "(defn generate-ledger-report\n"
+                       "  \"Compute standalone ledger total.\"\n"
+                       "  [xs]\n"
+                       "  (math/sum-values xs))\n"))
+
+            ;; Assert Workspace A sees base+overlay + bidirectional cross-boundary edges
+            (let [a-audit (req (str rt) ws-a {:op :query :subcommand "find-symbol" :args ["app.audit/audit-sum"]})
+                  audit-id (get-in a-audit [:value 0 :id])
+                  a-callees (req (str rt) ws-a {:op :query :subcommand "callees" :args [audit-id]})
+                  math-sum (req (str rt) ws-a {:op :query :subcommand "find-symbol" :args ["app.math/sum-values"]})
+                  sum-id (get-in math-sum [:value 0 :id])
+                  a-callers (req (str rt) ws-a {:op :query :subcommand "callers" :args [sum-id]})
+                  a-ctx (req (str rt) ws-a {:op :context :options {:focus "app.audit/audit-sum"
+                                                                    :depth 2
+                                                                    :max-tokens 4000
+                                                                    :format :edn}})]
+              (is (= :base+overlay (get-in a-audit [:meta :source])))
+              (is (= 1 (get-in a-audit [:meta :overlay-files])))
+              (is (some #(= "app.math/sum-values" (:name %)) (:value a-callees)))
+              (is (= #{"app.core/compute-report" "app.audit/audit-sum" "app.math"}
+                     (set (map :name (:value a-callers)))))
+              (is (seq (get-in a-ctx [:value :focus-resolution :selected]))))
+
+            ;; Assert Workspace B sees deleted file & renamed symbol gone cleanly, zero leakage from ws-a
+            (let [b-fmt (req (str rt) ws-b {:op :query :subcommand "find-symbol" :args ["format-total"]})
+                  b-old (req (str rt) ws-b {:op :query :subcommand "find-symbol" :args ["compute-report"]})
+                  b-new (req (str rt) ws-b {:op :query :subcommand "find-symbol" :args ["generate-ledger-report"]})
+                  b-sum (req (str rt) ws-b {:op :query :subcommand "find-symbol" :args ["app.math/sum-values"]})
+                  b-callers (req (str rt) ws-b {:op :query :subcommand "callers"
+                                                :args [(get-in b-sum [:value 0 :id])]})
+                  b-export (req (str rt) ws-b {:op :export :format :edn})]
+              (is (empty? (get-in b-fmt [:value :matches])))
+              (is (empty? (get-in b-old [:value :matches])))
+              (is (= ["app.core/generate-ledger-report"]
+                     (mapv :qualified-name (:value b-new))))
+              (is (= #{"app.core/generate-ledger-report" "app.math"}
+                     (set (map :name (:value b-callers)))))
+              (is (not (str/includes? (:value b-export) "audit-sum")))
+              (is (not (str/includes? (pr-str b-callers) (str ws-a)))))
+
+            ;; Assert Clean Workspace C still sees unmodified base
+            (let [c-fmt (req (str rt) ws-c {:op :query :subcommand "find-symbol" :args ["format-total"]})
+                  c-audit (req (str rt) ws-c {:op :query :subcommand "find-symbol" :args ["audit-sum"]})
+                  c-export (req (str rt) ws-c {:op :export :format :edn})]
+              (is (= :base (get-in c-fmt [:meta :source])))
+              (is (= 1 (count (:value c-fmt))))
+              (is (empty? (get-in c-audit [:value :matches])))
+              (is (not (str/includes? (:value c-export) (str ws-a))))
+              (is (not (str/includes? (:value c-export) (str ws-b)))))
+
+            ;; Verify overlay.edn contains no absolute workspace paths
+            (let [repo-id (:repo-id (git/resolve-repo-id ws-a nil))
+                  ov-text (Files/readString (paths/overlay-data-path dd repo-id ws-a))]
+              (is (not (str/includes? ov-text (str ws-a))))))))
+      (finally
+        (delete-tree! tmp)))))
+
+(deftest phase-3-delta-lateon-embeddings-gc-import-and-systemd
+  (let [tmp (temp-dir "llm-context-e2e-p3-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")
+        sysd (.resolve tmp "systemd")]
+    (try
+      (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo") "ws-a" "ws-c")
+            ws-a (get clones "ws-a")
+            ws-c (get clones "ws-c")
+            repo-id (:repo-id (git/resolve-repo-id ws-a nil))]
+        (with-test-daemon rt dd {}
+          (fn [_]
+            ;; Workspace A adds uncommitted file with distinct natural-language doc.
+            (spit (str (.resolve ws-a "src/app/reconcile.clj"))
+                  (str "(ns app.reconcile\n"
+                       "  (:require [app.math :as math]))\n\n"
+                       "(defn reconcile-regional-tax\n"
+                       "  \"Reconcile anomalous ledger discrepancies across regional tax audits.\"\n"
+                       "  [entries]\n"
+                       "  (math/sum-values entries))\n"))
+
+            (testing "Delta ColBERT MaxSim + RRF finds uncommitted overlay function"
+              (let [hybrid-res (req (str rt) ws-a
+                                    {:op :query :subcommand "search"
+                                     :args ["anomalous tax audits" "--mode" "hybrid" "--explain"]})
+                    lateon-res (req (str rt) ws-a
+                                    {:op :query :subcommand "search"
+                                     :args ["anomalous tax audits" "--mode" "lateon-only" "--explain"]})
+                    h-top (first (get-in hybrid-res [:value :results]))
+                    l-top (first (get-in lateon-res [:value :results]))]
+                (is (= "app.reconcile/reconcile-regional-tax" (:qualified-name h-top)))
+                (is (contains? (:matched-by h-top) :lateon))
+                (is (= "app.reconcile/reconcile-regional-tax" (:qualified-name l-top)))
+                (is (= #{:lateon} (:matched-by l-top)))
+                (is (Files/isRegularFile (paths/overlay-embeddings-path dd repo-id ws-a)
+                                         (make-array LinkOption 0))))
+              ;; Clean workspace C does NOT see uncommitted ws-a semantic hits
+              (let [c-res (req (str rt) ws-c
+                               {:op :query :subcommand "search"
+                                :args ["anomalous tax audits" "--mode" "lateon-only" "--explain"]})]
+                (is (empty? (get-in c-res [:value :results])))))
+
+            (testing "Deleting ws-a allows maintenance gc to reclaim only ws-a overlay"
+              (delete-tree! ws-a)
+              (let [dry (req (str rt) nil {:op :maintenance-gc
+                                           :options {:dry-run? true :overlay-ttl-days 7 :keep-bases 2}})]
+                (is (= 1 (count (get-in dry [:value :eligible-overlays]))))
+                (is (= :missing-workspace
+                       (get-in dry [:value :eligible-overlays 0 :reason]))))
+              (let [live (req (str rt) nil {:op :maintenance-gc
+                                            :options {:dry-run? false :overlay-ttl-days 7 :keep-bases 2}})]
+                (is (= 1 (count (get-in live [:value :removed-overlays]))))
+                (is (not (Files/exists (paths/overlay-dir dd repo-id ws-a)
+                                       (make-array LinkOption 0))))
+                ;; Base snapshot & clean clone remain intact
+                (is (= 1 (count (:bases (first (maintenance/list-repos dd))))))
+                (is (= :base (get-in (req (str rt) ws-c {:op :query :subcommand "stats" :args []})
+                                     [:meta :source])))))))
+
+        (testing "Local database import works into a fresh global store"
+          (let [fresh-dd (.resolve tmp "dd-import")
+                local-ws (.resolve tmp "repo/ws-c")
+                proj (project/context (str local-ws))
+                settings (config/defaults)]
+            ((requiring-resolve 'llm-context.analysis.full/analyze!) proj settings nil)
+            (is (Files/isRegularFile (.resolve (:db-dir proj) "data.mdb")
+                                     (make-array LinkOption 0)))
+            (let [imported (maintenance/import-local! fresh-dd (str local-ws) settings nil)]
+              (is (true? (:verified? imported)))
+              (is (Files/isRegularFile
+                   (.resolve (paths/base-db-dir fresh-dd (:repo-id imported)
+                                                (:base-sha imported))
+                             "data.mdb")
+                   (make-array LinkOption 0)))
+              ;; Attempting second import rejects cleanly
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                                    #"already exists"
+                                    (maintenance/import-local! fresh-dd (str local-ws) settings nil))))))
+
+        (testing "systemd unit rendering and install/uninstall"
+          (let [res (systemd/install! {:systemd-dir (str sysd)
+                                       :executable "/opt/bin/llm-context"
+                                       :enable? false})]
+            (is (Files/isRegularFile (Paths/get (:socket-unit res) (make-array String 0))
+                                     (make-array LinkOption 0)))
+            (is (Files/isRegularFile (Paths/get (:service-unit res) (make-array String 0))
+                                     (make-array LinkOption 0)))
+            (let [sock-txt (Files/readString (Paths/get (:socket-unit res) (make-array String 0)))
+                  srv-txt (Files/readString (Paths/get (:service-unit res) (make-array String 0)))]
+              (is (str/includes? sock-txt "ListenStream=%t/llm-context/service.sock"))
+              (is (str/includes? srv-txt "ExecStart=/opt/bin/llm-context service foreground --global --systemd-socket")))
+            (let [uninstalled (systemd/uninstall! {:systemd-dir (str sysd)
+                                                   :skip-systemctl? true})]
+              (is (= 2 (count (:removed uninstalled))))
+              (is (not (Files/exists (.resolve sysd "llm-context.socket")
+                                     (make-array LinkOption 0))))))))
+      (finally
+        (delete-tree! tmp)))))
+
+(deftest phase-3-concurrent-multi-worktree-queries
+  (let [tmp (temp-dir "llm-context-e2e-conc-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo") "w1" "w2" "w3")
+            w1 (get clones "w1")
+            w2 (get clones "w2")
+            w3 (get clones "w3")]
+        (spit (str (.resolve w2 "src/app/w2_only.clj"))
+              "(ns app.w2-only)\n(defn w2-fn [] :w2)\n")
+        (spit (str (.resolve w3 "src/app/w3_only.clj"))
+              "(ns app.w3-only)\n(defn w3-fn [] :w3)\n")
+        (with-test-daemon rt dd {}
+          (fn [_]
+            (let [workers
+                  [(future
+                     (dotimes [_ 8]
+                       (let [r (req (str rt) w1 {:op :query :subcommand "find-symbol" :args ["compute-report"]})]
+                         (is (= :base (get-in r [:meta :source])))
+                         (is (= 1 (count (:value r)))))))
+                   (future
+                     (dotimes [_ 8]
+                       (let [r (req (str rt) w2 {:op :query :subcommand "find-symbol" :args ["w2-fn"]})
+                             absent (req (str rt) w2 {:op :query :subcommand "find-symbol" :args ["w3-fn"]})]
+                         (is (= :base+overlay (get-in r [:meta :source])))
+                         (is (= "app.w2-only/w2-fn" (:qualified-name (first (:value r)))))
+                         (is (every? #(= "src/app/w2_only.clj" (:file %)) (:value r)))
+                         (is (empty? (get-in absent [:value :matches]))))))
+                   (future
+                     (dotimes [_ 8]
+                       (let [ctx (req (str rt) w3 {:op :context :options {:focus "app.w3-only/w3-fn"
+                                                                          :depth 1
+                                                                          :max-tokens 2000
+                                                                          :format :edn}})]
+                         (is (= :base+overlay (get-in ctx [:meta :source])))
+                         (is (seq (get-in ctx [:value :focus-resolution :selected]))))))]]
+              (doseq [w workers]
+                @w)))))
+      (finally
+        (delete-tree! tmp)))))
+
+(deftest phase-1-real-child-jvm-autostart-flock-race-and-version-replacement
+  (let [tmp (temp-dir "llm-context-e2e-proc-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")
+        repo (.resolve tmp "repo")]
+    (try
+      (Files/createDirectories (.resolve repo "src/app")
+                               (make-array java.nio.file.attribute.FileAttribute 0))
+      (git! repo "init" "-b" "main")
+      (configure-git-user! repo)
+      (write-project-files! repo)
+      (git! repo "add" ".")
+      (git! repo "commit" "-m" "init")
+
+      (let [opts {:runtime-dir (str rt)
+                  :data-dir (str dd)
+                  :disable-sidecars? true}]
+        ;; Concurrent ensure-running! calls serialize on @service.start.lock and yield one PID
+        (let [f1 (future (global-client/ensure-running! opts))
+              f2 (future (global-client/ensure-running! opts))
+              d1 @f1
+              d2 @f2
+              pid1 (:pid d1)]
+          (is (= pid1 (:pid d2)))
+          (is (not= pid1 (lifecycle/current-pid)))
+          (is (lifecycle/pid-alive? pid1))
+
+          ;; Query over real Unix domain socket works cleanly without .llm-context/
+          (let [resp (global-client/request!
+                      (project/context (str repo))
+                      {:op :query :subcommand "stats" :args []}
+                      (assoc opts :ensure-running? false))]
+            (is (true? (:ok resp)))
+            (is (= :base (get-in resp [:meta :source])))
+            (is (not (Files/exists (.resolve repo ".llm-context") (make-array LinkOption 0)))))
+
+          ;; Simulated version mismatch triggers drain, exit of old PID, and restart with new PID
+          (lifecycle/write-descriptor!
+           rt (assoc d1 :version "0.0.0-old" :application-version "0.0.0-old"))
+          (is (= :version-mismatch (:status (global-client/probe opts))))
+          (let [d3 (global-client/ensure-running! opts)
+                pid3 (:pid d3)]
+            (is (not= pid1 pid3))
+            (is (not (lifecycle/pid-alive? pid1)))
+            (is (lifecycle/pid-alive? pid3)))
+
+          ;; Stop cleans descriptor, socket, and child process
+          (global-client/stop! opts)
+          (is (= :absent (:status (global-client/probe opts))))
+          (is (not (Files/exists (paths/socket-path rt) (make-array LinkOption 0))))))
+      (finally
+        (try (global-client/stop! {:runtime-dir (str rt)}) (catch Throwable _))
+        (delete-tree! tmp)))))

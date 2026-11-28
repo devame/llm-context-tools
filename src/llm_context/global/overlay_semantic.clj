@@ -30,12 +30,17 @@
       (-> (ByteBuffer/wrap bytes) (.order ByteOrder/LITTLE_ENDIAN) .asFloatBuffer (.get arr))
       {:tokens (long tokens) :dimension (long dimension) :values arr})))
 
-(defn- dot-product ^double [^floats left left-off ^floats right right-off ^long dim]
-  (loop [i 0 acc 0.0]
-    (if (= i dim)
-      acc
-      (recur (inc i) (+ acc (* (double (aget left (+ left-off i)))
-                               (double (aget right (+ right-off i)))))))))
+(defn- dot-product [left left-off right right-off dim]
+  (let [^floats left left
+        ^floats right right
+        left-off (long left-off)
+        right-off (long right-off)
+        dim (long dim)]
+    (loop [i 0 acc 0.0]
+      (if (= i dim)
+        acc
+        (recur (inc i) (+ acc (* (double (aget left (+ left-off i)))
+                                 (double (aget right (+ right-off i))))))))))
 
 (defn max-sim-score
   "Compute ColBERT MaxSim score between query and document token embeddings."

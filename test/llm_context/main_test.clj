@@ -5,6 +5,8 @@
             [llm-context.analysis.full :as analysis-full]
             [llm-context.cli :as cli]
             [llm-context.config :as config]
+            [llm-context.global.client :as global-client]
+            [llm-context.global.systemd :as global-systemd]
             [llm-context.main :as main]
             [llm-context.project :as project]
             [llm-context.runtime.setup :as runtime-setup]
@@ -43,6 +45,24 @@
           :command "analyze"
           :args ["--full"]}
          (cli/parse-args ["--quiet" "analyze" "-C" "/tmp/example" "--full"])))
+  (is (= {:project "/tmp/example"
+          :quiet? true
+          :local? true
+          :no-autostart? true
+          :repo-id "custom-repo"
+          :command "query"
+          :args ["stats"]}
+         (cli/parse-args ["--local" "--no-autostart" "--repo-id" "custom-repo"
+                          "--quiet" "query" "-C" "/tmp/example" "stats"])))
+  (is (= {:project "."
+          :quiet? false
+          :global? true
+          :command "service"
+          :args ["foreground"]}
+         (cli/parse-args ["--global" "service" "foreground"])))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                        #"requires an identifier"
+                        (cli/parse-args ["query" "--repo-id"])))
   (is (thrown-with-msg? clojure.lang.ExceptionInfo
                         #"requires a path"
                         (cli/parse-args ["analyze" "--project"]))))
@@ -172,7 +192,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-local-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         request (atom nil)]
     (with-redefs [service-client/request
                   (fn [_ payload options]
@@ -188,7 +209,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-incompatible-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         request (atom nil)]
     (with-redefs [store/graph-state (constantly :incompatible)
                   service-client/request
@@ -206,7 +228,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-local-analysis-progress-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :empty)
                   analysis-full/analyze!
@@ -224,7 +247,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-auto-service-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         started? (atom false)]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :empty)
@@ -244,7 +268,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-no-auto-service-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :empty)
                   analysis-full/analyze!
@@ -260,7 +285,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-auto-service-failure-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         error-output (java.io.StringWriter.)
         exit-code (binding [*err* error-output]
                     (with-redefs [service-client/request (fn [& _] nil)
@@ -283,7 +309,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-local-incompatible-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :incompatible)
                   analysis-full/analyze!
@@ -301,7 +328,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-analysis-check-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         checked? (atom false)]
     (with-redefs [service-client/request
                   (fn [& _]
@@ -323,7 +351,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         output (with-out-str
                  (is (zero? (cli/execute context "semantic"
                                          ["status" "--verbose"]))))]
@@ -334,7 +363,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-aggregate-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         status {:desired 4 :indexed 4 :pending 0 :leased 0 :failed 0 :dirty 0
                 :completeness :complete
                 :aggregate-analysis {:aggregates 2 :memberships 3
@@ -356,7 +386,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-service-timeout-query-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request
                   (fn [_ _]
                     {:ok false
@@ -372,7 +403,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-service-stop-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         output (with-out-str
                  (with-redefs [service-client/request (fn [& _] nil)]
                    (is (zero? (cli/execute context "service" ["stop"])))))]
@@ -382,7 +414,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-sync-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"requires a running project service"
@@ -400,7 +433,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-worker-failure-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         status {:indexed 0 :dirty 1 :pending 10 :leased 0 :failed 0
                 :runtime {:status :ready
                           :worker-status :failed
@@ -416,7 +450,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-sync-recovery-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         calls (atom 0)
         recovering {:indexed 0 :desired 1 :pending 1 :leased 0 :failed 0
                     :dirty 0 :completeness :partial
@@ -482,7 +517,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-maintenance-copy-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         request (atom nil)
         output (with-out-str
                  (with-redefs
@@ -505,7 +541,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-maintenance-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         requested? (atom false)
         output (with-out-str
                  (with-redefs [service-client/request
@@ -519,7 +556,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-maintenance-cleanup-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         calls (atom [])]
     (with-redefs [storage/cleanup-plan
                   (fn [_ _ days] (swap! calls conj [:plan days]) {:applied? false})
@@ -530,6 +568,44 @@
       (with-out-str (cli/execute context "maintenance"
                                 ["cleanup" "--older-than-days" "30" "--apply"])))
     (is (= [[:plan 30] [:apply 30]] @calls))))
+
+(deftest global-cli-flag-validation-and-routing
+  (let [root (Files/createTempDirectory
+              "llm-context-global-cli-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        context (assoc (project/context (str root)) :options {:quiet? true})]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"cannot be combined"
+                          (cli/execute context "analyze" ["--promote-base" "--overlay-only"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"cannot be combined with write flags"
+                          (cli/execute context "analyze" ["--check" "--promote-base"])))
+    (is (= {:dry-run? true :overlay-ttl-days 3 :keep-bases 1}
+           (#'cli/parse-gc-options ["--dry-run" "--overlay-ttl-days" "3" "--keep-bases" "1"]
+                                   {:dry-run? false})))
+    (is (= {:enable? true :executable "/usr/local/bin/llm-context"}
+           (#'cli/parse-install-systemd-options
+            ["--enable" "--executable" "/usr/local/bin/llm-context"])))
+    (let [requests (atom [])]
+      (with-redefs [global-client/request!
+                    (fn [_ payload _]
+                      (swap! requests conj payload)
+                      {:ok true :value {:dry-run? true :eligible-overlays []}})]
+        (let [out (with-out-str
+                    (is (zero? (cli/execute context "maintenance" ["gc" "--dry-run"]))))]
+          (is (str/includes? out ":dry-run? true"))
+          (is (= :maintenance-gc (:op (first @requests)))))))
+    (let [installed (atom nil)]
+      (with-redefs [global-systemd/install!
+                    (fn [opts]
+                      (reset! installed opts)
+                      {:socket-unit "/tmp/llm-context.socket"
+                       :service-unit "/tmp/llm-context.service"
+                       :enabled? false})]
+        (let [out (with-out-str
+                    (is (zero? (cli/execute context "service" ["install-systemd"]))))]
+          (is (str/includes? out "llm-context.socket"))
+          (is (= {:enable? false} @installed)))))))
 
 (deftest initialization-confirms-the-project-root
   (let [root (Files/createTempDirectory

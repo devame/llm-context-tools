@@ -381,9 +381,9 @@
                      (fn [g]
                        (merged-query/build-context
                         g ov options
-                        #(merged-query/resolve-symbol-focus
-                          g ov (:focus options)
-                          (max 1 (quot (:max-tokens options 8000) 8)))))))]
+                        (fn [_] (merged-query/resolve-symbol-focus
+                                  g ov (:focus options)
+                                  (max 1 (quot (:max-tokens options 8000) 8))))))))]
               (if (= :markdown (:format options))
                 (context/markdown packet)
                 packet))
@@ -534,22 +534,24 @@
              gc-future (future
                          (loop [next-gc-at (+ (System/currentTimeMillis) gc-interval-ms)]
                            (when @running
-                             (try
-                               (let [remaining (- next-gc-at (System/currentTimeMillis))]
-                                 (if (pos? remaining)
-                                   (do
-                                     (Thread/sleep (min 1000 remaining))
-                                     (recur next-gc-at))
-                                   (do
-                                     (when-let [apply-fn (requiring-resolve 'llm-context.global.maintenance/apply-gc!)]
-                                       (apply-fn data-dir {:overlay-ttl-days (get-in settings [:global :overlay-ttl-days] 7)
-                                                           :keep-bases (get-in settings [:global :keep-bases] 2)}
-                                                 (gc-callbacks registry pool)))
-                                     (recur (+ (System/currentTimeMillis) gc-interval-ms)))))
-                               (catch InterruptedException _)
-                               (catch Throwable _
-                                 (when @running
-                                   (recur (+ (System/currentTimeMillis) gc-interval-ms))))))))]
+                             (let [outcome
+                                   (try
+                                     (let [remaining (- next-gc-at (System/currentTimeMillis))]
+                                       (if (pos? remaining)
+                                         (do
+                                           (Thread/sleep (min 1000 remaining))
+                                           next-gc-at)
+                                         (do
+                                           (when-let [apply-fn (requiring-resolve 'llm-context.global.maintenance/apply-gc!)]
+                                             (apply-fn data-dir {:overlay-ttl-days (get-in settings [:global :overlay-ttl-days] 7)
+                                                                 :keep-bases (get-in settings [:global :keep-bases] 2)}
+                                                       (gc-callbacks registry pool)))
+                                           (+ (System/currentTimeMillis) gc-interval-ms))))
+                                     (catch InterruptedException _ ::stop)
+                                     (catch Throwable _
+                                       (+ (System/currentTimeMillis) gc-interval-ms)))]
+                               (when (and @running (not= ::stop outcome))
+                                 (recur outcome))))))]
          (try
            (lifecycle/write-descriptor! runtime-dir descriptor)
            (.addShutdownHook (Runtime/getRuntime) shutdown-hook)

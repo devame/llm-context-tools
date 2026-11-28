@@ -488,7 +488,7 @@
                      (str "missing " janet/catalog-resource))})
         janet-grammar-check
         (try
-          (with-open [provider (jtreesitter/open project)]
+          (with-open [provider (jtreesitter/open (assoc project :state-dir data-dir))]
             (parser/parse-source provider :language/janet "(def x 1)"))
           {:check :janet-grammar :required? true :ok? true
            :detail "packaged Tree-sitter Janet grammar"}

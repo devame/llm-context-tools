@@ -95,7 +95,7 @@
                        (MemorySegment/copy seg ValueLayout/JAVA_BYTE 0 buf (int off) (int n))
                        (int n))
                      (zero? n) -1
-                     :else (throw (IOException. "Native socket read failed"))))))))))))
+                     :else (throw (IOException. "Native socket read failed")))))))))))))
 
 (defn- fd-output-stream [^long client-fd]
   (let [^MethodHandle write-fn (:write @libc-handles)]
@@ -119,7 +119,7 @@
                                                        (object-array [(int client-fd) slice (long (- len written))])))]
                      (if (pos? n)
                        (recur (+ written (int n)))
-                       (throw (IOException. "Native socket write failed")))))))))))))
+                       (throw (IOException. "Native socket write failed"))))))))))))))
 
 (defrecord FdConnection [^int fd ^InputStream input-stream ^OutputStream output-stream]
   Closeable
