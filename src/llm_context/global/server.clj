@@ -68,6 +68,13 @@
     (when-not (or force-full? promote-base? overlay-only?)
       (repo/maybe-schedule-promotion! registry repo-entry workspace-root settings
                                       (:base-sha base-handle) delta))
+    (when (and ov
+               (or (= :ready (:status (semantic-pool/sidecar-status pool)))
+                   (fn? (:encode-fn pool))))
+      (try
+        ((requiring-resolve 'llm-context.global.overlay-semantic/maybe-warm-async!)
+         pool (:graph base-handle) ov settings)
+        (catch Throwable _)))
     {:repo-entry repo-entry
      :repo-info repo-info
      :base-handle base-handle
@@ -123,8 +130,8 @@
                         :default-candidate-count (get-in settings [:semantic :lateon-code :candidate-count])
                         :multi-candidate-count (get-in settings [:context :intent-candidate-count])})
             sem-future (future
-                         (query/semantic-search-attempt
-                          semantic-client settings term
+                         (merged-query/retrieve-base-semantic-with-overfetch!
+                          base-graph overlay semantic-client settings term
                           {:mode mode
                            :semantic-timeout-ms semantic-timeout-ms
                            :candidate-count (:candidate-count plan)}))
@@ -133,10 +140,11 @@
                                                   'llm-context.global.overlay-semantic/search-overlay-semantic)]
                               (future
                                 (try
-                                  (search-ov pool overlay settings term
+                                  (search-ov pool base-graph overlay settings term
                                              {:top-k (:candidate-count plan)
                                               :timeout-ms semantic-timeout-ms})
-                                  (catch Throwable _ [])))))
+                                  (catch Throwable _
+                                    {:candidates [] :overlay-semantic-freshness :unavailable})))))
             adv-future (when intent-rerank?
                          (future (advisory-attempt (semantic-pool/query-router pool) term)))
             semantic-attempt @sem-future
@@ -347,8 +355,8 @@
                                       :default-candidate-count (get-in settings [:semantic :lateon-code :candidate-count])
                                       :multi-candidate-count (get-in settings [:context :intent-candidate-count])})
                           sem-future (future
-                                       (query/semantic-search-attempt
-                                        sem-client settings term
+                                       (merged-query/retrieve-base-semantic-with-overfetch!
+                                        (:graph base-handle) ov sem-client settings term
                                         {:mode :hybrid
                                          :semantic-timeout-ms (:semantic-timeout-ms options)
                                          :candidate-count (:candidate-count plan)}))
@@ -357,10 +365,11 @@
                                                                 'llm-context.global.overlay-semantic/search-overlay-semantic)]
                                             (future
                                               (try
-                                                (search-ov pool ov settings term
+                                                (search-ov pool (:graph base-handle) ov settings term
                                                            {:top-k (:candidate-count plan)
                                                             :timeout-ms (:semantic-timeout-ms options)})
-                                                (catch Throwable _ [])))))
+                                                (catch Throwable _
+                                                  {:candidates [] :overlay-semantic-freshness :unavailable})))))
                           adv-future (when (:intent-rerank? options)
                                        (future (advisory-attempt (semantic-pool/query-router pool) term)))
                           semantic-attempt @sem-future

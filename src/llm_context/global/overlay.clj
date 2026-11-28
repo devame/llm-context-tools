@@ -349,7 +349,9 @@
            :raw-memberships raw-memberships
            :aggregates-by-owner aggregates-by-owner
            :overlay-counts overlay-counts
-           :embeddings-cache (atom nil))))
+           :embeddings-cache (atom nil)
+           :semantic-delta-cache (atom nil)
+           :encode-lock (Object.))))
 
 (defn- build-overlay-data [registry repo-entry base-handle workspace-root settings delta]
   (let [data-dir (:data-dir registry)

@@ -9,6 +9,7 @@
             [llm-context.context :as context]
             [llm-context.export :as export]
             [llm-context.global.merged-view :as merged-view]
+            [llm-context.global.overlay-semantic :as overlay-semantic]
             [llm-context.graph.read :as graph-read]
             [llm-context.intent :as intent]
             [llm-context.intent.reranker :as learned-reranker]
@@ -355,6 +356,72 @@
                            :limit 2000})]
         (count (filter #(contains? id-set (:to %)) edges))))))
 
+(defn surviving-base-candidate?
+  "Return true when a base LateOn candidate remains valid under the overlay:
+  deleted/modified-doc symbols are rejected, while untouched symbols in
+  modified files stay fresh when their document-hash matches."
+  [tombstone-file-ids reusable-hashes stale-syms candidate]
+  (let [meta (:metadata candidate)
+        sid (:llm_symbol_id meta)
+        fid (:llm_file_id meta)
+        dhash (:llm_document_hash meta)]
+    (cond
+      (contains? stale-syms sid) false
+      (contains? reusable-hashes sid) (= dhash (get reusable-hashes sid))
+      (contains? tombstone-file-ids fid) false
+      :else true)))
+
+(defn retrieve-base-semantic-with-overfetch!
+  "Query the base NextPlaid index and execute one bounded over-fetch when
+  overlay staleness rejects many candidates and starves target-k."
+  [base-graph overlay semantic-client config term
+   {:keys [mode semantic-timeout-ms candidate-count]}]
+  (let [lateon (get-in config [:semantic :lateon-code])
+        target-k (long (or candidate-count (:candidate-count lateon) 50))
+        effective-timeout (long (or semantic-timeout-ms
+                                    (:query-timeout-ms lateon)
+                                    1500))
+        started (System/currentTimeMillis)
+        first-attempt (query/semantic-search-attempt
+                       semantic-client config term
+                       {:mode mode
+                        :semantic-timeout-ms effective-timeout
+                        :candidate-count target-k})]
+    (if (or (nil? overlay)
+            (= :fts-only (retrieval-mode/normalize mode))
+            (not= :ok (:status first-attempt))
+            (empty? (:candidates first-attempt)))
+      first-attempt
+      (let [raw (:candidates first-attempt)
+            delta (overlay-semantic/semantic-delta base-graph overlay config)
+            tombstone-file-ids (:tombstone-file-ids overlay)
+            reusable (:reusable-base-hashes delta)
+            stale (:stale-base-symbol-ids delta)
+            surviving-count (count (filter #(surviving-base-candidate?
+                                             tombstone-file-ids reusable stale %)
+                                           raw))
+            rejected-count (- (count raw) surviving-count)
+            remaining-ms (- effective-timeout (- (System/currentTimeMillis) started))]
+        (if (and (pos? rejected-count)
+                 (< surviving-count target-k)
+                 (>= (count raw) target-k)
+                 (>= remaining-ms 150))
+          (let [overfetch-k (min 200 (+ target-k (* 2 rejected-count)))
+                second-attempt (query/semantic-search-attempt
+                                semantic-client config term
+                                {:mode mode
+                                 :semantic-timeout-ms remaining-ms
+                                 :candidate-count overfetch-k})]
+            (if (and (= :ok (:status second-attempt))
+                     (seq (:candidates second-attempt)))
+              (assoc second-attempt
+                     :latency-ms (+ (long (:latency-ms first-attempt 0))
+                                    (long (:latency-ms second-attempt 0)))
+                     :overfetched? true
+                     :overfetch-candidate-count overfetch-k)
+              first-attempt))
+          first-attempt)))))
+
 (defn- fuse-merged-search
   [base-graph overlay config term semantic-attempt overlay-candidates
    {:keys [mode source-preference intent-rerank? seed-mode max-seeds
@@ -397,10 +464,15 @@
         (if (= :fts-only mode)
           (hybrid/fts-explain lexical-results)
           (let [lateon (get-in config [:semantic :lateon-code])
+                delta (overlay-semantic/semantic-delta base-graph overlay config)
+                ov-map? (map? overlay-candidates)
+                ov-cands (vec (if ov-map? (:candidates overlay-candidates) overlay-candidates))
                 tombstone-file-ids (:tombstone-file-ids overlay)
+                reusable (:reusable-base-hashes delta)
+                stale-syms (:stale-base-symbol-ids delta)
                 raw-base (:candidates semantic-attempt)
-                surviving-base (remove #(contains? tombstone-file-ids
-                                                   (get-in % [:metadata :llm_file_id]))
+                surviving-base (filter #(surviving-base-candidate?
+                                         tombstone-file-ids reusable stale-syms %)
                                        raw-base)
                 ;; Keep fresh base candidates validated against base DB and merge with overlay candidates
                 base-ids (mapv #(get-in % [:metadata :llm_symbol_id]) surviving-base)
@@ -413,8 +485,8 @@
                                                      (state/watermark base-graph reconcile/provider)))
                 current-pred @(ns-resolve 'llm-context.semantic.hybrid 'current-candidate?)
                 collapse-fn @(ns-resolve 'llm-context.semantic.hybrid 'collapse-chunks)
-                fresh-base (filter #(current-pred lateon base-syms op-state %) surviving-base)
-                all-semantic (->> (concat fresh-base overlay-candidates)
+                fresh-base (vec (filter #(current-pred lateon base-syms op-state %) surviving-base))
+                all-semantic (->> (concat fresh-base ov-cands)
                                   collapse-fn)
                 semantic-ids (mapv #(get-in % [:metadata :llm_symbol_id]) all-semantic)
                 lexical-ids (if (= :lateon-only mode) [] (vec (keep :id lexical-results)))
@@ -441,13 +513,19 @@
                                             (comp - :score)
                                             :qualified-name))
                              (mapv #(dissoc % ::exact?)))
-                raw-count (+ (count raw-base) (count overlay-candidates))
+                raw-count (+ (count raw-base) (count ov-cands))
                 accepted-count (count all-semantic)
-                sem-status (if (and (= :ok (:status semantic-attempt)) (zero? raw-count))
+                rejected-count (max 0 (- (count raw-base) (count fresh-base)))
+                sem-status (cond
+                             (and (seq ov-cands)
+                                  (contains? #{:unavailable :no-matches} (:status semantic-attempt)))
+                             :ok
+
+                             (and (= :ok (:status semantic-attempt)) (zero? raw-count))
                              :no-matches
-                             (if (and (seq overlay-candidates) (= :unavailable (:status semantic-attempt)))
-                               :ok
-                               (:status semantic-attempt)))]
+
+                             :else
+                             (:status semantic-attempt))]
             {:results results
              :retrieval (cond-> {:mode mode
                                  :status sem-status
@@ -457,8 +535,20 @@
                                  :fallback? (and (= :hybrid mode) (not= :ok sem-status))
                                  :raw-candidate-count raw-count
                                  :accepted-fresh-candidate-count accepted-count
-                                 :rejected-stale-candidate-count (- raw-count accepted-count)}
-                          (:error semantic-attempt) (assoc :error (:error semantic-attempt)))}))
+                                 :rejected-stale-candidate-count rejected-count
+                                 :overlay-semantic-freshness (if ov-map?
+                                                               (or (:overlay-semantic-freshness overlay-candidates) :complete)
+                                                               :complete)
+                                 :overlay-reused-base-symbols (:reused-count delta)
+                                 :overlay-delta-chunks (:delta-chunk-count delta)
+                                 :overlay-encoded-chunks (if ov-map?
+                                                           (or (:delta-chunks-encoded overlay-candidates) (count ov-cands))
+                                                           (count ov-cands))}
+                          (:overfetched? semantic-attempt)
+                          (assoc :base-overfetched? true
+                                 :base-overfetch-candidate-count (:overfetch-candidate-count semantic-attempt))
+                          (:error semantic-attempt)
+                          (assoc :error (:error semantic-attempt)))}))
         agg-ev (graph-read/aggregates-for-symbols db (mapv :id (:results response)))
         response (update response :results
                          (fn [rs]

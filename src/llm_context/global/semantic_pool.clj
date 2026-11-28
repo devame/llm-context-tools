@@ -12,7 +12,64 @@
             [llm-context.semantic.state :as semantic-state]
             [llm-context.semantic.worker :as semantic-worker])
   (:import [java.nio.file Files Path]
-           [java.util.concurrent TimeUnit]))
+           [java.util Collections LinkedHashMap Map]
+           [java.util.concurrent ExecutorService Executors ThreadFactory TimeUnit]))
+
+(def ^:private default-embedding-cache-entries 4096)
+
+(defn- create-embedding-cache [max-entries]
+  (let [limit (int max-entries)]
+    (Collections/synchronizedMap
+     (proxy [LinkedHashMap] [(int 128) (float 0.75) true]
+       (removeEldestEntry [_]
+         (> (.size ^LinkedHashMap this) limit))))))
+
+(defn get-cached-embedding
+  "Look up a cached token embedding by [model-revision document-version document-hash chunk-index]."
+  [pool cache-key]
+  (when-let [^Map cache (:embedding-cache pool)]
+    (.get cache cache-key)))
+
+(defn put-cached-embedding!
+  "Store a computed token embedding in the daemon-wide content-addressed LRU."
+  [pool cache-key embedding]
+  (when (and pool cache-key embedding)
+    (when-let [^Map cache (:embedding-cache pool)]
+      (.put cache cache-key embedding)
+      embedding)))
+
+(defn overlay-encode-inflight?
+  "True when an asynchronous overlay delta encoding job for job-key is running or queued."
+  [pool job-key]
+  (when-let [inflight (:overlay-encoding-inflight pool)]
+    (contains? @inflight job-key)))
+
+(defn submit-overlay-encode!
+  "Schedule f once per job-key on the single-threaded overlay encoder pool."
+  [pool job-key f]
+  (let [running (:running pool)
+        inflight (:overlay-encoding-inflight pool)
+        ^ExecutorService exec (:overlay-encoder pool)]
+    (when (and running inflight exec @running (not (.isShutdown exec)))
+      (let [added? (locking inflight
+                     (when-not (contains? @inflight job-key)
+                       (swap! inflight conj job-key)
+                       true))]
+        (if added?
+          (try
+            (.submit exec
+                     ^Runnable
+                     (fn []
+                       (try
+                         (f)
+                         (catch Throwable _)
+                         (finally
+                           (swap! inflight disj job-key)))))
+            true
+            (catch Throwable _
+              (swap! inflight disj job-key)
+              false))
+          false)))))
 
 (defn- pool-project [^Path runtime-dir ^Path data-dir]
   (paths/ensure-dir-0700! runtime-dir)
@@ -241,10 +298,20 @@
                                                   :starting :disabled)
                      :encode-fn encode-fn
                      :vram (query-gpu-vram)})
+        embedding-cache (create-embedding-cache default-embedding-cache-entries)
+        overlay-inflight (atom #{})
+        overlay-factory (reify ThreadFactory
+                          (newThread [_ r]
+                            (doto (Thread. r "llm-context-overlay-encode")
+                              (.setDaemon true))))
+        overlay-encoder (Executors/newSingleThreadExecutor overlay-factory)
         pool {:state state
               :running running
               :prepared-bases prepared-bases
               :encode-fn encode-fn
+              :embedding-cache embedding-cache
+              :overlay-encoding-inflight overlay-inflight
+              :overlay-encoder overlay-encoder
               :config cfg
               :project proj}
         sem-future (when semantic-enabled?
@@ -259,6 +326,8 @@
 (defn stop! [pool]
   (when pool
     (reset! (:running pool) false)
+    (when-let [^ExecutorService exec (:overlay-encoder pool)]
+      (.shutdownNow exec))
     (let [s @(:state pool)]
       (when-let [rt (:query-router-runtime s)]
         (try (intent-router/stop! rt) (catch Throwable _)))

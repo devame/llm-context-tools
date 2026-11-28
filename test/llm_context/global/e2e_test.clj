@@ -665,3 +665,199 @@
                      (reduce + 0 (vals (get-in del-add-stats [:value :languages])))))))))
       (finally
         (delete-tree! tmp)))))
+
+(defn- big-clj-source [edited-fn00? include-fn19? shift-lines?]
+  (str "(ns app.big)\n\n"
+       (when shift-lines? "\n\n\n")
+       "(defn fn-00\n"
+       (if edited-fn00?
+         "  \"Modified stage zero behavior for overfetchtok urgent calibration.\"\n"
+         "  \"Baseline stage zero behavior for bigpipeline coreflow overfetchtok urgent calibration.\"\n")
+       "  [x]\n  (+ x " (if edited-fn00? 100 0) "))\n\n"
+       (str/join
+        "\n"
+        (for [i (range 1 (if include-fn19? 20 19))]
+          (format (str "(defn fn-%02d\n"
+                       "  \"Process stage %02d for bigpipeline coreflow overfetchtok%s.\"\n"
+                       "  [x]\n  (+ x %d))\n")
+                  i i (if (= i 19) " urgent" "") i)))))
+
+(defn- scoring-semantic-client [docs-atom search-calls-atom]
+  (reify semantic-index/SemanticIndex
+    (index-health [_] {:healthy? true :model-ready? true :version-ready? true :ready? true})
+    (ensure-index! [_] {:created? false})
+    (add-documents! [_ ds]
+      (doseq [d ds]
+        (swap! docs-atom assoc (:id d) d))
+      {:ok true})
+    (delete-symbols! [_ ids]
+      (let [id-set (set ids)]
+        (swap! docs-atom #(into {} (remove (fn [[_ d]] (contains? id-set (:symbol-id d))) %))))
+      {:ok true})
+    (indexed-documents [_ ids]
+      (let [id-set (set ids)]
+        (->> (vals @docs-atom)
+             (filter #(contains? id-set (:symbol-id %)))
+             vec)))
+    (indexed-chunk-count [_ sym-id doc-hash]
+      (count (filter #(and (= sym-id (:symbol-id %))
+                           (or (nil? doc-hash) (= doc-hash (:document-hash %))))
+                     (vals @docs-atom))))
+    (search-text [_ query opts]
+      (swap! search-calls-atom conj {:query query :top-k (:top-k opts)})
+      (let [q-toks (distinct (re-seq #"[a-z0-9_-]+" (str/lower-case (or query ""))))]
+        (->> (vals @docs-atom)
+             (remove #(= "semantic-generation" (:file-id %)))
+             (keep (fn [d]
+                     (let [txt (str/lower-case (or (:text d) ""))
+                           score (double (count (filter #(str/includes? txt %) q-toks)))]
+                       (when (pos? score)
+                         {:document-id (:id d)
+                          :score score
+                          :metadata {:llm_symbol_id (:symbol-id d)
+                                     :llm_file_id (:file-id d)
+                                     :llm_document_hash (:document-hash d)
+                                     :llm_model_revision (:model-revision d)
+                                     :llm_document_version (:document-version d)
+                                     :llm_chunk_index (:chunk-index d)}}))))
+             (sort-by (juxt (comp - :score) :document-id))
+             (take (long (or (:top-k opts) 50)))
+             vec)))
+    (close-index! [_] nil)))
+
+(deftest overlay-symbol-level-doc-hash-reuse-delta-lateon-and-overfetch
+  (let [tmp (temp-dir "llm-context-e2e-doc-hash-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [bare (.resolve tmp "origin.git")
+            seed (.resolve tmp "seed")
+            ws-a (.resolve tmp "ws-a")
+            ws-c (.resolve tmp "ws-c")
+            docs-atom (atom {})
+            search-calls (atom [])
+            encoded-docs (atom [])
+            client (scoring-semantic-client docs-atom search-calls)
+            encode-fn (fn [texts opts]
+                        (when (= :document (:input-type opts))
+                          (swap! encoded-docs into texts))
+                        (deterministic-encode-fn texts opts))
+            settings (-> (config/defaults)
+                         (assoc-in [:semantic :providers] [:lateon-code])
+                         (assoc-in [:semantic :lateon-code :enabled] true)
+                         (assoc-in [:semantic :lateon-code :idle-poll-ms] 50)
+                         (assoc-in [:context :query-router :enabled] false)
+                         (assoc-in [:context :candidate-reranker :enabled] false))]
+        (Files/createDirectories bare (make-array FileAttribute 0))
+        (git! bare "init" "--bare" "-b" "main")
+        (git! tmp "clone" (str bare) (str seed))
+        (configure-git-user! seed)
+        (Files/createDirectories (.resolve seed "src/app") (make-array FileAttribute 0))
+        (spit (str (.resolve seed "src/app/big.clj")) (big-clj-source false true false))
+        (spit (str (.resolve seed "src/app/extra.clj"))
+              (str "(ns app.extra)\n\n"
+                   (str/join "\n"
+                             (for [i (range 40)]
+                               (format "(defn extra-%02d\n  \"Helper %02d for overfetchtok batching.\"\n  [x]\n  (+ x %d))\n"
+                                       i i i)))))
+        (git! seed "add" ".")
+        (git! seed "commit" "-m" "initial")
+        (git! seed "push" "-u" "origin" "main")
+        (doseq [c [ws-a ws-c]]
+          (git! tmp "clone" (str bare) (str c))
+          (configure-git-user! c))
+
+        (with-test-daemon rt dd
+          {:settings settings
+           :encode-fn encode-fn
+           :runtime-factory (fn [_ _]
+                              {:status :ready
+                               :client client
+                               :client-for-index (fn [_] client)
+                               :endpoint "http://127.0.0.1:0"
+                               :inference {:accelerator :cpu :quantization :int8}})}
+          (fn [_]
+            ;; Warm base cleanly from ws-c and wait until background worker finishes indexing all 60+ symbols
+            (req (str rt) ws-c {:op :query :subcommand "stats" :args []})
+            (let [deadline (+ (System/currentTimeMillis) 15000)]
+              (loop []
+                (let [st (req (str rt) ws-c {:op :semantic-status})]
+                  (when-not (and (= :complete (get-in st [:value :completeness]))
+                                 (>= (get-in st [:value :indexed] 0) 60))
+                    (when (>= (System/currentTimeMillis) deadline)
+                      (throw (ex-info "Timed out waiting for base semantic indexing in test" st)))
+                    (Thread/sleep 50)
+                    (recur)))))
+
+            (testing "1. Unchanged functions inside a modified overlay file reuse base LateOn embeddings"
+              (spit (str (.resolve ws-a "src/app/big.clj")) (big-clj-source true true true))
+              (reset! encoded-docs [])
+              (reset! search-calls [])
+              (let [res (req (str rt) ws-a
+                             {:op :query :subcommand "search"
+                              :args ["bigpipeline coreflow" "--mode" "lateon-only" "--explain"]})
+                    hits (get-in res [:value :results])
+                    by-qname (into {} (map (juxt :qualified-name identity)) hits)
+                    ret (get-in res [:value :retrieval])]
+                (is (= :complete (:overlay-semantic-freshness ret)))
+                ;; app.big namespace + fn-01..fn-19 = 20 unchanged symbols in big.clj reuse base hashes
+                (is (>= (:overlay-reused-base-symbols ret) 19))
+                ;; Only modified fn-00 needed delta encoding (never the 19 untouched siblings)
+                (is (= 1 (count @encoded-docs)))
+                (is (str/includes? (first @encoded-docs) "fn-00"))
+                (doseq [i (range 1 20)
+                        :let [qn (format "app.big/fn-%02d" i)
+                              hit (get by-qname qn)]]
+                  (is hit (str "Missing untouched base LateOn hit for " qn))
+                  (is (contains? (:matched-by hit) :lateon))
+                  (is (= (str (.normalize (.resolve ws-a "src/app/big.clj")))
+                         (:workspace-file hit))))))
+
+            (testing "2. Brand-new overlay function without overlapping identifier tokens ranks via LateOn"
+              (spit (str (.resolve ws-a "src/app/settlement.clj"))
+                    (str "(ns app.settlement)\n\n"
+                         "(defn reconcile-clearinghouse-settlement\n"
+                         "  \"Cryptographic escrow ledger verification across clearinghouses.\"\n"
+                         "  [tx]\n  tx)\n"))
+              (let [res (req (str rt) ws-a
+                             {:op :query :subcommand "search"
+                              :args ["cryptographic escrow verification" "--mode" "lateon-only" "--explain"]})
+                    top (first (get-in res [:value :results]))]
+                (is (= "app.settlement/reconcile-clearinghouse-settlement" (:qualified-name top)))
+                (is (= #{:lateon} (:matched-by top)))
+                (is (= (str (.normalize (.resolve ws-a "src/app/settlement.clj")))
+                       (:workspace-file top)))))
+
+            (testing "3. Deleted overlay symbol is excluded from FTS & LateOn while staying live in clean checkout"
+              (spit (str (.resolve ws-a "src/app/big.clj")) (big-clj-source true false true))
+              (let [a-lateon (req (str rt) ws-a
+                                  {:op :query :subcommand "search"
+                                   :args ["fn-19 bigpipeline" "--mode" "lateon-only" "--explain"]})
+                    a-hybrid (req (str rt) ws-a
+                                  {:op :query :subcommand "search"
+                                   :args ["fn-19" "--mode" "hybrid" "--explain"]})
+                    c-lateon (req (str rt) ws-c
+                                  {:op :query :subcommand "search"
+                                   :args ["fn-19 bigpipeline" "--mode" "lateon-only" "--explain"]})]
+                (is (not-any? #(= "app.big/fn-19" (:qualified-name %))
+                              (get-in a-lateon [:value :results])))
+                (is (not-any? #(= "app.big/fn-19" (:qualified-name %))
+                              (get-in a-hybrid [:value :results])))
+                (is (some #(and (= "app.big/fn-19" (:qualified-name %))
+                                (contains? (:matched-by %) :lateon))
+                          (get-in c-lateon [:value :results])))))
+
+            (testing "4. High stale rejections trigger bounded base over-fetch"
+              (reset! search-calls [])
+              (let [res (req (str rt) ws-a
+                             {:op :query :subcommand "search"
+                              :args ["overfetchtok urgent" "--mode" "lateon-only" "--explain"]})
+                    ret (get-in res [:value :retrieval])
+                    top-ks (mapv :top-k @search-calls)]
+                (is (true? (:base-overfetched? ret)))
+                (is (= 54 (:base-overfetch-candidate-count ret)))
+                (is (= [50 54] top-ks))
+                ;; fn-00 (modified) and fn-19 (deleted) rejected in base
+                (is (= 2 (:rejected-stale-candidate-count ret))))))))
+      (finally
+        (delete-tree! tmp)))))
