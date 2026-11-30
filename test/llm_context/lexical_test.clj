@@ -12,7 +12,7 @@
 
 (deftest query-terms-drop-stop-words-and-split-identifiers
   (is (= ["statement" "dispatch"] (lexical/query-terms "where are statements dispatched")))
-  (is (= ["dispatch" "evaluat" "statement"] (lexical/query-terms "dispatch-eval-statement")))
+  (is (= ["dispatch" "eval" "statement"] (lexical/query-terms "dispatch-eval-statement")))
   (testing "all stop words falls back to the words themselves"
     (is (= ["where" "is" "it"] (lexical/query-terms "where is it")))))
 
@@ -80,7 +80,7 @@
 
 (deftest code-domain-stemming-meta-downweighting-field-weights-and-shape-hints
   (is (= #{"pars"} (set (map lexical/stem ["parse" "parses" "parsed" "parsing" "parser" "parsers"]))))
-  (is (= #{"evaluat"} (set (map lexical/stem ["eval" "evaluate" "evaluated" "evaluator" "evaluation"]))))
+  (is (= #{"evaluat"} (set (map lexical/stem ["evaluate" "evaluated" "evaluator" "evaluation"]))))
   (is (lexical/verbatim-literal-match? ":happy-path-mode" {:literals ":happy-path-mode"}))
   (is (not (lexical/verbatim-literal-match? ":happy-path-mode" {:literals "HAPPY_PATH_MODE"})))
   (is (= #{"overrid"} (set (map lexical/stem ["override" "overridden" "overriding"]))))

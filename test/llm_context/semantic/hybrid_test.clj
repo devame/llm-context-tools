@@ -569,7 +569,45 @@
                                  :file "src/ui.cljs"
                                  :literals "HAPPY_PATH_MODE"
                                  :kind :symbol.kind/function
-                                 :platform :cljs}}
+                                 :platform :cljs}
+                 "symbol:lower-lex-sem" {:id "symbol:lower-lex-sem"
+                                         :name "new-cl-state"
+                                         :qualified-name "state/new-cl-state"
+                                         :file "src/state.janet"
+                                         :literals ":happy-path-mode"
+                                         :kind :symbol.kind/function
+                                         :platform :janet}
+                 "symbol:happy-ui" {:id "symbol:happy-ui"
+                                    :name "happy-path-toggle"
+                                    :qualified-name "ui/happy-path-toggle"
+                                    :file "src/input.cljs"
+                                    :literals ":happy-path-mode"
+                                    :kind :symbol.kind/function
+                                    :platform :cljs}
+                 "symbol:pad-1" {:id "symbol:pad-1" :name "p1" :qualified-name "p/p1"
+                                 :file "src/p.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}
+                 "symbol:pad-2" {:id "symbol:pad-2" :name "p2" :qualified-name "p/p2"
+                                 :file "src/p.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}
+                 "symbol:pad-3" {:id "symbol:pad-3" :name "p3" :qualified-name "p/p3"
+                                 :file "src/p.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}
+                 "symbol:pad-4" {:id "symbol:pad-4" :name "p4" :qualified-name "p/p4"
+                                 :file "src/p.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}
+                 "symbol:sem-1" {:id "symbol:sem-1" :name "s1" :qualified-name "s/s1"
+                                 :file "src/s.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}
+                 "symbol:sem-2" {:id "symbol:sem-2" :name "s2" :qualified-name "s/s2"
+                                 :file "src/s.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}
+                 "symbol:sem-3" {:id "symbol:sem-3" :name "s3" :qualified-name "s/s3"
+                                 :file "src/s.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}
+                 "symbol:sem-4" {:id "symbol:sem-4" :name "s4" :qualified-name "s/s4"
+                                 :file "src/s.janet" :literals ":happy-path-mode"
+                                 :kind :symbol.kind/function :platform :janet}}
         alias-vs-impl (hybrid/fuse-ranked-ids
                        symbols "queue multi program evaluate"
                        ["symbol:alias" "symbol:impl"]
@@ -582,7 +620,17 @@
         lit-order (hybrid/fuse-ranked-ids
                    symbols ":happy-path-mode"
                    ["symbol:cross" "symbol:verbatim"]
-                   ["symbol:cross" "symbol:verbatim"])]
+                   ["symbol:cross" "symbol:verbatim"])
+        lit-fts-priority (hybrid/fuse-ranked-ids
+                          symbols ":happy-path-mode"
+                          ["symbol:pad-1" "symbol:pad-2" "symbol:pad-3"
+                           "symbol:verbatim" "symbol:pad-4"
+                           "symbol:lower-lex-sem" "symbol:happy-ui"]
+                          ["symbol:sem-1" "symbol:sem-2" "symbol:sem-3" "symbol:sem-4"
+                           "symbol:happy-ui" "symbol:lower-lex-sem"])]
     (is (= ["symbol:impl" "symbol:alias"] (mapv :id alias-vs-impl)))
     (is (= "symbol:alias" (:id (first exact-alias))))
-    (is (= ["symbol:verbatim" "symbol:cross"] (mapv :id lit-order)))))
+    (is (= ["symbol:verbatim" "symbol:cross"] (mapv :id lit-order)))
+    (is (= "symbol:verbatim"
+           (first (filter #(#{"symbol:verbatim" "symbol:lower-lex-sem" "symbol:happy-ui"} %)
+                          (mapv :id lit-fts-priority)))))))

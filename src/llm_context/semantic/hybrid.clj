@@ -140,6 +140,8 @@
          lex-set (set lex-keys)
          sem-set (set sem-keys)
          trimmed (str/trim (or term ""))
+         single-token-query? (and (not (str/blank? trimmed))
+                                  (not (str/includes? trimmed " ")))
          terms (lexical/query-terms term)
          term-count (count terms)
          prose-query? (and (str/includes? trimmed " ") (> term-count 2))
@@ -207,8 +209,12 @@
                    verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
                    lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
                                 verbatim-lit-bonus)
-                   base-rrf (+ (get lex-scores k 0.0)
-                               (* semantic-weight (get sem-scores k 0.0))
+                   lit-lex-priority? (and lit? single-token-query?
+                                          (seq lex-keys) (seq sem-keys))
+                   lex-weight (if lit-lex-priority? 1.8 1.0)
+                   sem-weight (if lit-lex-priority? 0.25 semantic-weight)
+                   base-rrf (+ (* lex-weight (get lex-scores k 0.0))
+                               (* sem-weight (get sem-scores k 0.0))
                                lit-bonus)
                    raw-score (if (and score-aware? (not exact?) (not lit?))
                                (let [norm-sem (cond

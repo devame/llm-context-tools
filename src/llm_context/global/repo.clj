@@ -3,6 +3,7 @@
   import, and asynchronous base promotion."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
+            [datalevin.core :as d]
             [llm-context.analysis.full :as full]
             [llm-context.analysis.incremental :as incremental]
             [llm-context.config :as config]
@@ -262,6 +263,7 @@
                               :config cfg
                               :project proj
                               :index-name (get-in cfg [:semantic :lateon-code :index-name])
+                              :freshness-cache (atom nil)
                               :last-used (atom (System/currentTimeMillis))}]
                   (swap! bases assoc base-sha handle)
                   handle)))))))
@@ -524,17 +526,54 @@
                            (finally
                              (swap! (:promotions registry) disj key))))))))))))
 
+(defn- any-semantic-dirty? [db provider]
+  (boolean (d/q '[:find ?d .
+                  :in $ ?p
+                  :where [?d :semantic.dirty/provider ?p]]
+                db provider)))
+
+(defn- any-active-semantic-job? [db provider]
+  (boolean (d/q '[:find ?j .
+                  :in $ ?p
+                  :where
+                  [?j :semantic.job/provider ?p]
+                  [?j :semantic.job/status ?s]
+                  [(contains? #{:pending :leased} ?s)]]
+                db provider)))
+
 (defn semantic-freshness
   "Return :complete when no semantic jobs or dirty markers remain on base-handle, else :syncing."
   [base-handle settings]
   (if-not (semantic-reconcile/enabled? settings)
     :complete
-    (let [summary (semantic-state/semantic-summary
-                   (:graph base-handle) semantic-reconcile/provider
-                   (System/currentTimeMillis))]
-      (if (and (zero? (:pending summary 0))
-               (zero? (:leased summary 0))
-               (zero? (:dirty summary 0))
-               (= :complete (:completeness summary)))
-        :complete
-        :syncing))))
+    (let [graph (:graph base-handle)
+          db (store/database graph)
+          provider semantic-reconcile/provider]
+      (if (or (any-semantic-dirty? db provider)
+              (any-active-semantic-job? db provider))
+        (do
+          (when-let [cache (:freshness-cache base-handle)]
+            (reset! cache nil))
+          :syncing)
+        (let [wm (semantic-state/watermark graph provider)
+              gen (some-> (:generation base-handle) deref)
+              cache-key [gen
+                         (:semantic.watermark/state wm)
+                         (:semantic.watermark/graph-revision wm)
+                         (:semantic.watermark/last-success-at wm)
+                         (:semantic.watermark/index-generation wm)]
+              cache (:freshness-cache base-handle)
+              cached (when cache @cache)]
+          (if (and cached (= cache-key (:key cached)))
+            (:value cached)
+            (let [summary (semantic-state/semantic-summary
+                           graph provider (System/currentTimeMillis))
+                  freshness (if (and (zero? (:pending summary 0))
+                                     (zero? (:leased summary 0))
+                                     (zero? (:dirty summary 0))
+                                     (= :complete (:completeness summary)))
+                              :complete
+                              :syncing)]
+              (when cache
+                (reset! cache {:key cache-key :value freshness}))
+              freshness)))))))
