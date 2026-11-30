@@ -190,18 +190,26 @@
                                            (lexical/normalize-identifier (:qualified-name symbol))
                                            norm-needle)))
                        tier (cond exact? 0 lit? 1 norm-sub? 2 :else 3)
-                       wcov (lexical/field-weighted-coverage terms weights (get stem-map id))
+                       wcov (if lit?
+                              (lexical/weighted-coverage
+                               terms weights (reduce set/union #{} (vals (get stem-map id))))
+                              (lexical/field-weighted-coverage terms weights (get stem-map id)))
                        shape-bonus (lexical/intent-shape-bonus term symbol)
                        raw-fts (get fulltext-scores id 0.0)
                        norm-fts (if (and (pos? max-fts)
                                          (Double/isFinite (double raw-fts)))
                                   (/ (double raw-fts) max-fts)
                                   0.0)
-                       lit-bonus (* 0.05 (min 3 (max 0 (dec lit-count))))
+                       lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
+                                    (if (and lit? (lexical/verbatim-literal-match? term symbol))
+                                      0.08
+                                      0.0))
                        blended (+ (* 0.65 wcov) (* 0.35 norm-fts) lit-bonus shape-bonus)
                        score (if (or exact? lit?)
                                blended
-                               (hybrid/container-damping term false symbol blended))]
+                               (->> blended
+                                    (hybrid/container-damping term false symbol)
+                                    (hybrid/alias-damping false symbol)))]
                    (assoc symbol
                           ::tier tier
                           ::score score))))
@@ -531,7 +539,9 @@
                         {:candidate-count (:candidate-count options)
                          :timeout-ms (:semantic-timeout-ms options)})))))
 
-(defn- intent-lexical-results [graph term limit enabled?]
+(defn intent-lexical-results
+  "Retrieve bounded lexical and (when intent-rerank? is set) aggregate candidates."
+  [graph term limit enabled?]
   (let [channels (if enabled?
                    [(symbols graph term limit)
                     (aggregate-symbols graph term limit)]
@@ -595,7 +605,7 @@
     graph config term semantic-attempt {}))
   ([graph config term semantic-attempt options-or-mode]
    (let [{:keys [mode source-preference intent-rerank? seed-mode max-seeds
-                 intent-advisory candidate-reranker]}
+                 intent-advisory candidate-reranker precomputed-lexical-results]}
          (if (map? options-or-mode)
            options-or-mode
            {:mode options-or-mode})
@@ -622,8 +632,11 @@
          candidate-limit (or (:candidate-count plan)
                              (get-in config [:semantic :lateon-code :candidate-count])
                              100)
-         lexical-results (intent-lexical-results
-                          graph term candidate-limit intent-rerank?)
+         lexical-results (cond
+                           (= :lateon-only mode) []
+                           (some? precomputed-lexical-results) precomputed-lexical-results
+                           :else (intent-lexical-results
+                                  graph term candidate-limit intent-rerank?))
          response
          (case mode
            :fts-only (hybrid/fts-explain lexical-results)

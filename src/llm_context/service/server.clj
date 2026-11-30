@@ -331,8 +331,19 @@
             advisory-future
             (when intent-rerank?
               (future (advisory-attempt (:query-router runtime) term)))
+            lexical-future
+            (when (and (not= :lateon-only mode)
+                       (satisfies? store/GraphStore graph))
+              (future
+                (let [gen @generation]
+                  {:gen gen
+                   :results (read-consistently
+                             graph generation true
+                             #(query/intent-lexical-results
+                               % term (:candidate-count plan) intent-rerank?))})))
             semantic-attempt @semantic-future
-            advisory (when advisory-future @advisory-future)]
+            advisory (when advisory-future @advisory-future)
+            lex-attempt (when lexical-future @lexical-future)]
         (read-consistently
          graph generation true
          #(query/search-explain-with-attempt
@@ -342,7 +353,10 @@
             :intent-advisory advisory
             :candidate-reranker (:candidate-reranker runtime)
             :seed-mode (when intent-rerank?
-                         (get-in settings [:context :intent-seed-mode]))})))
+                         (get-in settings [:context :intent-seed-mode]))
+            :precomputed-lexical-results
+            (when (and lex-attempt (= (:gen lex-attempt) @generation))
+              (:results lex-attempt))})))
       (read-consistently
        graph generation true
        #(query-value % (:client runtime) settings
@@ -390,8 +404,19 @@
                   (when (:intent-rerank? options)
                     (future
                       (advisory-attempt (:query-router runtime) term)))
+                  lexical-future
+                  (when (satisfies? store/GraphStore graph)
+                    (future
+                      (let [gen @generation]
+                        {:gen gen
+                         :results (read-consistently
+                                   graph generation true
+                                   #(query/intent-lexical-results
+                                     % term (:candidate-count plan)
+                                     (:intent-rerank? options)))})))
                   semantic-attempt @semantic-future
                   advisory (when advisory-future @advisory-future)
+                  lex-attempt (when lexical-future @lexical-future)
                   packet
                   (read-consistently
                    graph generation true
@@ -405,7 +430,10 @@
                              :candidate-reranker
                              (:candidate-reranker runtime)
                              :seed-mode (:seed-mode options)
-                             :max-seeds (:max-seeds options)})
+                             :max-seeds (:max-seeds options)
+                             :precomputed-lexical-results
+                             (when (and lex-attempt (= (:gen lex-attempt) @generation))
+                               (:results lex-attempt))})
                            resolution
                            (context/resolve-intent-focus term search)]
                        (context/build-from-seeds view options resolution))))]

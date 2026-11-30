@@ -710,3 +710,49 @@
         (is (= ["backend/shared/parsers/command/parse"] (mapv :qualified-name exact)))
         (is (= ["backend/shared/parsers/command/parse-helper-01"] (mapv :qualified-name snake)))
         (is (= 30 (count fuzzy)))))))
+
+(deftest verbatim-literal-tier-and-precomputed-lexical-parity
+  (let [root (Files/createTempDirectory "llm-context-lit-precompute-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:src/opts.janet"
+              :file/path "src/opts.janet" :file/language :language/janet
+              :file/content-hash (ids/content-hash "opts")
+              :file/size 300 :file/modified-at 1}
+        mk-sym (fn [id name qname doc lits kind]
+                 (cond-> {:entity/type :entity.type/symbol
+                          :symbol/id id :symbol/name name :symbol/qualified-name qname
+                          :symbol/kind kind :symbol/file (:file/id file)
+                          :symbol/platform :janet :symbol/analyzer :test
+                          :symbol/scope :scope/top-level :symbol/role :role/definition
+                          :symbol/indexable? true
+                          :symbol/doc doc
+                          :source/start-line 1 :source/start-column 1
+                          :source/end-line 3 :source/end-column 1}
+                   lits (assoc :symbol/literals lits)))
+        verbatim-fn (mk-sym "symbol:prep" "prepare-external-input!"
+                            "ext/prepare-external-input!"
+                            "Prepare command options."
+                            ":happy-path-mode" :symbol.kind/function)
+        cross-fn (mk-sym "symbol:happy" "happy-path-ui"
+                         "ui/happy-path-ui"
+                         "Happy path UI button."
+                         "HAPPY_PATH_MODE" :symbol.kind/function)
+        alias-var (mk-sym "symbol:alias" "ext-entry" "api/ext-entry"
+                          "Alias for ext/prepare-external-input!. Prepare command options."
+                          nil :symbol.kind/variable)]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file [verbatim-fn cross-fn alias-var])
+      (let [lit-results (query/symbols graph ":happy-path-mode" 10)
+            precomputed (query/intent-lexical-results graph "Prepare command options" 50 false)
+            attempt {:mode :hybrid :status :no-matches :candidates [] :latency-ms 0}
+            direct (query/search-explain-with-attempt
+                    graph (config/defaults) "Prepare command options" attempt {:mode :hybrid})
+            reused (query/search-explain-with-attempt
+                    graph (config/defaults) "Prepare command options" attempt
+                    {:mode :hybrid :precomputed-lexical-results precomputed})]
+        (is (= "symbol:prep" (:id (first lit-results))))
+        (is (= (mapv :id (:results direct)) (mapv :id (:results reused))))
+        (is (= ["symbol:prep" "symbol:alias"]
+               (mapv :id (filter #(#{"symbol:prep" "symbol:alias"} (:id %))
+                                 (:results direct)))))))))
