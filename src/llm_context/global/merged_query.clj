@@ -17,6 +17,7 @@
             [llm-context.query :as query]
             [llm-context.semantic.document :as document]
             [llm-context.semantic.hybrid :as hybrid]
+            [llm-context.lexical :as lexical]
             [llm-context.semantic.mode :as retrieval-mode]
             [llm-context.semantic.reconcile :as reconcile]
             [llm-context.semantic.state :as state]
@@ -24,19 +25,18 @@
             [llm-context.store :as store]))
 
 (defn- tokenize-terms [query-str]
-  (->> (str/split (str/lower-case (or query-str "")) #"[^\p{L}\p{N}]+")
-       (remove str/blank?)
-       distinct
-       vec))
+  (lexical/query-terms query-str))
 
-(defn- overlay-lexical-score [text tokens needle]
+(defn- overlay-lexical-score
+  "Term coverage of `text` (stop words dropped, stemmed, word-prefix match),
+  plus a bonus when the whole query appears verbatim. Nil when nothing matches."
+  [text tokens needle]
   (let [lower (str/lower-case (or text ""))]
     (when (seq lower)
-      (let [matched (count (filter #(str/includes? lower %) tokens))
-            sub? (str/includes? lower needle)]
-        (when (or (pos? matched) sub?)
-          (+ (if sub? 2.0 0.0)
-             (* 1.0 matched)))))))
+      (let [covered (lexical/coverage tokens [text])
+            sub? (and (seq needle) (str/includes? lower needle))]
+        (when (or (pos? covered) sub?)
+          (+ (if sub? 2.0 0.0) covered))))))
 
 (defn- overlay-symbols
   "Lexical symbol search over overlay symbols (exact, FTS-style tokens, substring)."
@@ -97,8 +97,14 @@
                           (remove #(or (contains? tombstone-files (:file-id %))
                                        (contains? ov-ids (:id %)))))
            ov-hits (overlay-symbols overlay term limit)
-           needle (str/lower-case term)]
-       (->> (concat ov-hits base-hits)
+           needle (str/lower-case term)
+           terms (lexical/query-terms term)
+           ;; Base FTS and overlay scores are on different scales, so merge on
+           ;; shared signals (exact, substring, term coverage) and keep each
+           ;; list's own relevance order as the tie-break instead of sorting
+           ;; alphabetically.
+           ranked (fn [hits] (map-indexed (fn [i h] (assoc h ::rank i)) hits))]
+       (->> (concat (ranked ov-hits) (ranked base-hits))
             (sort-by (juxt #(if (or (= term (:id %))
                                     (= term (:name %))
                                     (= term (:qualified-name %)))
@@ -106,9 +112,11 @@
                            #(if (or (str/includes? (str/lower-case (:name %)) needle)
                                     (str/includes? (str/lower-case (:qualified-name %)) needle))
                               0 1)
+                           #(- (lexical/symbol-coverage terms %))
+                           ::rank
                            :qualified-name))
             (take limit)
-            vec)))))
+            (mapv #(dissoc % ::rank)))))))
 
 (defn symbol-suggestions [base-graph overlay term]
   (if-not overlay

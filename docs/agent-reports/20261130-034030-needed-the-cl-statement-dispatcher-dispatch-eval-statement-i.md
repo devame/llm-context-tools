@@ -1,6 +1,6 @@
 ---
 id: 20261130-034030-needed-the-cl-statement-dispatcher-dispatch-eval-statement-i
-status: open
+status: fixed
 category: ranking
 reported: 2026-11-30T03:40:30+00:00
 reporter-repo: /home/devame/intent/workspaces/cpyf-cpyfrmstmf/ibm-cl-viz
@@ -152,10 +152,14 @@ grep -n "defn dispatch-eval-statement" backend/shared/evaluator/statements.janet
 
 ## Fix checklist
 
-- [ ] Reproduce with the commands above.
-- [ ] Find the cause: indexing, ranking, missing command, or output format.
-- [ ] Fix it and add a regression test.
-- [ ] Set `status: fixed` and add the fix commit below.
+- [x] Reproduce with the commands above.
+- [x] Find the cause: indexing, ranking, missing command, or output format.
+- [x] Fix it and add a regression test.
+- [x] Set `status: fixed` and add the fix commit below.
+
+## Fix
+
+- Fixed in `3425ee5` (fix/dispatch-ranking): stemmed FTS query expansion and term-coverage ranking for base and overlay lexical hits. Regression test: `natural-language-query-ranks-the-dispatcher-over-alphabetical-ties`.
 
 ## Occurrences
 

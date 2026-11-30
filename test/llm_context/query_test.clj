@@ -490,3 +490,36 @@
              (mapv :file (query/files graph))))
       (is (= ["src/a/eval.janet" "src/b/eval.janet"]
              (mapv :file (query/files-command graph ["EVAL"])))))))
+
+(deftest natural-language-query-ranks-the-dispatcher-over-alphabetical-ties
+  ;; Regression for docs/agent-reports/20261130-034030-*: every symbol in the
+  ;; file matched the path token "statements" equally, and ties fell back to
+  ;; alphabetical order, so the dispatcher was not in the top 10.
+  (let [root (Files/createTempDirectory "llm-context-dispatch-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:evaluator/statements.janet"
+              :file/path "evaluator/statements.janet" :file/language :language/janet
+              :file/content-hash (ids/content-hash "statements")
+              :file/size 400 :file/modified-at 1}
+        sym (fn [idx name doc]
+              (cond-> {:entity/type :entity.type/symbol
+                       :symbol/id (str "symbol:" name)
+                       :symbol/name name
+                       :symbol/qualified-name (str "evaluator/statements/" name)
+                       :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                       :symbol/platform :janet :symbol/analyzer :test
+                       :symbol/scope :scope/top-level :symbol/role :role/definition
+                       :symbol/indexable? true
+                       :source/start-line (inc idx) :source/start-column 1
+                       :source/end-line (+ idx 2) :source/end-column 1}
+                doc (assoc :symbol/doc doc)))
+        fillers (map-indexed (fn [i n] (sym (inc i) n nil))
+                             ["eval-callsubr" "eval-chgvar" "eval-conditional" "eval-cpyf"
+                              "eval-dcl" "eval-do" "eval-if" "eval-label" "eval-leave"
+                              "eval-select" "eval-subr" "eval-when"])
+        dispatcher (sym 40 "dispatch-eval-statement" "Evaluate one statement by its AST type.")]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file (vec (cons dispatcher fillers)))
+      (is (= "dispatch-eval-statement"
+             (:name (first (query/symbols graph "where are statements dispatched" 50))))))))

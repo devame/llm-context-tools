@@ -4,6 +4,7 @@
             [llm-context.graph.read :as graph-read]
             [llm-context.intent :as intent]
             [llm-context.intent.reranker :as learned-reranker]
+            [llm-context.lexical :as lexical]
             [llm-context.model.schema :as schema]
             [llm-context.semantic.hybrid :as hybrid]
             [llm-context.semantic.mode :as retrieval-mode]
@@ -128,7 +129,7 @@
          ':limit (long candidate-limit)]
         fulltext-rows
         (fulltext-or-literal
-         #(store/query graph fulltext-query [term]))
+         #(store/query graph fulltext-query [(lexical/fulltext-query term)]))
         fulltext-scores
         (reduce (fn [scores [id score]]
                   (update scores id (fnil max Double/NEGATIVE_INFINITY)
@@ -150,21 +151,27 @@
         substring-set (set substring-ids)
         candidate-ids (take candidate-limit
                             (concat primary-ids substring-ids))
-        candidates (graph-read/symbols-by-ids db candidate-ids)]
+        candidates (graph-read/symbols-by-ids db candidate-ids)
+        terms (lexical/query-terms term)]
     (->> candidate-ids
          (keep (fn [id]
                  (when-let [symbol (get candidates id)]
                    (assoc symbol
                           ::exact? (contains? exact-ids id)
                           ::substring? (contains? substring-set id)
+                          ::coverage (lexical/symbol-coverage terms symbol)
                           ::score (get fulltext-scores id
                                        Double/NEGATIVE_INFINITY)))))
+         ;; Term coverage first: Datalevin scores tie whenever every candidate
+         ;; matches the same path token, which used to fall back to
+         ;; alphabetical order.
          (sort-by (juxt #(if (::exact? %) 0 (if (::substring? %) 1 2))
+                       #(- (double (::coverage %)))
                        #(if (Double/isFinite (double (::score %)))
                           (- (double (::score %)))
                           0.0)
                        :qualified-name))
-         (mapv #(dissoc % ::exact? ::substring? ::score))))))
+         (mapv #(dissoc % ::exact? ::substring? ::coverage ::score))))))
 
 (defn aggregate-symbols
   "Find canonical owner symbols through the independent aggregate full-text
