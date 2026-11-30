@@ -18,6 +18,7 @@
   (-symbol-by-id [db id])
   (-exact-symbols [db term] [db term limit])
   (-symbols-by-ids [db ids])
+  (-file-symbols [db file-path])
   (-aggregates-for-symbols [db symbol-ids])
   (-containers-for-symbols [db symbol-ids])
   (-adjacent-exact [db frontier-ids opts])
@@ -200,6 +201,33 @@
              (map (juxt :id identity))
              (into {})))
       {})))
+
+(def ^:private outline-symbol-pull
+  (conj symbol-pull :source/end-line))
+
+(defn- outline-symbol-record [entity]
+  (when-let [rec (symbol-record entity)]
+    (cond-> rec
+      (:source/end-line entity) (assoc :end-line (:source/end-line entity)))))
+
+(defn file-symbols
+  "Return all indexed symbols belonging to `file-path`, ordered by source range."
+  [db file-path]
+  (if (satisfies? OverlayReadable db)
+    (-file-symbols db file-path)
+    (let [eids (d/q '[:find [?symbol ...]
+                      :in $ ?path
+                      :where
+                      [?file :file/path ?path]
+                      [?symbol :symbol/file ?file]]
+                    db file-path)]
+      (->> (if (seq eids) (d/pull-many db outline-symbol-pull eids) [])
+           (map outline-symbol-record)
+           (sort-by (juxt #(or (:line %) 0)
+                          #(or (:end-line %) (:line %) 0)
+                          :name
+                          :id))
+           vec))))
 
 (defn aggregates-for-symbols
   "Return deterministic aggregate evidence keyed by canonical owner symbol ID.

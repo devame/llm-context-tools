@@ -138,6 +138,24 @@
       matches
       {:matches [] :suggestions (symbol-suggestions base-graph overlay term)})))
 
+(defn outline
+  ([base-graph overlay target]
+   (query/outline (merged-view/wrap-graph base-graph overlay) target))
+  ([base-graph overlay target opts]
+   (query/outline (merged-view/wrap-graph base-graph overlay) target opts)))
+
+(defn outline-command [base-graph overlay args]
+  (query/outline-command (merged-view/wrap-graph base-graph overlay) args))
+
+(defn files
+  ([base-graph overlay]
+   (query/files (merged-view/wrap-graph base-graph overlay)))
+  ([base-graph overlay pattern]
+   (query/files (merged-view/wrap-graph base-graph overlay) pattern)))
+
+(defn files-command [base-graph overlay args]
+  (query/files-command (merged-view/wrap-graph base-graph overlay) args))
+
 (defn callers [base-graph overlay target]
   (if-not overlay
     (query/callers base-graph target)

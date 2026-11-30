@@ -43,6 +43,8 @@
    (case subcommand
     "stats" (query/stats graph)
     "find-symbol" (query/find-symbol graph (argument))
+    ("outline" "file-symbols") (query/outline-command graph args)
+    "files" (query/files-command graph args)
     "search"
     (let [{:keys [term mode source-preference intent-rerank?
                   semantic-timeout-ms]} (query-search-options args)]

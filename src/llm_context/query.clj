@@ -115,16 +115,17 @@
         candidate-limit (or limit 128)
         exact (graph-read/exact-symbols db term candidate-limit)
         fulltext-query
-        (cond-> '[:find ?id ?score
-                  :in $ ?query
-                  :where
-                  [(fulltext $ ?query
-                             {:domains ["symbols"]
-                              :display :refs+scores})
-                   [[?symbol ?attribute ?value ?score]]]
-                  [?symbol :symbol/id ?id]
-                  :order-by [?score :desc ?id :asc]]
-          true (conj :limit (long candidate-limit)))
+        [':find '?id '?score
+         ':in '$ '?query
+         ':where
+         [(list 'fulltext '$ '?query
+                {:domains ["symbols"]
+                 :display :refs+scores
+                 :top (long candidate-limit)})
+          '[[?symbol ?attribute ?value ?score]]]
+         '[?symbol :symbol/id ?id]
+         ':order-by '[?score :desc ?id :asc]
+         ':limit (long candidate-limit)]
         fulltext-rows
         (fulltext-or-literal
          #(store/query graph fulltext-query [term]))
@@ -172,17 +173,18 @@
   ([graph term] (aggregate-symbols graph term 32))
   ([graph term limit]
    (let [query-form
-         (cond-> '[:find ?symbol-id ?score
-                   :in $ ?query
-                   :where
-                   [(fulltext $ ?query
-                              {:domains ["aggregates"]
-                               :display :refs+scores})
-                    [[?aggregate ?attribute ?value ?score]]]
-                   [?aggregate :aggregate/owner ?symbol]
-                   [?symbol :symbol/id ?symbol-id]
-                   :order-by [?score :desc ?symbol-id :asc]]
-           true (conj :limit (long limit)))
+         [':find '?symbol-id '?score
+          ':in '$ '?query
+          ':where
+          [(list 'fulltext '$ '?query
+                 {:domains ["aggregates"]
+                  :display :refs+scores
+                  :top (long limit)})
+           '[[?aggregate ?attribute ?value ?score]]]
+          '[?aggregate :aggregate/owner ?symbol]
+          '[?symbol :symbol/id ?symbol-id]
+          ':order-by '[?score :desc ?symbol-id :asc]
+          ':limit (long limit)]
          rows (fulltext-or-literal
                #(store/query graph query-form [term]))
          ids (->> rows (map first) distinct vec)
@@ -234,6 +236,138 @@
     (if (seq matches)
       matches
       {:matches [] :suggestions (symbol-suggestions graph term)})))
+
+(defn- normalize-file-arg [path]
+  (-> (str path)
+      (str/replace "\\" "/")
+      (str/replace #"^(?:\./)+" "")))
+
+(defn- resolve-file-path [db target]
+  (let [paths (->> (graph-read/files-by-path db) keys sort vec)
+        path-set (set paths)
+        norm (normalize-file-arg target)]
+    (when (str/blank? norm)
+      (throw (ex-info "query outline requires a file path" {:exit-code 2})))
+    (cond
+      (contains? path-set norm)
+      norm
+
+      (str/starts-with? norm "/")
+      (let [abs-matches (filterv #(str/ends-with? norm (str "/" %)) paths)]
+        (cond
+          (= 1 (count abs-matches)) (first abs-matches)
+          (> (count abs-matches) 1)
+          (throw (ex-info (str "Ambiguous file path '" target "'; matches: "
+                               (str/join ", " (take 10 abs-matches))
+                               (when (> (count abs-matches) 10)
+                                 (str " (+" (- (count abs-matches) 10) " more)")))
+                          {:exit-code 2 :file target :matches (vec (take 20 abs-matches))}))
+          :else
+          (let [lower-norm (str/lower-case norm)
+                sugs (vec (take 5 (filter #(str/includes? lower-norm (str/lower-case %)) paths)))]
+            (throw (ex-info (str "No indexed file matches: " target
+                                 (when (seq sugs)
+                                   (str " (did you mean: " (str/join ", " sugs) "?)")))
+                            {:exit-code 2 :file target :suggestions sugs})))))
+
+      :else
+      (let [suffix (str "/" norm)
+            exact-suffix (filterv #(or (= % norm) (str/ends-with? % suffix)) paths)
+            matches (if (seq exact-suffix)
+                      exact-suffix
+                      (let [lower-norm (str/lower-case norm)
+                            lower-suffix (str "/" lower-norm)]
+                        (filterv #(let [lp (str/lower-case %)]
+                                    (or (= lp lower-norm)
+                                        (str/ends-with? lp lower-suffix)))
+                                 paths)))]
+        (cond
+          (= 1 (count matches)) (first matches)
+          (> (count matches) 1)
+          (throw (ex-info (str "Ambiguous file path '" target "'; matches: "
+                               (str/join ", " (take 10 matches))
+                               (when (> (count matches) 10)
+                                 (str " (+" (- (count matches) 10) " more)")))
+                          {:exit-code 2 :file target :matches (vec (take 20 matches))}))
+          :else
+          (let [lower-norm (str/lower-case norm)
+                sugs (vec (take 5 (filter #(str/includes? (str/lower-case %) lower-norm) paths)))]
+            (throw (ex-info (str "No indexed file matches: " target
+                                 (when (seq sugs)
+                                   (str " (did you mean: " (str/join ", " sugs) "?)")))
+                            {:exit-code 2 :file target :suggestions sugs}))))))))
+
+(defn- normalize-symbol-kind [kind]
+  (when kind
+    (if (keyword? kind)
+      (if (namespace kind) kind (keyword "symbol.kind" (name kind)))
+      (let [raw (str/lower-case (str kind))]
+        (if (str/includes? raw "/")
+          (keyword raw)
+          (keyword "symbol.kind" raw))))))
+
+(defn outline
+  "Return the indexed symbols in a single file ordered by source location."
+  ([graph target] (outline graph target {}))
+  ([graph target {:keys [kind]}]
+   (let [db (store/database graph)
+         resolved (resolve-file-path db target)
+         syms (graph-read/file-symbols db resolved)
+         kind-kw (normalize-symbol-kind kind)
+         filtered (if kind-kw
+                    (filterv #(= kind-kw (:kind %)) syms)
+                    syms)]
+     {:file resolved :symbols filtered})))
+
+(defn outline-command [graph args]
+  (loop [remaining (seq args)
+         target nil
+         kind nil]
+    (if-let [arg (first remaining)]
+      (cond
+        (= "--kind" arg)
+        (if-let [value (second remaining)]
+          (recur (nnext remaining) target value)
+          (throw (ex-info "query outline --kind requires a value" {:exit-code 2})))
+
+        (str/starts-with? arg "-")
+        (throw (ex-info (str "Unknown query outline option: " arg) {:exit-code 2}))
+
+        (nil? target)
+        (recur (next remaining) arg kind)
+
+        :else
+        (throw (ex-info (str "Unexpected query outline argument: " arg) {:exit-code 2})))
+      (do
+        (when (str/blank? target)
+          (throw (ex-info "query outline requires a file path" {:exit-code 2})))
+        (outline graph target (cond-> {} kind (assoc :kind kind)))))))
+
+(defn files
+  "List indexed repository files, optionally filtered by case-insensitive substring."
+  ([graph] (files graph nil))
+  ([graph pattern]
+   (let [paths (->> (graph-read/files-by-path (store/database graph)) keys sort)
+         needle (some-> pattern str/trim not-empty str/lower-case)]
+     (->> (if needle
+            (filter #(str/includes? (str/lower-case %) needle) paths)
+            paths)
+          (mapv (fn [path] {:file path}))))))
+
+(defn files-command [graph args]
+  (loop [remaining (seq args)
+         pattern nil]
+    (if-let [arg (first remaining)]
+      (cond
+        (str/starts-with? arg "-")
+        (throw (ex-info (str "Unknown query files option: " arg) {:exit-code 2}))
+
+        (nil? pattern)
+        (recur (next remaining) arg)
+
+        :else
+        (throw (ex-info "query files accepts at most one pattern argument" {:exit-code 2})))
+      (files graph pattern))))
 
 (defn parse-search-args
   "Parse query-search arguments shared by the CLI and resident service."

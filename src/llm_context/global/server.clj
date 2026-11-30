@@ -100,6 +100,9 @@
       (update value :results #(mapv add-path %))
       (and (map? value) (vector? (:matches value)))
       (update value :matches #(mapv add-path %))
+      (and (map? value) (vector? (:symbols value)))
+      (-> (add-path value)
+          (update :symbols #(mapv add-path %)))
       :else value)))
 
 (defn- advisory-attempt [router term]
@@ -119,6 +122,8 @@
     (case subcommand
       "stats" (merged-query/stats base-graph overlay)
       "find-symbol" (merged-query/find-symbol base-graph overlay (argument))
+      ("outline" "file-symbols") (merged-query/outline-command base-graph overlay args)
+      "files" (merged-query/files-command base-graph overlay args)
       "search"
       (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms]}
             (query/parse-search-args args)

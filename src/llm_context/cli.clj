@@ -122,11 +122,28 @@
                "Inspect exact graph relationships for a typed event, subscription, or state topic.\n\n"
                "Options:\n"
                "  --limit N         Maximum relationships to display\n"
-               "  --format FORMAT   Output format: edn (default) or compact\n"))]
+               "  --format FORMAT   Output format: edn (default) or compact\n"))
+        outline-help
+        (str "Usage: llm-context query outline <file-or-suffix> [options]\n"
+             "Alias: llm-context query file-symbols <file-or-suffix> [options]\n\n"
+             "List all indexed symbols in a single file ordered by source line range.\n"
+             "Accepts an exact repository-relative path or an unambiguous suffix (e.g. evaluator.janet).\n\n"
+             "Options:\n"
+             "  --kind KIND       Filter by symbol kind (e.g. function, variable, macro, module)\n"
+             "  --limit N         Maximum symbols to display\n"
+             "  --format FORMAT   Output format: edn (default) or compact\n")]
     {"stats"
      (str "Usage: llm-context query stats [--format edn|compact]\n\n"
           "Show repository graph entity, language, symbol-kind, edge, and reference counts.\n\n"
           "Options:\n"
+          "  --format FORMAT   Output format: edn (default) or compact\n")
+     "outline" outline-help
+     "file-symbols" outline-help
+     "files"
+     (str "Usage: llm-context query files [pattern] [--limit N] [--format edn|compact]\n\n"
+          "List indexed repository files, optionally filtered by case-insensitive substring.\n\n"
+          "Options:\n"
+          "  --limit N         Maximum files to display\n"
           "  --format FORMAT   Output format: edn (default) or compact\n")
      "find-symbol"
      (str "Usage: llm-context query find-symbol <term> [--limit N] [--format edn|compact]\n\n"
@@ -206,6 +223,8 @@
          "Query the semantic code graph.\n\n"
          "Subcommands:\n"
          "  stats                         Show graph entity and language counts (default)\n"
+         "  outline <file>                List all indexed symbols in a file (alias: file-symbols)\n"
+         "  files [pattern]               List indexed files matching optional substring\n"
          "  find-symbol <term>            Find symbols by exact name, substring, or FTS\n"
          "  search <query>                Hybrid (LateOn + FTS) or single-channel search\n"
          "  callers <symbol-id>           List exact callers of a symbol\n"
@@ -853,6 +872,9 @@
     "stats" ((resolve-fn 'llm-context.query/stats) graph)
     "find-symbol" ((resolve-fn 'llm-context.query/find-symbol)
                    graph (require-argument subcommand args))
+    ("outline" "file-symbols") ((resolve-fn 'llm-context.query/outline-command)
+                                graph args)
+    "files" ((resolve-fn 'llm-context.query/files-command) graph args)
     "search"
     (let [{:keys [term mode source-preference intent-rerank?
                   semantic-timeout-ms]}
@@ -922,6 +944,14 @@
           total (count suggestions)]
       {:value (if limit
                 (assoc value :suggestions (vec (take limit suggestions)))
+                value)
+       :total-count total})
+
+    (contains? #{"outline" "file-symbols"} subcommand)
+    (let [syms (vec (:symbols value))
+          total (count syms)]
+      {:value (if limit
+                (assoc value :symbols (vec (take limit syms)))
                 value)
        :total-count total})
 
@@ -1002,6 +1032,27 @@
                              (count suggestions) total-count)))))
       (print-compact-symbol-lines! value total-count {:with-search-meta? false}))
 
+    ("outline" "file-symbols")
+    (let [syms (vec (:symbols value))
+          total (long (or total-count (count syms)))]
+      (println (format "# outline: %s (%d symbols)" (:file value) total))
+      (if (empty? syms)
+        (println "No symbols.")
+        (do
+          (doseq [{:keys [id name qualified-name kind platform line end-line signature]} syms]
+            (let [loc (if (and end-line line (> end-line line))
+                        (str "L" line "-" end-line)
+                        (str "L" (or line 1)))
+                  tag (compact-tag kind platform)
+                  label (if (contains? #{:symbol.kind/namespace :symbol.kind/module} kind)
+                          (or qualified-name name id)
+                          (or name qualified-name id))
+                  sig (when (seq signature) (str "  " signature))]
+              (println (format "%-10s [%s]  %s%s  %s"
+                               loc tag label (or sig "") id))))
+          (when (< (count syms) total)
+            (println (format "# showing %d of %d symbols" (count syms) total))))))
+
     "stats"
     (do
       (println (format "files=%d symbols=%d edges=%d references=%d topics=%d effects=%d aggregates=%d"
@@ -1033,10 +1084,13 @@
 
     (let [items (vec (or value []))]
       (if (empty? items)
-        (println "No results.")
+        (println (if (= "files" subcommand) "No indexed files." "No results."))
         (do
           (doseq [item items]
             (case subcommand
+              "files"
+              (println (:file item))
+
               "callers"
               (println (format "%s  %s:%s  [%s]  %s  (%s)"
                                (:name item)

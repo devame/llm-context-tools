@@ -48,6 +48,24 @@
                     {})]
     (merge from-base from-ov)))
 
+(defn- merged-file-symbols [base-db overlay file-path]
+  (if-let [ov-file (get (:files-by-path overlay) file-path)]
+    (let [fid (:file/id ov-file)]
+      (->> (:raw-symbols overlay)
+           (filter #(= fid (:symbol/file %)))
+           (map (fn [s]
+                  (let [rec (get (:symbols-by-id overlay) (:symbol/id s))]
+                    (cond-> rec
+                      (:source/end-line s) (assoc :end-line (:source/end-line s))))))
+           (sort-by (juxt #(or (:line %) 0)
+                          #(or (:end-line %) (:line %) 0)
+                          :name
+                          :id))
+           vec))
+    (if (contains? (:tombstone-paths overlay) file-path)
+      []
+      (graph-read/file-symbols base-db file-path))))
+
 (defn- merged-exact-symbols [base-db overlay term limit]
   (let [ov-matches (filter #(or (= term (:id %))
                                 (= term (:name %))
@@ -407,6 +425,9 @@
 
   (-symbols-by-ids [_ ids]
     (merged-symbols-by-ids base-db overlay ids))
+
+  (-file-symbols [_ file-path]
+    (merged-file-symbols base-db overlay file-path))
 
   (-aggregates-for-symbols [_ symbol-ids]
     (merged-aggregates-for-symbols base-db overlay symbol-ids))

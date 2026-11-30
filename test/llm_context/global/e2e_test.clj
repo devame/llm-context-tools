@@ -292,12 +292,18 @@
                   math-sum (req (str rt) ws-a {:op :query :subcommand "find-symbol" :args ["app.math/sum-values"]})
                   sum-id (get-in math-sum [:value 0 :id])
                   a-callers (req (str rt) ws-a {:op :query :subcommand "callers" :args [sum-id]})
+                  a-outline (req (str rt) ws-a {:op :query :subcommand "outline" :args ["audit.clj"]})
+                  a-files (req (str rt) ws-a {:op :query :subcommand "files" :args ["audit"]})
                   a-ctx (req (str rt) ws-a {:op :context :options {:focus "app.audit/audit-sum"
                                                                     :depth 2
                                                                     :max-tokens 4000
                                                                     :format :edn}})]
               (is (= :base+overlay (get-in a-audit [:meta :source])))
               (is (= 1 (get-in a-audit [:meta :overlay-files])))
+              (is (= "src/app/audit.clj" (get-in a-outline [:value :file])))
+              (is (= ["app.audit" "audit-sum"]
+                     (mapv :name (get-in a-outline [:value :symbols]))))
+              (is (= ["src/app/audit.clj"] (mapv :file (:value a-files))))
               (is (some #(= "app.math/sum-values" (:name %)) (:value a-callees)))
               (is (= #{"app.core/compute-report" "app.audit/audit-sum" "app.math"}
                      (set (map :name (:value a-callers)))))
@@ -310,11 +316,16 @@
                   b-sum (req (str rt) ws-b {:op :query :subcommand "find-symbol" :args ["app.math/sum-values"]})
                   b-callers (req (str rt) ws-b {:op :query :subcommand "callers"
                                                 :args [(get-in b-sum [:value 0 :id])]})
+                  b-outline (req (str rt) ws-b {:op :query :subcommand "outline" :args ["core.clj"]})
+                  b-files-fmt (req (str rt) ws-b {:op :query :subcommand "files" :args ["format"]})
                   b-export (req (str rt) ws-b {:op :export :format :edn})]
               (is (empty? (get-in b-fmt [:value :matches])))
               (is (empty? (get-in b-old [:value :matches])))
               (is (= ["app.core/generate-ledger-report"]
                      (mapv :qualified-name (:value b-new))))
+              (is (= ["app.core" "generate-ledger-report"]
+                     (mapv :name (get-in b-outline [:value :symbols]))))
+              (is (empty? (:value b-files-fmt)))
               (is (= #{"app.core/generate-ledger-report" "app.math"}
                      (set (map :name (:value b-callers)))))
               (is (not (str/includes? (:value b-export) "audit-sum")))
@@ -323,10 +334,14 @@
             ;; Assert Clean Workspace C still sees unmodified base
             (let [c-fmt (req (str rt) ws-c {:op :query :subcommand "find-symbol" :args ["format-total"]})
                   c-audit (req (str rt) ws-c {:op :query :subcommand "find-symbol" :args ["audit-sum"]})
+                  c-files-audit (req (str rt) ws-c {:op :query :subcommand "files" :args ["audit"]})
+                  c-files-fmt (req (str rt) ws-c {:op :query :subcommand "files" :args ["format"]})
                   c-export (req (str rt) ws-c {:op :export :format :edn})]
               (is (= :base (get-in c-fmt [:meta :source])))
               (is (= 1 (count (:value c-fmt))))
               (is (empty? (get-in c-audit [:value :matches])))
+              (is (empty? (:value c-files-audit)))
+              (is (= ["src/app/format.clj"] (mapv :file (:value c-files-fmt))))
               (is (not (str/includes? (:value c-export) (str ws-a))))
               (is (not (str/includes? (:value c-export) (str ws-b)))))
 

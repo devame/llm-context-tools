@@ -404,3 +404,89 @@
           (is (= :unknown
                  (get-in response [:retrieval :query-plan
                                    :answerability :status]))))))))
+
+(deftest fulltext-symbol-search-honors-limits-beyond-ten
+  (let [root (Files/createTempDirectory "llm-context-fts-top-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:src/many.clj"
+              :file/path "src/many.clj" :file/language :language/clojure
+              :file/content-hash (ids/content-hash "many")
+              :file/size 250 :file/modified-at 1}
+        syms (mapv (fn [idx]
+                     {:entity/type :entity.type/symbol
+                      :symbol/id (format "symbol:stmt-%02d" idx)
+                      :symbol/name (format "stmt-fn-%02d" idx)
+                      :symbol/qualified-name (format "sample.many/stmt-fn-%02d" idx)
+                      :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                      :symbol/platform :clj :symbol/analyzer :test
+                      :symbol/scope :scope/top-level :symbol/role :role/definition
+                      :symbol/indexable? true
+                      :symbol/doc "Statement dispatch helper"
+                      :source/start-line (inc idx) :source/start-column 1
+                      :source/end-line (+ idx 2) :source/end-column 1})
+                   (range 25))]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file syms)
+      (is (= 25 (count (query/symbols graph "many" 50))))
+      (is (= 25 (count (query/find-symbol graph "many")))))))
+
+(deftest outline-and-files-queries-resolve-paths-filter-and-sort
+  (let [root (Files/createTempDirectory "llm-context-outline-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        f1 {:entity/type :entity.type/file :file/id "file:src/a/eval.janet"
+            :file/path "src/a/eval.janet" :file/language :language/janet
+            :file/content-hash (ids/content-hash "eval-a")
+            :file/size 100 :file/modified-at 1}
+        f2 {:entity/type :entity.type/file :file/id "file:src/b/eval.janet"
+            :file/path "src/b/eval.janet" :file/language :language/janet
+            :file/content-hash (ids/content-hash "eval-b")
+            :file/size 100 :file/modified-at 1}
+        f3 {:entity/type :entity.type/file :file/id "file:src/statements.janet"
+            :file/path "src/statements.janet" :file/language :language/janet
+            :file/content-hash (ids/content-hash "statements")
+            :file/size 100 :file/modified-at 1}
+        mk-sym (fn [fid id name qname kind line end-line sig]
+                 (cond-> {:entity/type :entity.type/symbol
+                          :symbol/id id :symbol/name name
+                          :symbol/qualified-name qname
+                          :symbol/kind kind :symbol/file fid
+                          :symbol/platform :janet :symbol/analyzer :test
+                          :symbol/scope :scope/top-level :symbol/role :role/definition
+                          :symbol/indexable? true
+                          :source/start-line line :source/start-column 1
+                          :source/end-line end-line :source/end-column 10}
+                   sig (assoc :symbol/signature sig)))
+        s-mod (mk-sym (:file/id f3) "symbol:mod" "src/statements" "src/statements"
+                      :symbol.kind/module 1 50 nil)
+        s-var (mk-sym (:file/id f3) "symbol:v" "dispatch-table" "src/statements/dispatch-table"
+                      :symbol.kind/variable 5 6 nil)
+        s-fn2 (mk-sym (:file/id f3) "symbol:fn2" "second-fn" "src/statements/second-fn"
+                      :symbol.kind/function 20 30 "[state]" )
+        s-fn1 (mk-sym (:file/id f3) "symbol:fn1" "first-fn" "src/statements/first-fn"
+                      :symbol.kind/function 10 18 "[stmt]")]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph f1 [(mk-sym (:file/id f1) "symbol:a" "alpha" "src/a/eval/alpha"
+                                              :symbol.kind/function 1 2 "[]")])
+      (store/replace-file! graph f2 [(mk-sym (:file/id f2) "symbol:b" "beta" "src/b/eval/beta"
+                                              :symbol.kind/function 1 2 "[]")])
+      (store/replace-file! graph f3 [s-mod s-fn2 s-var s-fn1])
+      (let [full (query/outline graph "statements.janet")]
+        (is (= "src/statements.janet" (:file full)))
+        (is (= ["src/statements" "dispatch-table" "first-fn" "second-fn"]
+               (mapv :name (:symbols full))))
+        (is (= [1 5 10 20] (mapv :line (:symbols full))))
+        (is (= [50 6 18 30] (mapv :end-line (:symbols full)))))
+      (let [fns (query/outline-command graph ["src/statements.janet" "--kind" "function"])]
+        (is (= ["first-fn" "second-fn"] (mapv :name (:symbols fns))))
+        (is (= ["[stmt]" "[state]"] (mapv :signature (:symbols fns)))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Ambiguous file path"
+                            (query/outline graph "eval.janet")))
+      (is (= "src/a/eval.janet" (:file (query/outline graph "a/eval.janet"))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"did you mean"
+                            (query/outline graph "statem")))
+      (is (= ["src/a/eval.janet" "src/b/eval.janet" "src/statements.janet"]
+             (mapv :file (query/files graph))))
+      (is (= ["src/a/eval.janet" "src/b/eval.janet"]
+             (mapv :file (query/files-command graph ["EVAL"])))))))

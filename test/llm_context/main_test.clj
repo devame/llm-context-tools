@@ -763,5 +763,74 @@
                           (cli/execute context "query" ["stats" "--format" "json"])))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive integer"
                           (cli/execute context "query" ["find-symbol" "x" "--limit" "0"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"edn or compact"
+                          (cli/execute context "query" ["stats" "--format" "json"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive integer"
+                          (cli/execute context "query" ["find-symbol" "x" "--limit" "0"])))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not accept --limit"
                           (cli/execute context "query" ["stats" "--limit" "5"])))))
+
+(deftest query-outline-and-files-cli-help-and-compact-formatting
+  (with-redefs [project/context (fn [_]
+                                  (throw (ex-info "help must not inspect project" {})))]
+    (let [outline-help (with-out-str (is (zero? (main/run ["query" "outline" "--help"]))))
+          alias-help (with-out-str (is (zero? (main/run ["query" "file-symbols" "--help"]))))
+          files-help (with-out-str (is (zero? (main/run ["query" "files" "--help"]))))]
+      (is (str/includes? outline-help "--kind"))
+      (is (str/includes? outline-help "--format"))
+      (is (= outline-help alias-help))
+      (is (str/includes? files-help "pattern"))))
+  (let [root (Files/createTempDirectory
+              "llm-context-outline-cli-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
+        sent (atom [])]
+    (with-redefs [service-client/request
+                  (fn [_ payload]
+                    (swap! sent conj payload)
+                    (case (:subcommand payload)
+                      ("outline" "file-symbols")
+                      {:ok true
+                       :value {:file "backend/shared/evaluator.janet"
+                               :symbols [{:id "symbol:mod"
+                                          :name "backend/shared/evaluator"
+                                          :qualified-name "backend/shared/evaluator"
+                                          :kind :symbol.kind/module
+                                          :platform :janet
+                                          :line 1 :end-line 100}
+                                         {:id "symbol:f1"
+                                          :name "eval-program"
+                                          :qualified-name "backend/shared/evaluator/eval-program"
+                                          :kind :symbol.kind/function
+                                          :platform :janet
+                                          :signature "[program]"
+                                          :line 12 :end-line 45}
+                                         {:id "symbol:f2"
+                                          :name "eval-step"
+                                          :qualified-name "backend/shared/evaluator/eval-step"
+                                          :kind :symbol.kind/function
+                                          :platform :janet
+                                          :signature "[step state]"
+                                          :line 47 :end-line 80}]}}
+                      "files"
+                      {:ok true
+                       :value [{:file "backend/shared/evaluator.janet"}
+                               {:file "backend/shared/evaluator/statements.janet"}]}))]
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["outline" "evaluator.janet" "--kind" "function"
+                                           "--format" "compact" "--limit" "2"]))))]
+        (is (= ["evaluator.janet" "--kind" "function"] (:args (last @sent))))
+        (is (str/includes? out "# outline: backend/shared/evaluator.janet (3 symbols)"))
+        (is (str/includes? out "L1-100"))
+        (is (str/includes? out "eval-program  [program]  symbol:f1"))
+        (is (not (str/includes? out "eval-step")))
+        (is (str/includes? out "# showing 2 of 3 symbols")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["files" "evaluator" "--format" "compact" "--limit" "1"]))))]
+        (is (= ["evaluator"] (:args (last @sent))))
+        (is (str/includes? out "backend/shared/evaluator.janet"))
+        (is (not (str/includes? out "statements.janet")))
+        (is (str/includes? out "# showing 1 of 2 results"))))))
