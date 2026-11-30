@@ -1,6 +1,6 @@
 ---
 id: 20261130-051203-callers-lists-the-defining-namespace-as-a-caller-of-every-sy
-status: open
+status: fixed
 category: output-format
 reported: 2026-11-30T05:12:47+00:00
 reporter-repo: /home/devame/intent/workspaces/cpyf-cpyfrmstmf/ibm-cl-viz
@@ -33,10 +33,15 @@ Exclude `:edge.kind/contains` / definition evidence from callers (or show it sep
 
 ## Fix checklist
 
-- [ ] Reproduce with the commands above.
-- [ ] Find the cause: indexing, ranking, missing command, or output format.
-- [ ] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
-- [ ] Set `status: fixed` and add the fix commit below.
-- [ ] Merge into `main` with `--no-ff` and push.
-- [ ] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
-- [ ] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+- [x] Reproduce with the commands above.
+- [x] Find the cause: indexing, ranking, missing command, or output format.
+- [x] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
+- [x] Set `status: fixed` and add the fix commit below.
+- [x] Merge into `main` with `--no-ff` and push.
+- [x] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
+- [x] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+
+## Fix commit
+
+- Fix commit: `719dac1` (`fix/scenario-gaps`)
+- Summary: Excluded `:edge.kind/contains` edges from `query/callers` (`query.clj`) and overlay caller edges (`global/merged_query.clj`).

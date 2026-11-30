@@ -1,6 +1,6 @@
 ---
 id: 20261130-051201-context-intent-misses-symbols-that-query-search-ranks-in-the
-status: open
+status: fixed
 category: ranking
 reported: 2026-11-30T05:12:47+00:00
 reporter-repo: /home/devame/intent/workspaces/cpyf-cpyfrmstmf/ibm-cl-viz
@@ -33,10 +33,15 @@ Seed the packet from the same fused ranking as `query search` (top-k), and make 
 
 ## Fix checklist
 
-- [ ] Reproduce with the commands above.
-- [ ] Find the cause: indexing, ranking, missing command, or output format.
-- [ ] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
-- [ ] Set `status: fixed` and add the fix commit below.
-- [ ] Merge into `main` with `--no-ff` and push.
-- [ ] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
-- [ ] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+- [x] Reproduce with the commands above.
+- [x] Find the cause: indexing, ranking, missing command, or output format.
+- [x] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
+- [x] Set `status: fixed` and add the fix commit below.
+- [x] Merge into `main` with `--no-ff` and push.
+- [x] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
+- [x] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+
+## Fix commit
+
+- Fix commit: `719dac1` (`fix/scenario-gaps`)
+- Summary: Guarded `:complete-aggregate` qualification under `:advisory-shape :set` (`rank <= 10` and direct query-term overlap) with fallback to `:canonical-definition` when no aggregate qualifies, preferred relevant+structural candidates and rank-filled `select-seeds` up to `:max-seeds` (`intent.clj`), added `:seed-index` tie-breaking in `context/queue-comparator` & `traverse`, collapsed `.cljc` platforms before seed selection, and retained compact `:alternatives` (`## Other matches`) at compaction level 1 (`context.clj`).
