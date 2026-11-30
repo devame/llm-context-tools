@@ -93,6 +93,21 @@
     (* 0.85 (double score))
     (double score)))
 
+(defn reexport-alias?
+  "True for a thin var re-export alias enriched with sibling alias metadata."
+  [symbol]
+  (and (= :symbol.kind/variable (:kind symbol))
+       (string? (:doc symbol))
+       (str/starts-with? (:doc symbol) "Alias for ")))
+
+(defn alias-damping
+  "Softly damp 1-line re-export variable aliases on non-exact lookups so the
+  canonical target definition ranks ahead of its re-export alias."
+  [exact? symbol score]
+  (if (and (not exact?) (reexport-alias? symbol))
+    (* 0.88 (double score))
+    (double score)))
+
 (defn canonical-platform-groups
   "Group ordered symbol IDs by [qualified-name file] (falling back to :id),
   preserving first-seen rank order for per-channel RRF scoring."
@@ -186,7 +201,12 @@
                                                 syms-for-k)))
                    lit? (pos? lit-count)
                    tier (cond exact? 0 lit? 1 :else 2)
-                   lit-bonus (* 0.03 (min 3 (max 0 (dec lit-count))))
+                   verbatim-lit? (and lit?
+                                      (boolean (some #(lexical/verbatim-literal-match? term %)
+                                                     syms-for-k)))
+                   verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
+                   lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
+                                verbatim-lit-bonus)
                    base-rrf (+ (get lex-scores k 0.0)
                                (* semantic-weight (get sem-scores k 0.0))
                                lit-bonus)
@@ -206,7 +226,9 @@
                                base-rrf)
                    score (if (or exact? lit?)
                            (double raw-score)
-                           (container-damping term false enriched raw-score))]
+                           (->> raw-score
+                                (container-damping term false enriched)
+                                (alias-damping false enriched)))]
                (cond-> (assoc enriched
                               :matched-by (matched-sources k lex-set sem-set)
                               :score score

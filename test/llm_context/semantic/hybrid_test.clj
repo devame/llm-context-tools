@@ -540,3 +540,49 @@
     (is (> (:score (first score-aware)) (:score (second score-aware))))
     (is (= [(/ 1.0 (+ hybrid/rrf-k 1.0)) (/ 1.0 (+ hybrid/rrf-k 2.0))]
            (mapv :score lateon-only)))))
+
+(deftest alias-damping-and-verbatim-literal-preference
+  (let [symbols {"symbol:alias" {:id "symbol:alias"
+                                 :name "handle-multi-program-evaluate"
+                                 :qualified-name "mmrun/handle-multi-program-evaluate"
+                                 :file "src/mmrun.cljs"
+                                 :kind :symbol.kind/variable
+                                 :doc "Alias for mmrun.queue/handle-multi-program-evaluate. Start queue."
+                                 :platform :cljs}
+                 "symbol:impl" {:id "symbol:impl"
+                                :name "handle-multi-program-evaluate"
+                                :qualified-name "mmrun.queue/handle-multi-program-evaluate"
+                                :file "src/mmrun/queue.cljs"
+                                :kind :symbol.kind/function
+                                :doc "Start queue."
+                                :platform :cljs}
+                 "symbol:verbatim" {:id "symbol:verbatim"
+                                    :name "prepare-external-input!"
+                                    :qualified-name "eval/prepare-external-input!"
+                                    :file "src/external.janet"
+                                    :literals ":happy-path-mode"
+                                    :kind :symbol.kind/function
+                                    :platform :janet}
+                 "symbol:cross" {:id "symbol:cross"
+                                 :name "happy-toggle"
+                                 :qualified-name "ui/happy-toggle"
+                                 :file "src/ui.cljs"
+                                 :literals "HAPPY_PATH_MODE"
+                                 :kind :symbol.kind/function
+                                 :platform :cljs}}
+        alias-vs-impl (hybrid/fuse-ranked-ids
+                       symbols "queue multi program evaluate"
+                       ["symbol:alias" "symbol:impl"]
+                       ["symbol:alias" "symbol:impl"]
+                       {:semantic-score-by-id {"symbol:alias" 15.0 "symbol:impl" 15.0}})
+        exact-alias (hybrid/fuse-ranked-ids
+                     symbols "mmrun/handle-multi-program-evaluate"
+                     ["symbol:alias" "symbol:impl"]
+                     ["symbol:alias" "symbol:impl"])
+        lit-order (hybrid/fuse-ranked-ids
+                   symbols ":happy-path-mode"
+                   ["symbol:cross" "symbol:verbatim"]
+                   ["symbol:cross" "symbol:verbatim"])]
+    (is (= ["symbol:impl" "symbol:alias"] (mapv :id alias-vs-impl)))
+    (is (= "symbol:alias" (:id (first exact-alias))))
+    (is (= ["symbol:verbatim" "symbol:cross"] (mapv :id lit-order)))))

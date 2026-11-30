@@ -20,7 +20,7 @@
 (def ^:private code-stem-overrides
   {"parse" "pars" "parses" "pars" "parsed" "pars" "parsing" "pars"
    "parser" "pars" "parsers" "pars"
-   "evaluate" "evaluat" "evaluates" "evaluat" "evaluated" "evaluat"
+   "eval" "evaluat" "evaluate" "evaluat" "evaluates" "evaluat" "evaluated" "evaluat"
    "evaluating" "evaluat" "evaluator" "evaluat" "evaluators" "evaluat"
    "evaluation" "evaluat" "evaluations" "evaluat"
    "override" "overrid" "overrides" "overrid" "overridden" "overrid"
@@ -217,6 +217,24 @@
   symbol's indexed body literals (case-insensitively)."
   [term symbol]
   (pos? (exact-literal-match-count term symbol)))
+
+(defn verbatim-literal-match?
+  "True when any indexed body literal on `symbol` equals the trimmed query or
+  any whitespace token in it case-insensitively before separator normalization."
+  [term symbol]
+  (let [lits (literal-tokens symbol)
+        trimmed (str/trim (or term ""))]
+    (when (and (seq lits) (not (str/blank? trimmed)))
+      (let [tokens (into []
+                         (comp (map #(str/replace % #"^[\"'`(\[]+|[\"'`),\]]+$" ""))
+                               (remove str/blank?))
+                         (str/split trimmed #"\s+"))
+            raw-targets (into #{}
+                              (map str/lower-case)
+                              (if (str/includes? trimmed " ")
+                                (cons trimmed tokens)
+                                tokens))]
+        (boolean (some #(contains? raw-targets (str/lower-case %)) lits))))))
 
 (defn symbol-stems
   "Set of stemmed content words from a symbol's name, qualified name,

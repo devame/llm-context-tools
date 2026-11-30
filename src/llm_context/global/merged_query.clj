@@ -107,10 +107,15 @@
                        matched)
         weights (lexical/term-idf-weights tokens (vals stem-map))]
     (->> matched
-         (map (fn [{:keys [rec field-stems text-sub? exact? lit? lit-count sub?]}]
-                (let [covered (lexical/field-weighted-coverage tokens weights field-stems)
+         (map (fn [{:keys [rec stems field-stems text-sub? exact? lit? lit-count sub?]}]
+                (let [covered (if lit?
+                                (lexical/weighted-coverage tokens weights stems)
+                                (lexical/field-weighted-coverage tokens weights field-stems))
                       shape-bonus (lexical/intent-shape-bonus term rec)
-                      lit-bonus (* 0.05 (min 3 (max 0 (dec (or lit-count 0)))))
+                      lit-bonus (+ (* 0.05 (min 3 (max 0 (dec (or lit-count 0)))))
+                                   (if (and lit? (lexical/verbatim-literal-match? term rec))
+                                     0.08
+                                     0.0))
                       base-score (+ (cond
                                       (or (pos? covered) text-sub?)
                                       (+ (if text-sub? 2.0 0.0) covered)
@@ -124,7 +129,9 @@
                                  :else 3)
                       score (if (or exact? lit?)
                               base-score
-                              (hybrid/container-damping term false rec base-score))]
+                              (->> base-score
+                                   (hybrid/container-damping term false rec)
+                                   (hybrid/alias-damping false rec)))]
                   (assoc rec ::tier tier ::score score))))
          (sort-by (juxt ::tier (comp - ::score) :qualified-name))
          (mapv #(dissoc % ::tier ::score))
@@ -186,13 +193,21 @@
                                     lit? 1
                                     (and single-token? sub?) 2
                                     :else 3)
-                         wcov (lexical/field-weighted-coverage terms weights (get stem-map (:id h)))
+                         wcov (if lit?
+                                (lexical/weighted-coverage
+                                 terms weights (reduce set/union #{} (vals (get stem-map (:id h)))))
+                                (lexical/field-weighted-coverage terms weights (get stem-map (:id h))))
                          shape-bonus (lexical/intent-shape-bonus term h)
-                         lit-bonus (* 0.05 (min 3 (max 0 (dec lit-count))))
+                         lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
+                                      (if (and lit? (lexical/verbatim-literal-match? term h))
+                                        0.08
+                                        0.0))
                          blended (+ wcov (* 0.15 (/ 1.0 (inc (double (::rank h))))) lit-bonus shape-bonus)
                          score (if (or exact? lit?)
                                  blended
-                                 (hybrid/container-damping term false h blended))]
+                                 (->> blended
+                                      (hybrid/container-damping term false h)
+                                      (hybrid/alias-damping false h)))]
                      (assoc h ::tier tier ::score score))))
             (sort-by (juxt ::tier (comp - ::score) :qualified-name))
             (mapv #(dissoc % ::rank ::tier ::score))
@@ -569,10 +584,35 @@
               first-attempt))
           first-attempt)))))
 
+(defn intent-lexical-results
+  "Retrieve bounded lexical and (when intent-rerank? is true) aggregate candidates
+  across the base graph and overlay."
+  [base-graph overlay term candidate-limit intent-rerank?]
+  (if-not overlay
+    (query/intent-lexical-results base-graph term candidate-limit intent-rerank?)
+    (let [lexical-sym (symbols base-graph overlay term candidate-limit)
+          lexical-agg (when intent-rerank?
+                        (let [ov-agg (overlay-aggregate-symbols overlay term candidate-limit)
+                              tombstones (:tombstone-file-ids overlay)
+                              ov-ids (set (keys (:symbols-by-id overlay)))
+                              base-agg (->> (query/aggregate-symbols base-graph term candidate-limit)
+                                            (remove #(or (contains? tombstones (:file-id %))
+                                                         (contains? ov-ids (:id %)))))]
+                          (concat ov-agg base-agg)))]
+      (->> (concat lexical-sym lexical-agg)
+           (reduce (fn [{:keys [seen results]} c]
+                     (if (contains? seen (:id c))
+                       {:seen seen :results results}
+                       {:seen (conj seen (:id c)) :results (conj results c)}))
+                   {:seen #{} :results []})
+           :results
+           (take candidate-limit)
+           vec))))
+
 (defn- fuse-merged-search
   [base-graph overlay config term semantic-attempt overlay-candidates
    {:keys [mode source-preference intent-rerank? seed-mode max-seeds
-           intent-advisory candidate-reranker]}]
+           intent-advisory candidate-reranker precomputed-lexical-results]}]
   (let [merged-graph (merged-view/wrap-graph base-graph overlay)
         db (store/database merged-graph)
         mode (retrieval-mode/normalize (or mode (:mode semantic-attempt) retrieval-mode/default))
@@ -589,24 +629,11 @@
         candidate-limit (or (:candidate-count plan)
                             (get-in config [:semantic :lateon-code :candidate-count])
                             100)
-        lexical-sym (symbols base-graph overlay term candidate-limit)
-        lexical-agg (when intent-rerank?
-                      (let [ov-agg (overlay-aggregate-symbols overlay term candidate-limit)
-                            tombstones (:tombstone-file-ids overlay)
-                            ov-ids (set (keys (:symbols-by-id overlay)))
-                            base-agg (->> (query/aggregate-symbols base-graph term candidate-limit)
-                                          (remove #(or (contains? tombstones (:file-id %))
-                                                       (contains? ov-ids (:id %)))))]
-                        (concat ov-agg base-agg)))
-        lexical-results (->> (concat lexical-sym lexical-agg)
-                             (reduce (fn [{:keys [seen results]} c]
-                                       (if (contains? seen (:id c))
-                                         {:seen seen :results results}
-                                         {:seen (conj seen (:id c)) :results (conj results c)}))
-                                     {:seen #{} :results []})
-                             :results
-                             (take candidate-limit)
-                             vec)
+        lexical-results (cond
+                          (= :lateon-only mode) []
+                          (some? precomputed-lexical-results) precomputed-lexical-results
+                          :else (intent-lexical-results
+                                 base-graph overlay term candidate-limit intent-rerank?))
         response
         (if (= :fts-only mode)
           (hybrid/fts-explain lexical-results)
