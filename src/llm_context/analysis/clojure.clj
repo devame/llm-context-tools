@@ -170,22 +170,24 @@
 
 (defn- namespace-symbol [file platform definition]
   (let [name (str (:name definition))
+        doc (:doc definition)
         parts {:platform platform
                :file-id (:file/id file)
                :kind :symbol.kind/namespace
                :qualified-name name}]
     (merge
-     {:entity/type :entity.type/symbol
-      :symbol/id (ids/symbol-id parts)
-      :symbol/name name
-      :symbol/qualified-name name
-      :symbol/kind :symbol.kind/namespace
-      :symbol/file (:file/id file)
-      :symbol/platform platform
-      :symbol/analyzer :clj-kondo
-      :symbol/scope :scope/namespace
-      :symbol/role :role/namespace
-      :symbol/indexable? true}
+     (cond-> {:entity/type :entity.type/symbol
+              :symbol/id (ids/symbol-id parts)
+              :symbol/name name
+              :symbol/qualified-name name
+              :symbol/kind :symbol.kind/namespace
+              :symbol/file (:file/id file)
+              :symbol/platform platform
+              :symbol/analyzer :clj-kondo
+              :symbol/scope :scope/namespace
+              :symbol/role :role/namespace
+              :symbol/indexable? true}
+       (seq doc) (assoc :symbol/doc doc))
      (range-data definition))))
 
 (defn- var-symbol [file platform definition]
@@ -307,6 +309,10 @@
     (let [qualified-target (qualified-target record)
           target (or qualified-target (str (:name record)))
           candidates (target-candidates definitions-by-key platform record)
+          same-file-candidates (when (and (> (count candidates) 1)
+                                          (:symbol/file owner))
+                                 (filterv #(= (:symbol/file owner) (:symbol/file %))
+                                          candidates))
           call? (integer? (:arity record))
           kind (if call?
                  (if (:macro record)
@@ -324,6 +330,10 @@
 
         (= 1 (count candidates))
         (exact-edge kind owner (first candidates) target
+                    :clj-kondo-var-usage record)
+
+        (= 1 (count same-file-candidates))
+        (exact-edge kind owner (first same-file-candidates) target
                     :clj-kondo-var-usage record)
 
         (> (count candidates) 1)
@@ -522,11 +532,19 @@
                         (:symbol/protocol-name %))
                     (get definitions-by-key
                          [platform (:protocol-ns record)
-                          (:method-name record)]))]
+                          (:method-name record)]))
+            same-file-candidates
+            (when (and (> (count candidates) 1) (:symbol/file owner))
+              (filterv #(= (:symbol/file owner) (:symbol/file %)) candidates))]
         (cond
           (= 1 (count candidates))
           (exact-edge :edge.kind/protocol-implements owner
                       (first candidates) target
+                      :clj-kondo-protocol-impl record)
+
+          (= 1 (count same-file-candidates))
+          (exact-edge :edge.kind/protocol-implements owner
+                      (first same-file-candidates) target
                       :clj-kondo-protocol-impl record)
 
           (> (count candidates) 1)
@@ -561,6 +579,56 @@
                                 (if member-name :dynamic :external)
                                 evidence
                                 (when class-name target)))))))
+
+(defn- single-target-alias
+  "Follow up to 2 hops when `sym` is a 1-to-3-line pure var re-export alias
+  with no docstring or signature of its own and exactly one outgoing exact
+  :edge.kind/references edge."
+  [sym links-by-owner symbol-by-id]
+  (when (and (= :symbol.kind/variable (:symbol/kind sym))
+             (nil? (:symbol/doc sym))
+             (nil? (:symbol/signature sym))
+             (pos-int? (:source/start-line sym))
+             (pos-int? (:source/end-line sym))
+             (<= (- (:source/end-line sym) (:source/start-line sym)) 2))
+    (loop [curr sym
+           depth 0
+           seen #{(:symbol/id sym)}
+           direct-target nil]
+      (let [outgoing (get links-by-owner (:symbol/id curr))
+            only-link (when (= 1 (count outgoing)) (first outgoing))]
+        (if (and only-link
+                 (= :entity.type/edge (:entity/type only-link))
+                 (= :edge.kind/references (:edge/kind only-link)))
+          (let [tid (:edge/to only-link)
+                target (when-not (contains? seen tid)
+                         (get symbol-by-id tid))]
+            (when target
+              (let [immediate (or direct-target target)]
+                (if (and (nil? (:symbol/doc target))
+                         (nil? (:symbol/signature target))
+                         (= :symbol.kind/variable (:symbol/kind target))
+                         (< depth 2))
+                  (recur target (inc depth) (conj seen tid) immediate)
+                  (let [target-qname (:symbol/qualified-name immediate)
+                        prefix (str "Alias for " target-qname ".")
+                        td (:symbol/doc target)
+                        enriched-doc (if (seq td) (str prefix " " td) prefix)]
+                    (cond-> (assoc sym :symbol/doc enriched-doc)
+                      (seq (:symbol/signature target))
+                      (assoc :symbol/signature (:symbol/signature target))))))))
+          (when (and direct-target (not (identical? curr sym)))
+            (let [target-qname (:symbol/qualified-name direct-target)
+                  prefix (str "Alias for " target-qname ".")
+                  td (:symbol/doc curr)
+                  enriched-doc (if (seq td) (str prefix " " td) prefix)]
+              (cond-> (assoc sym :symbol/doc enriched-doc)
+                (seq (:symbol/signature curr))
+                (assoc :symbol/signature (:symbol/signature curr))))))))))
+
+(defn- enrich-var-aliases [symbols var-links symbol-by-id]
+  (let [links-by-owner (group-by #(or (:edge/from %) (:reference/symbol %)) var-links)]
+    (mapv #(or (single-target-alias % links-by-owner symbol-by-id) %) symbols)))
 
 (defn- materialize*
   [files snapshot stats external-symbols]
@@ -623,10 +691,12 @@
                           (fnil conj []) entity))
                 {} all-symbols)
         var-links
-        (keep (fn [record]
-                (var-relationship namespace-by-key definitions-by-key
-                                  (:platform record) record))
-              (distinct (expand-platforms (:var-usages analysis))))
+        (vec
+         (keep (fn [record]
+                 (var-relationship namespace-by-key definitions-by-key
+                                   (:platform record) record))
+               (distinct (expand-platforms (:var-usages analysis)))))
+        symbols (enrich-var-aliases symbols var-links symbol-by-id)
         namespace-links
         (keep (fn [record]
                 (namespace-relationship namespace-by-key

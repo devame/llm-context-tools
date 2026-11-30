@@ -77,3 +77,29 @@
             :matched-by #{:fts} :literals "CPYF_RULE"}
            {:id "s:2" :qualified-name "a/b" :file "a.cljc" :platform :cljs
             :matched-by #{:lateon}}]))))
+
+(deftest code-domain-stemming-meta-downweighting-field-weights-and-shape-hints
+  (is (= #{"pars"} (set (map lexical/stem ["parse" "parses" "parsed" "parsing" "parser" "parsers"]))))
+  (is (= #{"evaluat"} (set (map lexical/stem ["evaluate" "evaluated" "evaluator" "evaluation"]))))
+  (is (= #{"overrid"} (set (map lexical/stem ["override" "overridden" "overriding"]))))
+  (is (= #{"persist"} (set (map lexical/stem ["persist" "persisted" "persistence" "persistent"]))))
+  (let [terms (lexical/query-terms "Which production parser helper evaluates records?")
+        pool [{:name "record-eval"} {:name "other-fn"}]
+        weights (lexical/term-idf-weights terms pool)]
+    (is (< (get weights "production") (get weights "pars")))
+    (is (< (get weights "helper") (get weights "evaluat")))
+    (let [meta-only ["production" "helper"]
+          meta-weights (lexical/term-idf-weights meta-only [{:name "alpha"}])]
+      (is (= (get meta-weights "production") (get meta-weights "helper")))))
+  (let [terms ["pars"]
+        weights {"pars" 1.0}
+        name-hit {:name "parse" :qualified-name "x/parse"}
+        doc-hit {:name "handle" :qualified-name "x/handle" :doc "Parse records"}
+        lit-hit {:name "other" :qualified-name "x/other" :literals ":parse-rule"}]
+    (is (> (lexical/field-weighted-coverage terms weights name-hit)
+           (lexical/field-weighted-coverage terms weights doc-hit)))
+    (is (> (lexical/field-weighted-coverage terms weights doc-hit)
+           (lexical/field-weighted-coverage terms weights lit-hit))))
+  (is (> (lexical/intent-shape-bonus "Which predicate decides whether file is claimed?" {:name "claimed?"}) 0.0))
+  (is (> (lexical/intent-shape-bonus "Where is the record persisted to storage?" {:name "persist!"}) 0.0))
+  (is (> (lexical/intent-shape-bonus "Convert an entity into a map" {:name "entity->map"}) 0.0)))

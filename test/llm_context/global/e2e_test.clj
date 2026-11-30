@@ -741,7 +741,7 @@
                                      :llm_document_version (:document-version d)
                                      :llm_chunk_index (:chunk-index d)}}))))
              (sort-by (juxt (comp - :score) :document-id))
-             (take (long (or (:top-k opts) 50)))
+             (take (long (or (:top-k opts) 100)))
              vec)))
     (close-index! [_] nil)))
 
@@ -777,7 +777,7 @@
         (spit (str (.resolve seed "src/app/extra.clj"))
               (str "(ns app.extra)\n\n"
                    (str/join "\n"
-                             (for [i (range 40)]
+                             (for [i (range 90)]
                                (format "(defn extra-%02d\n  \"Helper %02d for overfetchtok batching.\"\n  [x]\n  (+ x %d))\n"
                                        i i i)))))
         (git! seed "add" ".")
@@ -803,7 +803,7 @@
               (loop []
                 (let [st (req (str rt) ws-c {:op :semantic-status})]
                   (when-not (and (= :complete (get-in st [:value :completeness]))
-                                 (>= (get-in st [:value :indexed] 0) 60))
+                                 (>= (get-in st [:value :indexed] 0) 110))
                     (when (>= (System/currentTimeMillis) deadline)
                       (throw (ex-info "Timed out waiting for base semantic indexing in test" st)))
                     (Thread/sleep 50)
@@ -875,8 +875,8 @@
                     ret (get-in res [:value :retrieval])
                     top-ks (mapv :top-k @search-calls)]
                 (is (true? (:base-overfetched? ret)))
-                (is (= 54 (:base-overfetch-candidate-count ret)))
-                (is (= [50 54] top-ks))
+                (is (= 104 (:base-overfetch-candidate-count ret)))
+                (is (= [100 104] top-ks))
                 ;; fn-00 (modified) and fn-19 (deleted) rejected in base
                 (is (= 2 (:rejected-stale-candidate-count ret))))))))
       (finally

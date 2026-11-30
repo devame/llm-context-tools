@@ -69,12 +69,12 @@
                                :norm-search-text (lexical/normalize-identifier search-text)
                                :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
                                :stems (lexical/symbol-stems rec)
+                               :field-stems (lexical/symbol-field-stems rec)
                                :grams (or (:symbol/search-grams sym) #{})})))
                         (:raw-symbols overlay)))
         matched
         (->> entries
-             (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems stems grams]
-                         :as entry}]
+             (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems stems field-stems grams]}]
                      (let [exact? (or (= term (:id rec))
                                       (= term (:name rec))
                                       (= term (:qualified-name rec))
@@ -95,6 +95,7 @@
                        (when (or exact? lit? token-hit? sub? gram-hit?)
                          {:rec rec
                           :stems stems
+                          :field-stems (or field-stems (lexical/symbol-field-stems rec))
                           :text-sub? text-sub?
                           :exact? exact?
                           :lit? lit?
@@ -102,19 +103,21 @@
                           :sub? sub?}))))
              vec)
         stem-map (into {}
-                       (map (fn [{:keys [rec stems]}] [(:id rec) stems]))
+                       (map (fn [{:keys [rec field-stems]}] [(:id rec) field-stems]))
                        matched)
         weights (lexical/term-idf-weights tokens (vals stem-map))]
     (->> matched
-         (map (fn [{:keys [rec stems text-sub? exact? lit? lit-count sub?]}]
-                (let [covered (lexical/weighted-coverage tokens weights stems)
+         (map (fn [{:keys [rec field-stems text-sub? exact? lit? lit-count sub?]}]
+                (let [covered (lexical/field-weighted-coverage tokens weights field-stems)
+                      shape-bonus (lexical/intent-shape-bonus term rec)
                       lit-bonus (* 0.05 (min 3 (max 0 (dec (or lit-count 0)))))
                       base-score (+ (cond
                                       (or (pos? covered) text-sub?)
                                       (+ (if text-sub? 2.0 0.0) covered)
                                       sub? 1.0
                                       :else 0.5)
-                                    lit-bonus)
+                                    lit-bonus
+                                    shape-bonus)
                       tier (cond exact? 0
                                  lit? 1
                                  (and single-token? sub?) 2
@@ -165,7 +168,7 @@
            ranked (fn [hits] (map-indexed (fn [i h] (assoc h ::rank i)) hits))
            combined (vec (concat (ranked ov-hits) (ranked base-hits)))
            stem-map (into {}
-                          (map (fn [h] [(:id h) (lexical/symbol-stems h)]))
+                          (map (fn [h] [(:id h) (lexical/symbol-field-stems h)]))
                           combined)
            weights (lexical/term-idf-weights terms (vals stem-map))]
        (->> combined
@@ -183,9 +186,10 @@
                                     lit? 1
                                     (and single-token? sub?) 2
                                     :else 3)
-                         wcov (lexical/weighted-coverage terms weights (get stem-map (:id h)))
+                         wcov (lexical/field-weighted-coverage terms weights (get stem-map (:id h)))
+                         shape-bonus (lexical/intent-shape-bonus term h)
                          lit-bonus (* 0.05 (min 3 (max 0 (dec lit-count))))
-                         blended (+ wcov (* 0.15 (/ 1.0 (inc (double (::rank h))))) lit-bonus)
+                         blended (+ wcov (* 0.15 (/ 1.0 (inc (double (::rank h))))) lit-bonus shape-bonus)
                          score (if (or exact? lit?)
                                  blended
                                  (hybrid/container-damping term false h blended))]
@@ -219,10 +223,17 @@
            vec))))
 
 (defn find-symbol [base-graph overlay term]
-  (let [matches (symbols base-graph overlay term 128)]
-    (if (seq matches)
-      matches
-      {:matches [] :suggestions (symbol-suggestions base-graph overlay term)})))
+  (if-not overlay
+    (query/find-symbol base-graph term)
+    (let [merged-db (store/database (merged-view/wrap-graph base-graph overlay))]
+      (if-let [exact (seq (query/exact-symbol-matches merged-db term 128))]
+        (vec exact)
+        (let [matches (symbols base-graph overlay term 128)
+              case-exact (filterv #(lexical/exact-identifier-match? term %) matches)]
+          (cond
+            (seq case-exact) case-exact
+            (seq matches) matches
+            :else {:matches [] :suggestions (symbol-suggestions base-graph overlay term)}))))))
 
 (defn outline
   ([base-graph overlay target]
@@ -513,7 +524,7 @@
   [base-graph overlay semantic-client config term
    {:keys [mode semantic-timeout-ms candidate-count]}]
   (let [lateon (get-in config [:semantic :lateon-code])
-        target-k (long (or candidate-count (:candidate-count lateon) 50))
+        target-k (long (or candidate-count (:candidate-count lateon) 100))
         effective-timeout (long (or semantic-timeout-ms
                                     (:query-timeout-ms lateon)
                                     1500))
@@ -577,7 +588,7 @@
                     :multi-candidate-count (get-in config [:context :intent-candidate-count])})
         candidate-limit (or (:candidate-count plan)
                             (get-in config [:semantic :lateon-code :candidate-count])
-                            50)
+                            100)
         lexical-sym (symbols base-graph overlay term candidate-limit)
         lexical-agg (when intent-rerank?
                       (let [ov-agg (overlay-aggregate-symbols overlay term candidate-limit)
@@ -625,10 +636,17 @@
                 all-semantic (->> (concat fresh-base ov-cands)
                                   collapse-fn)
                 semantic-ids (mapv #(get-in % [:metadata :llm_symbol_id]) all-semantic)
+                sem-score-by-id (into {}
+                                      (keep (fn [c]
+                                              (when-let [sid (get-in c [:metadata :llm_symbol_id])]
+                                                [sid (:score c)])))
+                                      all-semantic)
                 lexical-ids (if (= :lateon-only mode) [] (vec (keep :id lexical-results)))
                 all-ids (distinct (concat lexical-ids semantic-ids))
                 all-syms (graph-read/symbols-by-ids db all-ids)
-                results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids)
+                results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
+                                                (when (= :hybrid mode)
+                                                  {:semantic-score-by-id sem-score-by-id}))
                 raw-count (+ (count raw-base) (count ov-cands))
                 accepted-count (count all-semantic)
                 rejected-count (max 0 (- (count raw-base) (count fresh-base)))

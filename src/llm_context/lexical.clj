@@ -11,6 +11,44 @@
     "or" "that" "the" "then" "there" "these" "this" "to" "was" "were" "what"
     "when" "where" "which" "who" "why" "will" "with"})
 
+(def ^:private meta-query-terms
+  #{"production" "function" "helper" "handler" "utility" "predicate" "code"
+    "entry" "point" "one" "both" "main" "pure" "rather" "merely" "whether"
+    "already" "current" "against" "before" "after" "without" "through"
+    "between" "within" "across" "using" "used" "given"})
+
+(def ^:private code-stem-overrides
+  {"parse" "pars" "parses" "pars" "parsed" "pars" "parsing" "pars"
+   "parser" "pars" "parsers" "pars"
+   "evaluate" "evaluat" "evaluates" "evaluat" "evaluated" "evaluat"
+   "evaluating" "evaluat" "evaluator" "evaluat" "evaluators" "evaluat"
+   "evaluation" "evaluat" "evaluations" "evaluat"
+   "override" "overrid" "overrides" "overrid" "overridden" "overrid"
+   "overriding" "overrid"
+   "persist" "persist" "persists" "persist" "persisted" "persist"
+   "persisting" "persist" "persistence" "persist" "persistent" "persist"
+   "resolve" "resolv" "resolves" "resolv" "resolved" "resolv"
+   "resolving" "resolv" "resolver" "resolv" "resolution" "resolv"
+   "normalize" "normaliz" "normalizes" "normaliz" "normalized" "normaliz"
+   "normalizing" "normaliz" "normalizer" "normaliz" "normalization" "normaliz"
+   "serialize" "serializ" "serializes" "serializ" "serialized" "serializ"
+   "serializing" "serializ" "serializer" "serializ" "serialization" "serializ"
+   "encode" "encod" "encodes" "encod" "encoded" "encod"
+   "encoding" "encod" "encoder" "encod" "encoders" "encod"
+   "decode" "decod" "decodes" "decod" "decoded" "decod"
+   "decoding" "decod" "decoder" "decod" "decoders" "decod"
+   "ingest" "ingest" "ingests" "ingest" "ingested" "ingest"
+   "ingesting" "ingest" "ingestion" "ingest"
+   "queue" "queu" "queues" "queu" "queued" "queu" "queueing" "queu" "queuing" "queu"
+   "dispatch" "dispatch" "dispatches" "dispatch" "dispatched" "dispatch"
+   "dispatching" "dispatch" "dispatcher" "dispatch" "dispatchers" "dispatch"
+   "initialize" "initializ" "initializes" "initializ" "initialized" "initializ"
+   "initializing" "initializ" "initializer" "initializ" "initialization" "initializ"
+   "validate" "validat" "validates" "validat" "validated" "validat"
+   "validating" "validat" "validator" "validat" "validation" "validat"
+   "write" "writ" "writes" "writ" "written" "writ" "writing" "writ" "writer" "writ"
+   "choose" "choos" "chooses" "choos" "chosen" "choos" "choosing" "choos"})
+
 (defn stem
   "Conservative English suffix stripping: dispatched -> dispatch,
   statements -> statement, copies -> copy, running -> run. Words of four
@@ -24,16 +62,17 @@
                             (not (#{\l \s \z} (last s))))
                      (subs s 0 (dec (count s)))
                      s))]
-    (cond
-      (<= n 4) w
-      (str/ends-with? w "ies") (str (subs w 0 (- n 3)) "y")
-      (re-find #"(sses|xes|ches|shes|zes)$" w) (subs w 0 (- n 2))
-      (and (str/ends-with? w "s") (not (str/ends-with? w "ss"))
-           (not (str/ends-with? w "us")) (not (str/ends-with? w "is")))
-      (subs w 0 (dec n))
-      (and (str/ends-with? w "ing") (> n 5)) (undouble (subs w 0 (- n 3)))
-      (and (str/ends-with? w "ed") (> n 4)) (undouble (subs w 0 (- n 2)))
-      :else w)))
+    (or (get code-stem-overrides w)
+        (cond
+          (<= n 4) w
+          (str/ends-with? w "ies") (str (subs w 0 (- n 3)) "y")
+          (re-find #"(sses|xes|ches|shes|zes)$" w) (subs w 0 (- n 2))
+          (and (str/ends-with? w "s") (not (str/ends-with? w "ss"))
+               (not (str/ends-with? w "us")) (not (str/ends-with? w "is")))
+          (subs w 0 (dec n))
+          (and (str/ends-with? w "ing") (> n 5)) (undouble (subs w 0 (- n 3)))
+          (and (str/ends-with? w "ed") (> n 4)) (undouble (subs w 0 (- n 2)))
+          :else w))))
 
 (defn words
   "Lower-case alphanumeric words. Identifier separators such as -, _, /, .
@@ -191,22 +230,56 @@
                        (:doc symbol)
                        (:literals symbol)])))
 
+(defn- text-stems [text]
+  (if (str/blank? text)
+    #{}
+    (into #{} (map stem) (words text))))
+
+(def ^:private field-weights
+  [[:name 1.0]
+   [:qname 0.80]
+   [:doc 0.75]
+   [:file 0.60]
+   [:sig 0.50]
+   [:lits 0.45]])
+
+(defn symbol-field-stems
+  "Map field keywords (:name :qname :doc :file :sig :lits) to stem sets."
+  [symbol]
+  {:name (text-stems (:name symbol))
+   :qname (text-stems (:qualified-name symbol))
+   :doc (text-stems (:doc symbol))
+   :file (text-stems (:file symbol))
+   :sig (text-stems (:signature symbol))
+   :lits (text-stems (:literals symbol))})
+
 (defn term-idf-weights
   "Smoothed IDF weights for `terms` computed across `symbols` (or precomputed
-  stem sets). Rare terms receive higher weight than ubiquitous terms."
+  stem sets / field-stem maps). Rare terms receive higher weight than ubiquitous
+  terms; meta-query words are downweighted when more specific terms exist."
   [terms symbols]
   (let [n (count symbols)]
     (if (or (empty? terms) (zero? n))
       {}
-      (let [stem-sets (mapv #(if (set? %) % (symbol-stems %)) symbols)]
+      (let [stem-sets (mapv #(cond
+                               (set? %) %
+                               (and (map? %) (set? (:name %)))
+                               (reduce set/union #{} (vals %))
+                               :else (symbol-stems %))
+                             symbols)
+            downweight-meta? (boolean (some #(not (contains? meta-query-terms %)) terms))]
         (into {}
               (map (fn [t]
                      (let [df (count (filter (fn [stems]
                                                (some #(str/starts-with? % t) stems))
                                              stem-sets))
                            numerator (+ (double (max 0 (- n df))) 0.5)
-                           denominator (+ (double df) 0.5)]
-                       [t (Math/log (+ 1.0 (/ numerator denominator)))])))
+                           denominator (+ (double df) 0.5)
+                           idf (Math/log (+ 1.0 (/ numerator denominator)))
+                           adj (if (and downweight-meta? (contains? meta-query-terms t))
+                                 (* 0.25 idf)
+                                 idf)]
+                       [t adj])))
               terms)))))
 
 (defn weighted-coverage
@@ -227,6 +300,65 @@
             (recur (rest remaining)
                    (if (hit? t) (+ matched w) matched)
                    (+ total w))))))))
+
+(defn field-weighted-coverage
+  "IDF-weighted fraction of `terms` matched across fields with field-importance
+  weights (name > qualified-name > doc > file > signature > literals)."
+  [terms weights target]
+  (if (empty? terms)
+    0.0
+    (let [fields (if (and (map? target) (set? (:name target)))
+                   target
+                   (symbol-field-stems target))]
+      (loop [remaining terms
+             matched 0.0
+             total 0.0]
+        (if-not (seq remaining)
+          (if (pos? total) (/ matched total) 0.0)
+          (let [t (first remaining)
+                w (double (get weights t 1.0))
+                best-field (reduce
+                            (fn [best [fk fw]]
+                              (let [f-stems (get fields fk)]
+                                (if (and (seq f-stems)
+                                         (some #(str/starts-with? % t) f-stems))
+                                  (max best (double fw))
+                                  best)))
+                            0.0
+                            field-weights)]
+            (recur (rest remaining)
+                   (+ matched (* w best-field))
+                   (+ total w))))))))
+
+(def ^:private predicate-intent-pattern
+  #"(?i)\b(?:predicate|whether|decides?|checks?|detects?|already|claims?)\b")
+
+(def ^:private mutation-intent-pattern
+  #"(?i)\b(?:persist\w*|writ\w*|sav\w*|mutat\w*|append\w*|commit\w*|ingest\w*|recover\w*|continu\w*|activat\w*|switch\w*|restor\w*)\b")
+
+(def ^:private conversion-intent-pattern
+  #"(?i)\b(?:convert\w*|transform\w*|turn\w*|serializ\w*|encod\w*|decod\w*|into)\b")
+
+(defn intent-shape-bonus
+  "Small lexical bonus when query phrasing matches idiomatic Clojure/Janet
+  naming conventions (?, !, ->)."
+  [query symbol]
+  (let [q (or query "")
+        sym-name (str (:name symbol))]
+    (if (or (str/blank? q) (str/blank? sym-name))
+      0.0
+      (cond-> 0.0
+        (and (str/ends-with? sym-name "?")
+             (boolean (re-find predicate-intent-pattern q)))
+        (+ 0.06)
+
+        (and (str/ends-with? sym-name "!")
+             (boolean (re-find mutation-intent-pattern q)))
+        (+ 0.04)
+
+        (and (str/includes? sym-name "->")
+             (boolean (re-find conversion-intent-pattern q)))
+        (+ 0.04)))))
 
 (defn coverage
   "Fraction of `terms` (from `query-terms`) that occur as a word prefix in the

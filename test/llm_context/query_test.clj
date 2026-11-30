@@ -672,3 +672,41 @@
                                                     :platform :cljs
                                                     :kind :edge.kind/calls}))))
       (is (= [] (query/unresolved graph {:file "nonexistent_file.janet"}))))))
+
+(deftest find-symbol-exact-match-short-circuits-before-fuzzy-fts
+  (let [root (Files/createTempDirectory "llm-context-find-exact-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:parsers/command.janet"
+              :file/path "parsers/command.janet" :file/language :language/janet
+              :file/content-hash (ids/content-hash "cmd")
+              :file/size 500 :file/modified-at 1}
+        mk-sym (fn [idx name qname doc]
+                 {:entity/type :entity.type/symbol
+                  :symbol/id (str "symbol:" idx)
+                  :symbol/name name
+                  :symbol/qualified-name qname
+                  :symbol/kind :symbol.kind/function
+                  :symbol/file (:file/id file)
+                  :symbol/platform :janet
+                  :symbol/analyzer :test
+                  :symbol/scope :scope/top-level
+                  :symbol/role :role/definition
+                  :symbol/indexable? true
+                  :symbol/doc doc
+                  :source/start-line (inc idx) :source/start-column 1
+                  :source/end-line (+ idx 2) :source/end-column 1})
+        target (mk-sym 0 "parse" "backend/shared/parsers/command/parse" "Parse command text")
+        noise (mapv #(mk-sym (inc %)
+                             (format "parse-helper-%02d" %)
+                             (format "backend/shared/parsers/command/parse-helper-%02d" %)
+                             "Parsers command helper.")
+                    (range 30))]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file (into [target] noise))
+      (let [exact (query/find-symbol graph "backend/shared/parsers/command/parse")
+            snake (query/find-symbol graph "parse_helper_01")
+            fuzzy (query/find-symbol graph "helper")]
+        (is (= ["backend/shared/parsers/command/parse"] (mapv :qualified-name exact)))
+        (is (= ["backend/shared/parsers/command/parse-helper-01"] (mapv :qualified-name snake)))
+        (is (= 30 (count fuzzy)))))))

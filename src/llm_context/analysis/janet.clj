@@ -109,20 +109,101 @@
    :file/size (alength (.getBytes ^String content StandardCharsets/UTF_8))
    :file/modified-at modified-at})
 
-(defn- module-symbol [file root module]
-  (merge
-   {:entity/type :entity.type/symbol
-    :symbol/id (ids/symbol-id
-                {:platform :janet :file-id (:file/id file)
-                 :kind :symbol.kind/module :qualified-name module})
-    :symbol/name module
-    :symbol/qualified-name module
-    :symbol/kind :symbol.kind/module
-    :symbol/file (:file/id file)
-    :symbol/platform :janet
-    :symbol/analyzer :janet-semantic
-    :symbol/indexable? true}
-   (range-data root)))
+(def ^:private jpm-dsl-forms
+  #{"declare-project" "declare-executable" "declare-source" "declare-native"
+    "declare-binscript" "declare-bin" "declare-manpage" "declare-archive"
+    "declare-headers" "declare-cc" "declare-wc" "phony" "rule" "task"
+    "add-dep" "post-deps"})
+
+(defn- clean-comment-line [raw]
+  (let [trimmed (str/trim (or raw ""))]
+    (when-not (str/starts-with? trimmed "#!")
+      (let [stripped (str/trim (str/replace trimmed #"^#+" ""))]
+        (when-not (or (str/blank? stripped)
+                      (re-matches #"[-=*_#~/\\.\s]+" stripped))
+          stripped)))))
+
+(defn- comments->doc [source-bytes comment-nodes]
+  (let [lines (keep #(clean-comment-line (text source-bytes %)) comment-nodes)]
+    (when (seq lines)
+      (let [joined (str/join "\n" lines)]
+        (if (> (count joined) 500)
+          (str/trim (subs joined 0 500))
+          joined)))))
+
+(defn- jpm-project-module? [module]
+  (boolean (re-find #"(?:^|/)project(?:[-_][^/]+)?$" (str module))))
+
+(declare definition-form-node?)
+
+(defn- leading-banner-doc [source-bytes root]
+  (let [children (:children root)
+        nodes (loop [remaining children
+                     acc []
+                     saw-text? false
+                     prev-end nil]
+                (if-let [node (first remaining)]
+                  (if (= "comment" (:type node))
+                    (let [start-line (or (:source/start-line node) 1)
+                          end-line (or (:source/end-line node) start-line)]
+                      (if (and saw-text? prev-end (> (- start-line prev-end) 1))
+                        acc
+                        (recur (rest remaining)
+                               (conj acc node)
+                               (or saw-text? (some? (clean-comment-line (text source-bytes node))))
+                               end-line)))
+                    (let [first-form-line (or (:source/start-line node) 1)]
+                      (if (and prev-end
+                               (= 1 (- first-form-line prev-end))
+                               (definition-form-node? source-bytes node))
+                        []
+                        acc)))
+                  acc))]
+    (comments->doc source-bytes nodes)))
+
+(defn- preceding-def-docs [source-bytes root]
+  (loop [remaining (:children root)
+         pending []
+         docs {}]
+    (if-let [node (first remaining)]
+      (if (= "comment" (:type node))
+        (let [start-line (or (:source/start-line node) 1)
+              prev-end (some-> (peek pending) :source/end-line)
+              next-pending (if (and prev-end (<= (- start-line prev-end) 1))
+                             (conj pending node)
+                             [node])]
+          (recur (rest remaining) next-pending docs))
+        (let [next-docs
+              (if (and (seq pending)
+                       (definition-form-node? source-bytes node)
+                       (let [prev-end (or (:source/end-line (peek pending)) 0)
+                             start-line (or (:source/start-line node) 0)]
+                         (<= (- start-line prev-end) 1)))
+                (if-let [doc (comments->doc source-bytes pending)]
+                  (assoc docs (:start-byte node) doc)
+                  docs)
+                docs)]
+          (recur (rest remaining) [] next-docs)))
+      docs)))
+
+(defn- module-symbol
+  ([file root module]
+   (module-symbol file root module nil))
+  ([file root module doc]
+   (merge
+    (cond-> {:entity/type :entity.type/symbol
+             :symbol/id (ids/symbol-id
+                         {:platform :janet :file-id (:file/id file)
+                          :kind :symbol.kind/module :qualified-name module})
+             :symbol/name module
+             :symbol/qualified-name module
+             :symbol/kind :symbol.kind/module
+             :symbol/file (:file/id file)
+             :symbol/platform :janet
+             :symbol/analyzer :janet-semantic
+             :symbol/indexable? true}
+      (seq doc) (assoc :symbol/doc doc))
+    (range-data root))))
 
 (defn- definition-form-node? [source-bytes node]
   (and (= "par_tup_lit" (:type node))
@@ -176,7 +257,31 @@
     ("long_str_lit" "long_buf_lit" "kwd_lit") (literal source-bytes node)
     nil))
 
-(defn- definition-metadata [source-bytes node kind]
+(defn- walk-literal-nodes
+  "Walk AST nodes for literal extraction, skipping quasiquoted templates (such
+  as PEG grammar rule maps ~{...}) while still descending into unquoted forms."
+  [node]
+  (letfn [(step [in-qq? n]
+            (when n
+              (let [t (:type n)]
+                (cond
+                  (= "quote_lit" t)
+                  nil
+
+                  (= "qq_lit" t)
+                  (mapcat #(step true %) (:children n))
+
+                  (and in-qq? (or (= "unquote_lit" t) (= "splice_lit" t)))
+                  (mapcat #(step false %) (:children n))
+
+                  in-qq?
+                  (mapcat #(step true %) (:children n))
+
+                  :else
+                  (cons n (mapcat #(step false %) (:children n)))))))]
+    (step false node)))
+
+(defn- definition-metadata [source-bytes node kind pre-doc]
   (let [children (drop 2 (non-comment-children node))]
     (if (contains? #{:symbol.kind/function :symbol.kind/macro} kind)
       (let [arg-node (fn-signature-node source-bytes node)
@@ -190,49 +295,53 @@
             first-body (first post-arg)
             body-doc (when (>= (count post-arg) 2)
                        (docstring-node-text source-bytes first-body))
-            doc (or meta-doc body-doc)
+            doc (or meta-doc body-doc pre-doc)
             body-for-lits (if body-doc (rest post-arg) post-arg)
             raw-lits (keep #(literal-node-value source-bytes %)
-                           (mapcat walk body-for-lits))
+                           (mapcat walk-literal-nodes body-for-lits))
             sig (when arg-node
                   (-> (text source-bytes arg-node) (str/replace #"\s+" " ") str/trim not-empty))]
         {:signature sig
          :doc doc
          :literals (literals/join-distinctive-literals raw-lits)})
       (let [meta-nodes (butlast children)
-            doc (some #(docstring-node-text source-bytes %) meta-nodes)
+            doc (or (some #(docstring-node-text source-bytes %) meta-nodes)
+                    pre-doc)
             val-node (last children)
             raw-lits (when val-node
                        (keep #(literal-node-value source-bytes %)
-                             (walk val-node)))]
+                             (walk-literal-nodes val-node)))]
         {:signature nil
          :doc doc
          :literals (literals/join-distinctive-literals raw-lits)}))))
 
 (defn- definition-symbol
-  [file module source-bytes node name-node]
-  (let [form (form-name source-bytes node)
-        name (literal source-bytes name-node)
-        kind (symbol-kind form)
-        qname (str module "/" name)
-        {:keys [signature doc literals]} (definition-metadata source-bytes node kind)]
-    (merge
-     (cond-> {:entity/type :entity.type/symbol
-              :symbol/id (ids/symbol-id
-                          {:platform :janet :file-id (:file/id file)
-                           :kind kind :qualified-name qname})
-              :symbol/name name
-              :symbol/qualified-name qname
-              :symbol/kind kind
-              :symbol/file (:file/id file)
-              :symbol/platform :janet
-              :symbol/analyzer :janet-semantic
-              :symbol/private? (private-definition? source-bytes node)
-              :symbol/macro? (= :symbol.kind/macro kind)}
-       signature (assoc :symbol/arglists signature :symbol/signature signature)
-       doc (assoc :symbol/doc doc)
-       literals (assoc :symbol/literals literals))
-     (range-data node))))
+  ([file module source-bytes node name-node]
+   (definition-symbol file module source-bytes node name-node nil))
+  ([file module source-bytes node name-node pre-doc]
+   (let [form (form-name source-bytes node)
+         name (literal source-bytes name-node)
+         kind (symbol-kind form)
+         qname (str module "/" name)
+         {:keys [signature doc literals]}
+         (definition-metadata source-bytes node kind pre-doc)]
+     (merge
+      (cond-> {:entity/type :entity.type/symbol
+               :symbol/id (ids/symbol-id
+                           {:platform :janet :file-id (:file/id file)
+                            :kind kind :qualified-name qname})
+               :symbol/name name
+               :symbol/qualified-name qname
+               :symbol/kind kind
+               :symbol/file (:file/id file)
+               :symbol/platform :janet
+               :symbol/analyzer :janet-semantic
+               :symbol/private? (private-definition? source-bytes node)
+               :symbol/macro? (= :symbol.kind/macro kind)}
+        signature (assoc :symbol/arglists signature :symbol/signature signature)
+        doc (assoc :symbol/doc doc)
+        literals (assoc :symbol/literals literals))
+      (range-data node)))))
 
 (defn- exact-edge [kind from to target evidence node]
   (merge
@@ -544,6 +653,11 @@
                (reference kind owner target :external
                           :janet-1.41.2-catalog node target)
 
+               (and (contains? jpm-dsl-forms target)
+                    (jpm-project-module? (:module-name context)))
+               (reference kind owner target :external
+                          :janet-jpm-dsl node target)
+
                prefix
                (reference kind owner target :external
                           :janet-external-module node target)
@@ -788,11 +902,15 @@
         (parser/parse-source parser-provider :language/janet (:content input))
         file (file-entity input)
         module-name (module-name (:relative-path input))
-        module (module-symbol file root module-name)
         source-bytes (.getBytes ^String (:content input)
                                 StandardCharsets/UTF_8)
         parse-error? (boolean
                       (some #(or (:error? %) (:missing? %)) (walk root)))
+        banner-doc (when-not parse-error?
+                     (leading-banner-doc source-bytes root))
+        pre-def-docs (when-not parse-error?
+                       (preceding-def-docs source-bytes root))
+        module (module-symbol file root module-name banner-doc)
         definition-nodes
         (if parse-error?
           []
@@ -824,7 +942,8 @@
            {:node node
             :name-node name-node
             :symbol (definition-symbol file module-name source-bytes
-                                       node name-node)})
+                                       node name-node
+                                       (get pre-def-docs (:start-byte node)))})
          effective-occurrences)
         symbol-by-name
         (into {} (map (juxt (comp :symbol/name :symbol) :symbol))

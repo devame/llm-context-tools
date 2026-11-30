@@ -328,3 +328,40 @@
                   (into {} (map (juxt :reference/target-text :reference/classification))))]
     (is (= :unresolved (get refs "totally-unknown-before")))
     (is (= :external (get refs "totally-unknown-after")))))
+
+(deftest jpm-dsl-peg-literal-hygiene-and-comment-docs
+  (let [root (Files/createTempDirectory
+              "llm-context-janet-p1-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        proj-src "(declare-project :name \"demo\")\n(declare-executable :name \"app\" :entry \"main.janet\")\n"
+        mod-src (str "# Top module summary.\n"
+                     "# Line two.\n\n"
+                     "(import ./dep)\n"
+                     "# Parses items cleanly.\n"
+                     "(defn parse-item [x] x)\n\n"
+                     "(def peg-grammar\n"
+                     "  ~{:main (* :w+ :b-noise :any-kw ,(parse-item \"LITERAL_IN_UNQUOTE\"))})\n\n"
+                     "(defn unknown-caller [] (totally-missing))\n")
+        files [(input root "backend/project.janet" proj-src)
+               (input root "src/mod.janet" mod-src)]
+        result (janet/analyze (project/context (str root)) files)
+        by-file (into {} (map (juxt #(get-in % [:file :file/path]) :entities)) (:outputs result))
+        proj-refs (filter #(= :entity.type/reference (:entity/type %)) (get by-file "backend/project.janet"))
+        mod-ents (get by-file "src/mod.janet")
+        mod-syms (->> mod-ents
+                      (filter #(= :entity.type/symbol (:entity/type %)))
+                      (into {} (map (juxt :symbol/name identity))))
+        mod-refs (filter #(= :entity.type/reference (:entity/type %)) mod-ents)]
+    (is (empty? (filter #(= :unresolved (:reference/classification %)) proj-refs)))
+    (is (= #{"declare-project" "declare-executable"}
+           (set (map :reference/target-text proj-refs))))
+    (is (every? #(= :janet-jpm-dsl (:reference/evidence %)) proj-refs))
+    (is (= "Top module summary.\nLine two." (get-in mod-syms ["src/mod" :symbol/doc])))
+    (is (= "Parses items cleanly." (get-in mod-syms ["parse-item" :symbol/doc])))
+    (let [lits (str (get-in mod-syms ["peg-grammar" :symbol/literals]))]
+      (is (not (clojure.string/includes? lits ":b-noise")))
+      (is (not (clojure.string/includes? lits ":any-kw")))
+      (is (clojure.string/includes? lits "LITERAL_IN_UNQUOTE")))
+    (is (some #(and (= "totally-missing" (:reference/target-text %))
+                    (= :unresolved (:reference/classification %)))
+              mod-refs))))
