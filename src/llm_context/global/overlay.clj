@@ -51,7 +51,7 @@
                       :modified-at 0})))))))
 
 (defn- surviving-base-symbols [base-db tombstone-file-ids]
-  (let [rows (d/q '[:find ?id ?name ?qualified ?kind ?file-id ?platform ?proto
+  (let [rows (d/q '[:find ?id ?name ?qualified ?kind ?file-id ?platform ?proto ?doc ?sig
                     :where
                     [?s :symbol/id ?id]
                     [?s :symbol/name ?name]
@@ -60,11 +60,13 @@
                     [?s :symbol/file ?f]
                     [?f :file/id ?file-id]
                     [?s :symbol/platform ?platform]
-                    [(get-else $ ?s :symbol/protocol-name "") ?proto]]
+                    [(get-else $ ?s :symbol/protocol-name "") ?proto]
+                    [(get-else $ ?s :symbol/doc "") ?doc]
+                    [(get-else $ ?s :symbol/signature "") ?sig]]
                   base-db)]
     (->> rows
          (remove (fn [[_ _ _ _ file-id]] (contains? tombstone-file-ids file-id)))
-         (mapv (fn [[id name qualified kind file-id platform proto]]
+         (mapv (fn [[id name qualified kind file-id platform proto doc sig]]
                  (cond-> {:entity/type :entity.type/symbol
                           :symbol/id id
                           :symbol/name name
@@ -72,7 +74,9 @@
                           :symbol/kind kind
                           :symbol/file file-id
                           :symbol/platform platform}
-                   (seq proto) (assoc :symbol/protocol-name proto)))))))
+                   (seq proto) (assoc :symbol/protocol-name proto)
+                   (seq doc) (assoc :symbol/doc doc)
+                   (seq sig) (assoc :symbol/signature sig)))))))
 
 (defn- cross-boundary-inbound-edges
   "Synthesize exact edges from surviving base references whose qualified target
@@ -364,6 +368,7 @@
                                 :norm-search-text (lexical/normalize-identifier search-text)
                                 :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
                                 :stems (lexical/symbol-stems rec)
+                                :field-stems (lexical/symbol-field-stems rec)
                                 :grams (or (:symbol/search-grams sym) #{})}))))
                    raw-symbols))
            :embeddings-cache (atom nil)

@@ -37,7 +37,11 @@
 (def mutation-apis #{"cljs.core/swap!" "clojure.core/swap!"})
 (def atom-read-apis #{"cljs.core/deref" "clojure.core/deref"})
 (def atom-write-apis #{"cljs.core/reset!" "clojure.core/reset!"})
-(def atom-constructor-apis #{"cljs.core/atom" "clojure.core/atom"})
+(def atom-constructor-apis
+  #{"cljs.core/atom" "clojure.core/atom"
+    "reagent.core/atom" "reagent.ratom/atom"
+    "reagent.core/cursor" "reagent.ratom/cursor"
+    "reagent.ratom/reaction" "reagent.core/track"})
 (def topic-apis
   (into #{} (concat (keys framework-apis)
                     (keys state-apis)

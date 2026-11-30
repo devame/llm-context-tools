@@ -74,4 +74,18 @@
                                          :production [])))))
     (is (= ["test" "prod" "generated"]
            (mapv :id (:results
-                     (source-role/prefer results "anything" :none [])))))))
+                     (source-role/prefer results "anything" :none []))))))
+  (testing "dev, devtools, examples, and fixture paths classify as :dev while support stays :production"
+    (doseq [file ["frontend/src/cl_viz/dev/examples.cljs"
+                  "frontend/src/cl_viz/dev/devtools/inspector.cljc"
+                  "src/fixtures/data.clj"
+                  "src/user_fixture.clj"]]
+      (is (= :dev (source-role/classify file)) file))
+    (is (= :production (source-role/classify "src/support/runtime.clj")))
+    (let [res (source-role/prefer
+               [{:id "prod" :name "helper" :qualified-name "app/helper"
+                 :file "src/app.clj" :score 0.5}
+                {:id "test" :name "reset-password-test" :qualified-name "app-test/reset-password-test"
+                 :file "test/app_test.clj" :score 0.4}]
+               "reset_password_test" :production [])]
+      (is (= ["test" "prod"] (mapv :id (:results res)))))))

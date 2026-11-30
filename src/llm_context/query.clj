@@ -168,7 +168,7 @@
          candidate-recs (keep #(get candidates %) candidate-ids)
          terms (lexical/query-terms term)
          stem-map (into {}
-                        (map (fn [sym] [(:id sym) (lexical/symbol-stems sym)]))
+                        (map (fn [sym] [(:id sym) (lexical/symbol-field-stems sym)]))
                         candidate-recs)
          weights (lexical/term-idf-weights terms (vals stem-map))
          max-fts (reduce max 0.0
@@ -190,14 +190,15 @@
                                            (lexical/normalize-identifier (:qualified-name symbol))
                                            norm-needle)))
                        tier (cond exact? 0 lit? 1 norm-sub? 2 :else 3)
-                       wcov (lexical/weighted-coverage terms weights (get stem-map id))
+                       wcov (lexical/field-weighted-coverage terms weights (get stem-map id))
+                       shape-bonus (lexical/intent-shape-bonus term symbol)
                        raw-fts (get fulltext-scores id 0.0)
                        norm-fts (if (and (pos? max-fts)
                                          (Double/isFinite (double raw-fts)))
                                   (/ (double raw-fts) max-fts)
                                   0.0)
                        lit-bonus (* 0.05 (min 3 (max 0 (dec lit-count))))
-                       blended (+ (* 0.65 wcov) (* 0.35 norm-fts) lit-bonus)
+                       blended (+ (* 0.65 wcov) (* 0.35 norm-fts) lit-bonus shape-bonus)
                        score (if (or exact? lit?)
                                blended
                                (hybrid/container-damping term false symbol blended))]
@@ -277,11 +278,35 @@
          (take 8)
          vec)))
 
+(defn exact-symbol-matches
+  "Resolve exact identifier matches (including _ <-> - variants), prioritizing
+  verbatim matches and collapsing dual-platform .cljc siblings."
+  [db term limit]
+  (let [variants (lexical/identifier-variants term)
+        raw (vec (distinct (mapcat #(graph-read/exact-symbols db % limit) variants)))]
+    (when (seq raw)
+      (->> raw
+           (sort-by (juxt (fn [s]
+                            (if (or (= term (:id s))
+                                    (= term (:qualified-name s))
+                                    (= term (:name s)))
+                              0 1))
+                          :qualified-name
+                          :id))
+           hybrid/collapse-platforms
+           (take limit)
+           vec))))
+
 (defn find-symbol [graph term]
-  (let [matches (symbols graph term)]
-    (if (seq matches)
-      matches
-      {:matches [] :suggestions (symbol-suggestions graph term)})))
+  (let [db (store/database graph)]
+    (if-let [exact (seq (exact-symbol-matches db term 128))]
+      (vec exact)
+      (let [matches (symbols graph term)
+            case-exact (filterv #(lexical/exact-identifier-match? term %) matches)]
+        (cond
+          (seq case-exact) case-exact
+          (seq matches) matches
+          :else {:matches [] :suggestions (symbol-suggestions graph term)})))))
 
 (defn- normalize-file-arg [path]
   (-> (str path)
@@ -424,7 +449,7 @@
     (loop [remaining (next args)
            result {:term term
                    :mode retrieval-mode/default
-                   :source-preference :none
+                   :source-preference :auto
                    :intent-rerank? false
                    :semantic-timeout-ms nil
                    :explain? false}]
@@ -475,7 +500,7 @@
    (let [mode (retrieval-mode/normalize mode)
          candidate-limit (or (get-in config
                                      [:semantic :lateon-code :candidate-count])
-                             50)
+                             100)
          lexical-results (symbols graph term candidate-limit)]
      (case mode
        :fts-only
@@ -596,7 +621,7 @@
                      (get-in config [:context :intent-candidate-count])})
          candidate-limit (or (:candidate-count plan)
                              (get-in config [:semantic :lateon-code :candidate-count])
-                             50)
+                             100)
          lexical-results (intent-lexical-results
                           graph term candidate-limit intent-rerank?)
          response

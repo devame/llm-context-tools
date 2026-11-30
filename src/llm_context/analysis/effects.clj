@@ -13,7 +13,9 @@
     {:match #"^(?:clojure\.java\.shell/)?sh$"
      :kind :effect.kind/process :confidence 0.97}
     {:match #"^(?:next\.jdbc/)?execute!$"
-     :kind :effect.kind/database-write :confidence 0.75}]
+     :kind :effect.kind/database-write :confidence 0.75}
+    {:match #"^(?:datalevin\.core|datascript\.core)/transact!$"
+     :kind :effect.kind/database-write :confidence 0.96}]
 
    :language/clojurescript
    [{:match #"^(?:cljs\.core/)?(?:swap!|reset!)$"
@@ -21,13 +23,23 @@
     {:match #"^(?:cljs\.core/)?(?:println|print|prn)$"
      :kind :effect.kind/logging :confidence 0.98}
     {:match #"^(?:js/)?fetch$"
-     :kind :effect.kind/network :confidence 0.9}]
+     :kind :effect.kind/network :confidence 0.9}
+    {:match #"^(?:datascript\.core|posh\.reagent|posh\.core)/transact!$"
+     :kind :effect.kind/database-write :confidence 0.96}
+    {:match #"^(?:js/)?Worker\.$"
+     :kind :effect.kind/process :confidence 0.90}
+    {:match #"^(?:js/)?(?:XMLHttpRequest\.|WebSocket\.|EventSource\.|(?:navigator\.)?sendBeacon)$"
+     :kind :effect.kind/network :confidence 0.90}
+    {:match #"^(?:js/)?(?:localStorage|sessionStorage|indexedDB)(?:/.*)?$"
+     :kind :effect.kind/database-write :confidence 0.88}]
 
    :language/clojure-common
    [{:match #"^(?:(?:clojure|cljs)\.core/)?(?:swap!|reset!)$"
      :kind :effect.kind/global-mutation :confidence 0.99}
     {:match #"^(?:(?:clojure|cljs)\.core/)?(?:println|print|prn)$"
-     :kind :effect.kind/logging :confidence 0.98}]
+     :kind :effect.kind/logging :confidence 0.98}
+    {:match #"^(?:datascript\.core|posh\.reagent|posh\.core)/transact!$"
+     :kind :effect.kind/database-write :confidence 0.96}]
 
    :language/janet
    [{:match #"^slurp$"

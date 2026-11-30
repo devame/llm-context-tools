@@ -175,7 +175,7 @@
           "or LateOn-only retrieval.\n\n"
           "Options:\n"
           "  --mode MODE                    hybrid (default), fts-only, or lateon-only\n"
-          "  --source-preference PREF       none (default), auto, production, or test\n"
+          "  --source-preference PREF       auto (default), production, test, or none\n"
           "  --intent-rerank                Enable learned reranking and structural qualification\n"
           "  --semantic-timeout-ms N        Override semantic query timeout in milliseconds\n"
           "  --limit N                      Maximum results to display\n"

@@ -623,3 +623,40 @@
     (is (= :external (:reference/classification goog-nil-ref)))
     (is (= :external (:reference/classification goog-ref)))
     (is (= :external (:reference/classification js-to-ref)))))
+
+(deftest same-file-disambiguation-ns-doc-var-alias-and-reagent-atom
+  (let [root (Files/createTempDirectory
+              "llm-context-clojure-p1-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        files [(input root "tools/a/build.clj" :language/clojure
+                      "(ns build \"Build tool A.\")\n(def lib 'tool/a)\n(defn uber [_] lib)\n")
+               (input root "tools/b/build.clj" :language/clojure
+                      "(ns build \"Build tool B.\")\n(def lib 'tool/b)\n(defn uber [_] lib)\n")
+               (input root "src/impl.cljs" :language/clojurescript
+                      "(ns sample.impl)\n(defn helper-fn\n  \"Helpful implementation doc.\"\n  [a b]\n  (+ a b))\n")
+               (input root "src/api.cljs" :language/clojurescript
+                      (str "(ns sample.api \"Public API facade.\"\n"
+                           "  (:require [reagent.core :as r]\n"
+                           "            [sample.impl :as impl]))\n"
+                           "(def ^:private helper-fn impl/helper-fn)\n"
+                           "(defonce widget-state (r/atom {:ready false}))\n"
+                           "(defn mark-ready! [] (swap! widget-state assoc :ready true))\n"
+                           "(defn ready? [] (:ready @widget-state))\n"))]
+        project (project/context (str root))
+        snapshot (clj-kondo/analyze! project files)
+        entities (mapcat :entities (clojure-analysis/materialize files snapshot))
+        refs (filter #(= :entity.type/reference (:entity/type %)) entities)
+        syms (filter #(= :entity.type/symbol (:entity/type %)) entities)
+        topics (filter #(= :entity.type/topic (:entity/type %)) entities)
+        by-qname-file (into {} (map (fn [s] [[(:symbol/qualified-name s) (:symbol/file s)] s])) syms)]
+    (is (empty? (filter #(= :ambiguous (:reference/classification %)) refs)))
+    (is (= "Public API facade."
+           (:symbol/doc (get by-qname-file ["sample.api" "file:src/api.cljs"]))))
+    (is (= "Build tool A."
+           (:symbol/doc (get by-qname-file ["build" "file:tools/a/build.clj"]))))
+    (let [alias-sym (get by-qname-file ["sample.api/helper-fn" "file:src/api.cljs"])]
+      (is (= "[a b]" (:symbol/signature alias-sym)))
+      (is (= "Alias for sample.impl/helper-fn. Helpful implementation doc."
+             (:symbol/doc alias-sym))))
+    (is (some #(= "atom:widget-state" (:topic/key %)) topics))
+    (is (some #(= ":ready" (:topic/key %)) topics))))

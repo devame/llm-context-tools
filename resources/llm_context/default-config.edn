@@ -82,7 +82,7 @@
    :health-timeout-ms 2000
    :update-timeout-ms 120000
    :query-timeout-ms 1500
-   :candidate-count 50
+   :candidate-count 100
    :n-ivf-probe 8
    :centroid-score-threshold nil
    :n-full-scores 4096

@@ -168,12 +168,16 @@
 (deftest search-mode-arguments-are-normalized
   (is (= {:term "where is auth handled?"
           :mode :lateon-only
-          :source-preference :none
+          :source-preference :auto
           :intent-rerank? false
           :semantic-timeout-ms nil
           :explain? true}
          (query/parse-search-args
           ["where is auth handled?" "--mode" "lateon-only" "--explain"])))
+  (is (= :none
+         (:source-preference
+          (query/parse-search-args
+           ["auth" "--source-preference" "none"]))))
   (is (= :production
          (:source-preference
           (query/parse-search-args
@@ -501,3 +505,38 @@
     (is (= "symbol:bridge" (:id (first kw-only-top-lex-vs-sem))))
     (is (= "symbol:prose-sem" (:id (first prose-results))))
     (is (> (:score (first prose-results)) (:score (second prose-results))))))
+
+(deftest score-aware-hybrid-fusion-breaks-rrf-ties-without-changing-lateon-only
+  (let [symbols {"symbol:a" {:id "symbol:a"
+                             :name "persist-session!"
+                             :qualified-name "app.storage/persist-session!"
+                             :file "src/app/storage.cljs"
+                             :doc "Write session record to storage."
+                             :kind :symbol.kind/function
+                             :platform :cljs}
+                 "symbol:b" {:id "symbol:b"
+                             :name "helper"
+                             :qualified-name "app.util/helper"
+                             :file "src/app/util.cljs"
+                             :doc "Helper wrapper around persist session."
+                             :kind :symbol.kind/function
+                             :platform :cljs}}
+        ;; Both have symmetric rank sums (lex=[b a], sem=[a b]), so plain RRF ties.
+        tied-plain (hybrid/fuse-ranked-ids
+                    symbols "persist session"
+                    ["symbol:b" "symbol:a"]
+                    ["symbol:a" "symbol:b"])
+        score-aware (hybrid/fuse-ranked-ids
+                     symbols "persist session"
+                     ["symbol:b" "symbol:a"]
+                     ["symbol:a" "symbol:b"]
+                     {:semantic-score-by-id {"symbol:a" 19.0 "symbol:b" 10.0}})
+        lateon-only (hybrid/fuse-ranked-ids
+                     symbols "persist session"
+                     []
+                     ["symbol:a" "symbol:b"])]
+    (is (= (:score (first tied-plain)) (:score (second tied-plain))))
+    (is (= "symbol:a" (:id (first score-aware))))
+    (is (> (:score (first score-aware)) (:score (second score-aware))))
+    (is (= [(/ 1.0 (+ hybrid/rrf-k 1.0)) (/ 1.0 (+ hybrid/rrf-k 2.0))]
+           (mapv :score lateon-only)))))

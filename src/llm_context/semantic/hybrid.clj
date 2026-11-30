@@ -111,63 +111,111 @@
 
 (defn fuse-ranked-ids
   "Collapse per-channel platform duplicates before RRF fusion, compute RRF
-  scores with container damping, and sort by exact/literal tier then score."
-  [symbols term lexical-ids semantic-ids]
-  (let [lex-group (canonical-platform-groups symbols lexical-ids)
-        sem-group (canonical-platform-groups symbols semantic-ids)
-        lex-keys (:ordered-keys lex-group)
-        sem-keys (:ordered-keys sem-group)
-        lex-scores (ranked-scores lex-keys)
-        sem-scores (ranked-scores sem-keys)
-        lex-set (set lex-keys)
-        sem-set (set sem-keys)
-        trimmed (str/trim (or term ""))
-        term-count (count (lexical/query-terms term))
-        prose-query? (and (str/includes? trimmed " ") (> term-count 2))
-        semantic-weight (if (and (seq lex-keys) (seq sem-keys) prose-query?)
-                          1.25
-                          1.0)
-        all-keys (distinct (concat lex-keys sem-keys))]
-    (->> all-keys
-         (keep
-          (fn [k]
-            (let [ids-for-k (->> (concat (get-in lex-group [:key->ids k])
-                                         (get-in sem-group [:key->ids k]))
-                                 distinct
-                                 vec)
-                  syms-for-k (keep #(get symbols %) ids-for-k)
-                  rep-id (or (first (filter #(= trimmed %) ids-for-k))
-                             (first ids-for-k))
-                  symbol (get symbols rep-id)]
-              (when symbol
-                (let [platforms (->> syms-for-k
-                                     (keep :platform)
-                                     distinct
-                                     vec)
-                      enriched (lexical/merge-platform-metadata symbol syms-for-k)
-                      exact? (boolean (some #(lexical/exact-identifier-match? term %)
-                                            syms-for-k))
-                      lit-count (long (reduce max 0
-                                              (map #(lexical/exact-literal-match-count term %)
-                                                   syms-for-k)))
-                      lit? (pos? lit-count)
-                      tier (cond exact? 0 lit? 1 :else 2)
-                      lit-bonus (* 0.03 (min 3 (max 0 (dec lit-count))))
-                      raw-rrf (+ (get lex-scores k 0.0)
-                                 (* semantic-weight (get sem-scores k 0.0))
-                                 lit-bonus)
-                      score (if (or exact? lit?)
-                              (double raw-rrf)
-                              (container-damping term false enriched raw-rrf))]
-                  (cond-> (assoc enriched
-                                 :matched-by (matched-sources k lex-set sem-set)
-                                 :score score
-                                 ::tier tier)
-                    (> (count platforms) 1) (assoc :platforms platforms)))))))
-         (sort-by (juxt ::tier
-                        (comp - :score)
-                        :qualified-name))
-         (mapv #(dissoc % ::tier)))))
+  scores with optional score-aware lexical/semantic signals and container
+  damping, and sort by exact/literal tier then score."
+  ([symbols term lexical-ids semantic-ids]
+   (fuse-ranked-ids symbols term lexical-ids semantic-ids nil))
+  ([symbols term lexical-ids semantic-ids opts]
+   (let [lex-group (canonical-platform-groups symbols lexical-ids)
+         sem-group (canonical-platform-groups symbols semantic-ids)
+         lex-keys (:ordered-keys lex-group)
+         sem-keys (:ordered-keys sem-group)
+         lex-scores (ranked-scores lex-keys)
+         sem-scores (ranked-scores sem-keys)
+         lex-set (set lex-keys)
+         sem-set (set sem-keys)
+         trimmed (str/trim (or term ""))
+         terms (lexical/query-terms term)
+         term-count (count terms)
+         prose-query? (and (str/includes? trimmed " ") (> term-count 2))
+         semantic-weight (if (and (seq lex-keys) (seq sem-keys) prose-query?)
+                           1.25
+                           1.0)
+         sem-score-by-id (:semantic-score-by-id opts)
+         score-aware? (boolean (and opts (seq lex-keys) (seq sem-keys) (seq sem-score-by-id)))
+         all-keys (distinct (concat lex-keys sem-keys))
+         entries (vec
+                  (keep
+                   (fn [k]
+                     (let [ids-for-k (->> (concat (get-in lex-group [:key->ids k])
+                                                  (get-in sem-group [:key->ids k]))
+                                          distinct
+                                          vec)
+                           syms-for-k (keep #(get symbols %) ids-for-k)
+                           rep-id (or (first (filter #(= trimmed %) ids-for-k))
+                                      (first ids-for-k))
+                           symbol (get symbols rep-id)]
+                       (when symbol
+                         (let [platforms (->> syms-for-k
+                                              (keep :platform)
+                                              distinct
+                                              vec)
+                               enriched (lexical/merge-platform-metadata symbol syms-for-k)
+                               sem-raw (when score-aware?
+                                         (reduce (fn [acc id]
+                                                   (if-let [s (get sem-score-by-id id)]
+                                                     (if (or (nil? acc) (> (double s) (double acc)))
+                                                       (double s)
+                                                       acc)
+                                                     acc))
+                                                 nil
+                                                 (get-in sem-group [:key->ids k])))]
+                           {:k k
+                            :syms-for-k syms-for-k
+                            :enriched enriched
+                            :platforms platforms
+                            :sem-raw sem-raw}))))
+                   all-keys))
+         sem-values (keep :sem-raw entries)
+         sem-min (if (seq sem-values) (reduce min sem-values) 0.0)
+         sem-max (if (seq sem-values) (reduce max sem-values) 0.0)
+         field-stem-map (when score-aware?
+                          (into {}
+                                (map (fn [{:keys [k enriched]}]
+                                       [k (lexical/symbol-field-stems enriched)]))
+                                entries))
+         weights (when score-aware?
+                   (lexical/term-idf-weights terms (vals field-stem-map)))]
+     (->> entries
+          (mapv
+           (fn [{:keys [k syms-for-k enriched platforms sem-raw]}]
+             (let [exact? (boolean (some #(lexical/exact-identifier-match? term %)
+                                         syms-for-k))
+                   lit-count (long (reduce max 0
+                                           (map #(lexical/exact-literal-match-count term %)
+                                                syms-for-k)))
+                   lit? (pos? lit-count)
+                   tier (cond exact? 0 lit? 1 :else 2)
+                   lit-bonus (* 0.03 (min 3 (max 0 (dec lit-count))))
+                   base-rrf (+ (get lex-scores k 0.0)
+                               (* semantic-weight (get sem-scores k 0.0))
+                               lit-bonus)
+                   raw-score (if (and score-aware? (not exact?) (not lit?))
+                               (let [norm-sem (cond
+                                                (nil? sem-raw) 0.0
+                                                (> sem-max sem-min) (/ (- sem-raw sem-min) (- sem-max sem-min))
+                                                (pos? sem-max) (/ sem-raw sem-max)
+                                                :else 0.0)
+                                     field-cov (lexical/field-weighted-coverage
+                                                terms weights (get field-stem-map k))
+                                     shape-bonus (lexical/intent-shape-bonus term enriched)]
+                                 (+ base-rrf
+                                    (* 0.025 norm-sem)
+                                    (* 0.025 field-cov)
+                                    (* 0.15 shape-bonus)))
+                               base-rrf)
+                   score (if (or exact? lit?)
+                           (double raw-score)
+                           (container-damping term false enriched raw-score))]
+               (cond-> (assoc enriched
+                              :matched-by (matched-sources k lex-set sem-set)
+                              :score score
+                              ::tier tier)
+                 (> (count platforms) 1) (assoc :platforms platforms)))))
+          (sort-by (juxt ::tier
+                         (comp - :score)
+                         :qualified-name))
+          (mapv #(dissoc % ::tier))))))
 
 (defn fts-results
   "Annotate bounded Datalevin results for the FTS-only ablation."
@@ -268,7 +316,14 @@
         semantic-ids
         (mapv #(get-in % [:metadata :llm_symbol_id])
               semantic-candidates)
-        results (fuse-ranked-ids symbols term lexical-ids semantic-ids)
+        sem-score-by-id (into {}
+                              (keep (fn [c]
+                                      (when-let [sid (get-in c [:metadata :llm_symbol_id])]
+                                        [sid (:score c)])))
+                              semantic-candidates)
+        results (fuse-ranked-ids symbols term lexical-ids semantic-ids
+                                 (when (= :hybrid retrieval-mode-value)
+                                   {:semantic-score-by-id sem-score-by-id}))
         raw-count (count raw-semantic-candidates)
         accepted-count (count semantic-candidates)
         status (if (and (= :ok (:status semantic-attempt))

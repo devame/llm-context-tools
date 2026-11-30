@@ -39,3 +39,19 @@
     (is (= [:effect.kind/file-read :effect.kind/file-write
             :effect.kind/logging :effect.kind/process :effect.kind/network]
            (mapv :effect/kind found)))))
+
+(deftest clojurescript-extended-state-and-browser-effects
+  (let [found (effects/analyze :language/clojurescript
+                               [(call "datascript.core/transact!")
+                                (call "posh.reagent/transact!")
+                                (call "js/Worker.")
+                                (call "js/WebSocket.")
+                                (call "js/localStorage/setItem")])]
+    (is (= [:effect.kind/database-write
+            :effect.kind/database-write
+            :effect.kind/process
+            :effect.kind/network
+            :effect.kind/database-write]
+           (mapv :effect/kind found)))
+    (doseq [effect found]
+      (is (= effect (schema/validate-entity! effect))))))
