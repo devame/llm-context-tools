@@ -456,3 +456,48 @@
       (is (= 1 (count both-chans)))
       (is (= #{:fts :lateon} (:matched-by (first both-chans))))
       (is (= [:clj :cljs] (:platforms (first both-chans)))))))
+
+(deftest keyword-queries-prefer-dual-literal-bridge-and-avoid-prose-semantic-boost
+  (let [symbols {"symbol:bridge" {:id "symbol:bridge"
+                                  :name "normalize-cl-options"
+                                  :qualified-name "state/normalize-cl-options"
+                                  :file "src/state.janet"
+                                  :literals "DLYJOB_LOOP_REPEAT :dlyjob-loop-repeat"
+                                  :kind :symbol.kind/function
+                                  :platform :janet}
+                 "symbol:single" {:id "symbol:single"
+                                  :name "alpha-pass"
+                                  :qualified-name "state/alpha-pass"
+                                  :file "src/state.janet"
+                                  :literals ":dlyjob-loop-repeat"
+                                  :kind :symbol.kind/function
+                                  :platform :janet}
+                 "symbol:prose-sem" {:id "symbol:prose-sem"
+                                     :name "select-transport"
+                                     :qualified-name "worker/select-transport"
+                                     :file "src/worker.clj"
+                                     :kind :symbol.kind/function
+                                     :platform :clj}
+                 "symbol:prose-lex" {:id "symbol:prose-lex"
+                                     :name "worker-helper"
+                                     :qualified-name "worker/worker-helper"
+                                     :file "src/helper.clj"
+                                     :kind :symbol.kind/function
+                                     :platform :clj}}
+        kw-results (hybrid/fuse-ranked-ids
+                    symbols ":dlyjob-loop-repeat"
+                    ["symbol:single" "symbol:bridge"]
+                    ["symbol:single" "symbol:bridge"])
+        prose-results (hybrid/fuse-ranked-ids
+                       symbols "choose between wasm worker and native server"
+                       ["symbol:prose-lex"]
+                       ["symbol:prose-sem"])
+        kw-only-top-lex-vs-sem (hybrid/fuse-ranked-ids
+                                symbols ":dlyjob-loop-repeat"
+                                ["symbol:bridge"]
+                                ["symbol:single"])]
+    (is (= "symbol:bridge" (:id (first kw-results))))
+    (is (> (:score (first kw-results)) (:score (second kw-results))))
+    (is (= "symbol:bridge" (:id (first kw-only-top-lex-vs-sem))))
+    (is (= "symbol:prose-sem" (:id (first prose-results))))
+    (is (> (:score (first prose-results)) (:score (second prose-results))))))

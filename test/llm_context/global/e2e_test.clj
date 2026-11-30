@@ -973,3 +973,28 @@
     (dotimes [idx 70]
       (let [expected (overlay-semantic/max-sim-score q-par (:embedding (nth entries idx)))]
         (is (< (Math/abs (- (aget parallel-scores idx) (double expected))) 1.0e-9))))))
+
+(deftest force-full-analysis-removes-base-analysis-staging
+  (let [tmp (temp-dir "llm-context-e2e-staging-reset-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo") "c1")
+            c1 (get clones "c1")]
+        (with-test-daemon rt dd {}
+          (fn [_]
+            (let [r1 (req (str rt) c1 {:op :query :subcommand "stats" :args []})
+                  repo-id (get-in r1 [:meta :repo-id])
+                  base-sha (get-in r1 [:meta :base-sha])
+                  staging-dir (.resolve (paths/base-state-dir dd repo-id base-sha)
+                                        "analysis-staging")
+                  stale-marker (.resolve staging-dir "stale-shard.edn.gz")]
+              (Files/createDirectories staging-dir
+                                       (make-array java.nio.file.attribute.FileAttribute 0))
+              (spit (str stale-marker) "stale")
+              (is (Files/exists stale-marker (make-array LinkOption 0)))
+              (let [rebuild (req (str rt) c1 {:op :analyze :full? true})]
+                (is (:ok rebuild))
+                (is (not (Files/exists stale-marker (make-array LinkOption 0)))))))))
+      (finally
+        (delete-tree! tmp)))))

@@ -10,7 +10,7 @@
            [java.nio.file.attribute FileAttribute]
            [java.util.zip GZIPInputStream GZIPOutputStream]))
 
-(def format-version 1)
+(def format-version 2)
 (def ^:private index-name "index.edn")
 
 (defn root-path ^Path [project config]

@@ -57,6 +57,18 @@
            {:id "s:2" :qualified-name "a/b" :file "a.cljc" :platform :cljs :matched-by #{:lateon}}])))
   (is (lexical/exact-literal-match? ":file-flow/target" {:literals ":file-flow/target"}))
   (is (lexical/exact-literal-match? "file-flow/target" {:literals ":file-flow/target"}))
+  (is (= 2 (lexical/exact-literal-match-count
+            ":date-command-rules"
+            {:literals "DATE_COMMAND_RULES :date-command-rules"})))
+  (is (= 1 (lexical/exact-literal-match-count
+            ":date-command-rules"
+            {:literals "DATE_COMMAND_RULES"})))
+  (is (= 1 (lexical/exact-literal-match-count
+            ":date-command-rules"
+            {:literals ":date-command-rules"})))
+  (is (= 0 (lexical/exact-literal-match-count
+            "rules"
+            {:literals "DATE_COMMAND_RULES :date-command-rules"})))
   (is (= [{:id "s:1" :qualified-name "a/b" :file "a.cljc" :platform :clj
            :platforms [:clj :cljs] :matched-by #{:fts :lateon}
            :literals "CPYF_RULE"}]
