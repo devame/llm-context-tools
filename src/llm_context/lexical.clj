@@ -236,6 +236,15 @@
                                 tokens))]
         (boolean (some #(contains? raw-targets (str/lower-case %)) lits))))))
 
+(defn literal-specificity
+  "Length-normalized literal concentration in (0, 1] rewarding focused
+  consumers over large config/state bags that mention dozens of literals."
+  [lit-count symbol]
+  (let [total (count (literal-tokens symbol))]
+    (if (and (pos? (long lit-count)) (pos? total))
+      (/ (double lit-count) (+ 4.0 (double total)))
+      0.0)))
+
 (defn symbol-stems
   "Set of stemmed content words from a symbol's name, qualified name,
   signature, doc, and indexed literals."
