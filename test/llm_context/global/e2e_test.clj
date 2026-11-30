@@ -922,6 +922,21 @@
             (is (= {:fallback true}
                    (send-cli-fast-unix! rt nil ws ["--local" "query" "stats"])))
             (is (= {:fallback true}
-                   (send-cli-fast-unix! rt nil ws ["export" "--output" "graph.edn"]))))))
+                   (send-cli-fast-unix! rt nil ws ["export" "--output" "graph.edn"])))
+            (spit (str (.resolve ws "src/app/modes.clj"))
+                  (str "(ns app.modes)\n\n"
+                       "(def supported-modes\n"
+                       "  \"Supported execution modes.\"\n"
+                       "  #{:fast :safe})\n"))
+            (let [ctx-resp (req (str rt) ws
+                                {:op :context
+                                 :options {:focus "supported modes"
+                                           :intent? true
+                                           :intent-rerank? true
+                                           :depth 2
+                                           :max-tokens 1200
+                                           :format :markdown}})]
+              (is (:ok ctx-resp))
+              (is (str/includes? (:value ctx-resp) "supported-modes"))))) )
       (finally
         (delete-tree! tmp)))))
