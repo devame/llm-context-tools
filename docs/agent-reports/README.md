@@ -33,13 +33,16 @@ only that file. A repeat of the same gap adds a line under **Occurrences**.
 
 ## Fixing a report
 
-1. Branch `fix/<slug>` from the deployed branch (`main` once all feature work
-   is merged).
+Every fix starts from `main`. Reports are committed in the `main` worktree, so
+they are on `main`.
+
+1. Branch from `main` in a separate worktree:
+   `git pull --ff-only && git worktree add ../llm-context-tools-fix-<slug> -b fix/<slug> main`.
 2. Fix, add a regression test, run `clojure -M:test` and
    `clojure -T:build dist && bash scripts/verify-release-quality.sh`.
 3. Set the report's `status: fixed` with the fix commit.
-4. Merge into `main` with `git merge --no-ff` in the `main` worktree
-   (`git worktree list`), then `git push origin main`.
+4. In the `main` worktree, `git merge --no-ff fix/<slug>`, remove the fix
+   worktree, then `git push origin main`.
 5. Rebuild from `main`, install `dist/llm-context.jar` and
    `dist/USER-GUIDE.md` into `~/.local/bin` (copy to a temp name, then `mv`),
    and run `systemctl --user restart llm-context.service`.
