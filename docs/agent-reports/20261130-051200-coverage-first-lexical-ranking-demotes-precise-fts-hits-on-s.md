@@ -1,6 +1,6 @@
 ---
 id: 20261130-051200-coverage-first-lexical-ranking-demotes-precise-fts-hits-on-s
-status: open
+status: fixed
 category: ranking
 reported: 2026-11-30T05:12:47+00:00
 reporter-repo: /home/devame/intent/workspaces/cpyf-cpyfrmstmf/ibm-cl-viz
@@ -42,10 +42,15 @@ Blend coverage with the FTS score instead of sorting lexicographically; weight t
 
 ## Fix checklist
 
-- [ ] Reproduce with the commands above.
-- [ ] Find the cause: indexing, ranking, missing command, or output format.
-- [ ] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
-- [ ] Set `status: fixed` and add the fix commit below.
-- [ ] Merge into `main` with `--no-ff` and push.
-- [ ] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
-- [ ] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+- [x] Reproduce with the commands above.
+- [x] Find the cause: indexing, ranking, missing command, or output format.
+- [x] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
+- [x] Set `status: fixed` and add the fix commit below.
+- [x] Merge into `main` with `--no-ff` and push.
+- [x] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
+- [x] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+
+## Fix commit
+
+- Fix commit: `719dac1` (`fix/scenario-gaps`)
+- Summary: Replaced strict coverage-first sort with IDF-weighted term coverage (`llm-context.lexical/term-idf-weights`, `weighted-coverage`) blended (`0.65 wcov + 0.35 norm-fts`) with Datalevin FTS score, extracted Janet docstrings/signatures/arglists and literals into searchable fields and semantic document headers (`analysis/janet.clj`, `semantic/document.clj`), damped coarse `:symbol.kind/namespace`/`:symbol.kind/module` containers (`0.85x`) on multi-word non-exact queries, and lowered `rrf-k` from `60.0` to `12.0` (`semantic/hybrid.clj`, `query.clj`, `global/merged_query.clj`).

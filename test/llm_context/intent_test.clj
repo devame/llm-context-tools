@@ -241,3 +241,32 @@
     (is (= :adaptive (:shape resolved)))
     (is (= :advisory-below-margin (:reason resolved)))
     (is (= :unknown (get-in resolved [:answerability :status])))))
+
+(deftest stray-tail-aggregates-under-set-advice-fall-back-to-canonical-definitions
+  (let [query "where is conditional evaluation handled"
+        plan (assoc (intent/analyze query) :advisory-shape :set)
+        fns (mapv (fn [i]
+                    {:id (str "symbol:fn-" i)
+                     :name (str "eval-conditional-" i)
+                     :qualified-name (str "app.eval/eval-conditional-" i)
+                     :file "src/eval.clj"
+                     :scope :scope/top-level
+                     :role :role/definition})
+                  (range 11))
+        stray-map {:id "symbol:stray-map"
+                   :name "unrelated-keys"
+                   :qualified-name "app.schema/unrelated-keys"
+                   :file "src/schema.clj"
+                   :scope :scope/top-level
+                   :role :role/variable
+                   :aggregates [{:kind :aggregate.kind/literal-set
+                                 :completeness :complete-static
+                                 :member-count 3
+                                 :members [{:value "a"}]}]}
+        qualified (intent/qualify query (conj fns stray-map) plan)
+        results (:results qualified)
+        seeds (intent/select-seeds results (assoc plan :max-seeds 2))]
+    (is (not (some #{:complete-aggregate} (:structural-reasons (last results)))))
+    (is (true? (:structurally-qualified? (first results))))
+    (is (= [:canonical-definition] (:structural-reasons (first results))))
+    (is (= ["symbol:fn-0" "symbol:fn-1"] (mapv :id seeds)))))

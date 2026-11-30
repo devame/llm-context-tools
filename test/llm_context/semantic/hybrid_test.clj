@@ -4,6 +4,7 @@
             [llm-context.query :as query]
             [llm-context.query-test :as fixture]
             [llm-context.semantic.fake-index :as fake]
+            [llm-context.semantic.hybrid :as hybrid]
             [llm-context.semantic.index :as index]
             [llm-context.semantic.reconcile :as reconcile]
             [llm-context.semantic.state :as state]
@@ -117,7 +118,7 @@
                (mapv :id (:results test-auto))))
         (is (= ["symbol:test-reset" "symbol:caller"]
                (mapv :id (:results exact-test))))
-        (is (= [(/ 1.0 62.0) (/ 1.0 61.0)]
+        (is (= [(/ 1.0 (+ hybrid/rrf-k 2.0)) (/ 1.0 (+ hybrid/rrf-k 1.0))]
                (mapv :score (:results production))))
         (is (= :production
                (get-in production [:retrieval :resolved-source-preference])))
@@ -385,3 +386,73 @@
     (is (= {:top-k 100 :timeout-ms 5000} @seen))
     (is (= 5000 (:requested-timeout-ms attempt)))
     (is (= 5000 (:effective-timeout-ms attempt)))))
+
+(deftest fuse-ranked-ids-prioritizes-top-single-channel-collapses-cljc-and-damps-containers
+  (let [make-noise (fn [prefix offset n]
+                     (into {}
+                           (map (fn [i]
+                                  [(str "symbol:" prefix "-" i)
+                                   {:id (str "symbol:" prefix "-" i)
+                                    :name (str prefix "-" i)
+                                    :qualified-name (str "n/" prefix "-" i)
+                                    :file "src/noise.clj"
+                                    :kind :symbol.kind/function
+                                    :platform :clj}]))
+                           (range offset (+ offset n))))
+        symbols (merge (make-noise "lex" 0 30)
+                       (make-noise "sem" 0 30)
+                       {"symbol:dual-tail" {:id "symbol:dual-tail"
+                                            :name "dual-tail"
+                                            :qualified-name "n/dual-tail"
+                                            :file "src/noise.clj"
+                                            :kind :symbol.kind/function
+                                            :platform :clj}
+                        "symbol:top-sem" {:id "symbol:top-sem"
+                                          :name "ovrdbf-handler"
+                                          :qualified-name "a/ovrdbf-handler"
+                                          :file "src/a.clj"
+                                          :kind :symbol.kind/function
+                                          :platform :clj}
+                        "symbol:cljc-clj" {:id "symbol:cljc-clj"
+                                           :name "shared-fn"
+                                           :qualified-name "common/shared-fn"
+                                           :file "src/common.cljc"
+                                           :kind :symbol.kind/function
+                                           :platform :clj}
+                        "symbol:cljc-cljs" {:id "symbol:cljc-cljs"
+                                            :name "shared-fn"
+                                            :qualified-name "common/shared-fn"
+                                            :file "src/common.cljc"
+                                            :kind :symbol.kind/function
+                                            :platform :cljs}
+                        "symbol:ns-container" {:id "symbol:ns-container"
+                                               :name "common"
+                                               :qualified-name "common"
+                                               :file "src/common.cljc"
+                                               :kind :symbol.kind/namespace
+                                               :platform :clj}})
+        ;; With top-sem #1 semantic and cljc sharing rank across FTS/LateOn,
+        ;; verify rank-1 semantic beats rank-30 dual noise and cljc collapses once.
+        results (hybrid/fuse-ranked-ids
+                 symbols "override handler flow"
+                 (concat (map #(str "symbol:lex-" %) (range 29)) ["symbol:dual-tail"])
+                 (concat ["symbol:top-sem" "symbol:cljc-clj" "symbol:cljc-cljs"]
+                         (map #(str "symbol:sem-" %) (range 28))
+                         ["symbol:dual-tail"]))]
+    (is (= "symbol:top-sem" (:id (first results))))
+    (let [shared (first (filter #(= "common/shared-fn" (:qualified-name %)) results))]
+      (is (= 1 (count (filter #(= "common/shared-fn" (:qualified-name %)) results))))
+      (is (= [:clj :cljs] (:platforms shared))))
+    (let [damped-only (hybrid/fuse-ranked-ids
+                       (select-keys symbols ["symbol:ns-container" "symbol:top-sem"])
+                       "override handler flow"
+                       ["symbol:ns-container"]
+                       ["symbol:top-sem"])]
+      (is (= "symbol:top-sem" (:id (first damped-only)))))
+    (let [both-chans (hybrid/fuse-ranked-ids
+                      symbols "shared handler flow"
+                      ["symbol:cljc-clj"]
+                      ["symbol:cljc-cljs"])]
+      (is (= 1 (count both-chans)))
+      (is (= #{:fts :lateon} (:matched-by (first both-chans))))
+      (is (= [:clj :cljs] (:platforms (first both-chans)))))))

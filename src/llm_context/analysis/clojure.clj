@@ -3,6 +3,7 @@
   (:require [clojure.string :as str]
             [llm-context.analysis.clojure-topics :as topics]
             [llm-context.analysis.effects :as effects]
+            [llm-context.analysis.literals :as literals]
             [llm-context.model.ids :as ids]
             [llm-context.source :as source]))
 
@@ -724,9 +725,27 @@
                           :source/end-line (:source/end-line reference)
                           :source/end-column (:source/end-column reference)}))
                   (effects/analyze (:language file)))
-             entities (mapv #(with-byte-range source-index %)
-                            (concat entities framework-facts
-                                    external-effects))]
+              entities (let [content-bytes (.getBytes ^String (:content file)
+                                                      java.nio.charset.StandardCharsets/UTF_8)]
+                         (mapv (fn [entity]
+                                 (let [entity (with-byte-range source-index entity)]
+                                   (if (and (= :entity.type/symbol (:entity/type entity))
+                                            (not (contains? #{:symbol.kind/namespace :symbol.kind/module}
+                                                            (:symbol/kind entity)))
+                                            (some? (:source/start-byte entity))
+                                            (some? (:source/end-byte entity))
+                                            (<= 0 (:source/start-byte entity) (:source/end-byte entity)
+                                                (alength content-bytes)))
+                                     (let [body (String. content-bytes
+                                                         (int (:source/start-byte entity))
+                                                         (int (- (:source/end-byte entity)
+                                                                 (:source/start-byte entity)))
+                                                         java.nio.charset.StandardCharsets/UTF_8)]
+                                       (if-let [lits (literals/extract-string-literals body (:symbol/doc entity))]
+                                         (assoc entity :symbol/literals lits)
+                                         entity))
+                                     entity)))
+                               (concat entities framework-facts external-effects)))]
          {:file (get file-entities path)
           ;; clj-kondo can emit partial rows after reader failures. Those rows
           ;; must never be mistaken for a complete semantic snapshot.

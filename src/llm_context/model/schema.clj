@@ -70,6 +70,7 @@
 (s/def :symbol/arglists string?)
 (s/def :symbol/signature string?)
 (s/def :symbol/doc string?)
+(s/def :symbol/literals (s/and string? seq))
 (s/def :symbol/search-text (s/and string? seq))
 
 (s/def :edge/id (s/and string? #(str/starts-with? % "edge:")))
@@ -204,6 +205,7 @@
                        :symbol/platform :symbol/analyzer :symbol/scope
                        :symbol/role :symbol/indexable?]
                  :opt [:symbol/signature :symbol/doc
+                       :symbol/literals
                        :symbol/search-text
                        :symbol/private? :symbol/macro? :symbol/arglists
                        :symbol/protocol-name
@@ -304,7 +306,8 @@
   source spellings while also splitting camelCase, kebab-case, namespaces,
   and punctuation so natural-language queries can match identifiers."
   [symbol]
-  (->> ((juxt :symbol/name :symbol/qualified-name :symbol/signature :symbol/doc)
+  (->> ((juxt :symbol/name :symbol/qualified-name :symbol/signature :symbol/doc
+              :symbol/literals)
         symbol)
        (filter #(and (string? %) (seq %)))
        (mapcat (fn [value] [value (normalized-identifier value)]))
@@ -467,6 +470,7 @@
                  :db/index true}
    :symbol/signature {:db/valueType :db.type/string}
    :symbol/doc {:db/valueType :db.type/string}
+   :symbol/literals {:db/valueType :db.type/string}
    :symbol/search-text {:db/valueType :db.type/string
                         :db/fulltext true
                         :db.fulltext/domains ["symbols"]}

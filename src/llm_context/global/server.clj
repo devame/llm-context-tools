@@ -1,6 +1,8 @@
 (ns llm-context.global.server
   "User-level global multi-worktree llm-context daemon."
-  (:require [clojure.edn :as edn]
+  (:require [clojure.data.json :as json]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
             [llm-context.config :as config]
             [llm-context.context :as context]
             [llm-context.global.client :as global-client]
@@ -455,26 +457,143 @@
     (throw (ex-info (str "Unknown global service operation: " (:op request))
                     {:exit-code 2}))))
 
+(defn- resolve-cli-project-path [cwd project-opt]
+  (let [p (Paths/get (or project-opt ".") (make-array String 0))]
+    (if (.isAbsolute p)
+      (str (.normalize p))
+      (str (.normalize (.resolve (.toAbsolutePath (Paths/get (or cwd ".")
+                                                           (make-array String 0)))
+                                 p))))))
+
+(defn- fast-path-spec [args]
+  (loop [remaining (seq args)
+         project nil
+         local? false
+         global? false
+         help? false
+         command nil
+         cmd-args []]
+    (if-let [arg (first remaining)]
+      (cond
+        (#{"-C" "--project"} arg)
+        (if-let [value (second remaining)]
+          (recur (nnext remaining) value local? global? help? command cmd-args)
+          {:allowed? false})
+
+        (= "--local" arg)
+        (recur (next remaining) project true global? help? command cmd-args)
+
+        (= "--global" arg)
+        (recur (next remaining) project local? true help? command cmd-args)
+
+        (#{"--no-autostart" "-q" "--quiet"} arg)
+        (recur (next remaining) project local? global? help? command cmd-args)
+
+        (= "--repo-id" arg)
+        (if (second remaining)
+          (recur (nnext remaining) project local? global? help? command cmd-args)
+          {:allowed? false})
+
+        (#{"-h" "--help"} arg)
+        (recur (next remaining) project local? global? true command cmd-args)
+
+        (nil? command)
+        (recur (next remaining) project local? global? help? arg cmd-args)
+
+        :else
+        (recur (next remaining) project local? global? help? command (conj cmd-args arg)))
+      (let [effective-cmd (cond help? "help"
+                                (nil? command) "help"
+                                :else command)
+            subcmd (first cmd-args)
+            allowed?
+            (and (not local?)
+                 (case effective-cmd
+                   ("help" "version" "query" "context" "stats"
+                    "entry-points" "side-effects") true
+                   ("export" "summary")
+                   (not-any? #(or (= "--output" %) (= "-o" %)
+                                  (str/starts-with? (str %) "--output="))
+                             cmd-args)
+                   "semantic" (contains? #{"status" "failures" "dirty"} subcmd)
+                   "service" (= "status" subcmd)
+                   false))]
+        {:allowed? allowed?
+         :command effective-cmd
+         :project project
+         :global? global?
+         :needs-project? (not (contains? #{"help" "version" "models"}
+                                         effective-cmd))}))))
+
+(defn- handle-cli-fast [registry pool descriptor started-at request]
+  (let [args (vec (or (:args request) []))
+        cwd (or (:cwd request) ".")
+        {:keys [allowed? project global? needs-project?]} (fast-path-spec args)]
+    (if-not allowed?
+      {:fallback true}
+      (let [local-mode?
+            (when (and needs-project? (not global?))
+              (try
+                (let [ws-root (resolve-cli-project-path cwd project)
+                      settings (load-workspace-config ws-root)]
+                  (= :local (get-in settings [:service :mode] :global)))
+                (catch Throwable _
+                  false)))]
+        (if local-mode?
+          {:fallback true}
+          (let [global-request-fn
+                (fn [cli-context payload req-opts]
+                  (let [full-payload (cond-> (assoc payload :protocol-version 2)
+                                       cli-context
+                                       (assoc :workspace-root (:root-str cli-context))
+                                       (:repo-id req-opts)
+                                       (assoc :repo-id (:repo-id req-opts)))]
+                    (try
+                      (let [res (dispatch registry pool descriptor started-at full-payload)]
+                        (cond-> {:ok true :value (:value res)}
+                          (:meta res) (assoc :meta (:meta res))))
+                      (catch Throwable error
+                        (cond-> {:ok false
+                                 :error (.getMessage error)
+                                 :exit-code (or (:exit-code (ex-data error)) 1)}
+                          (:type (ex-data error))
+                          (assoc :type (:type (ex-data error))))))))
+                run-fast (requiring-resolve 'llm-context.cli/run-captured-in-process)]
+            (run-fast args {:cwd cwd
+                            :global-request-fn global-request-fn})))))))
+
 (defn- handle! [connection token registry pool descriptor started-at]
   (with-open [conn connection
               reader (PushbackReader. (InputStreamReader. (transport/input-stream conn)))
               writer (PrintWriter. (transport/output-stream conn) true)]
-    (let [request (edn/read {:eof nil} reader)
-          response
-          (try
-            (when-not (= token (:token request))
-              (throw (ex-info "Invalid global service token" {:exit-code 2})))
-            (let [res (dispatch registry pool descriptor started-at request)]
-              (cond-> {:ok true :value (:value res)}
-                (:meta res) (assoc :meta (:meta res))))
-            (catch Throwable error
-              (cond-> {:ok false
-                       :error (.getMessage error)
-                       :exit-code (or (:exit-code (ex-data error)) 1)}
-                (:type (ex-data error))
-                (assoc :type (:type (ex-data error))))))]
-      (.println writer (pr-str response))
-      (and (:ok response) (= :stop (:op request))))))
+    (let [request (edn/read {:eof nil} reader)]
+      (if (= :cli-fast (:op request))
+        (let [response
+              (try
+                (when-not (= token (:token request))
+                  (throw (ex-info "Invalid global service token" {:exit-code 2})))
+                (handle-cli-fast registry pool descriptor started-at request)
+                (catch Throwable error
+                  (if (= 2 (:exit-code (ex-data error)))
+                    {:ok false :error (.getMessage error) :exit-code 2}
+                    {:fallback true})))]
+          (.println writer (json/write-str response))
+          false)
+        (let [response
+              (try
+                (when-not (= token (:token request))
+                  (throw (ex-info "Invalid global service token" {:exit-code 2})))
+                (let [res (dispatch registry pool descriptor started-at request)]
+                  (cond-> {:ok true :value (:value res)}
+                    (:meta res) (assoc :meta (:meta res))))
+                (catch Throwable error
+                  (cond-> {:ok false
+                           :error (.getMessage error)
+                           :exit-code (or (:exit-code (ex-data error)) 1)}
+                    (:type (ex-data error))
+                    (assoc :type (:type (ex-data error))))))]
+          (.println writer (pr-str response))
+          (and (:ok response) (= :stop (:op request))))))))
 
 (defn- reject-busy! [connection]
   (with-open [conn connection

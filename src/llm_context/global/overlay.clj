@@ -254,7 +254,8 @@
              :file-id (:file/id file)
              :line (:source/start-line entity)}
       (:symbol/signature entity) (assoc :signature (:symbol/signature entity))
-      (:symbol/doc entity) (assoc :doc (:symbol/doc entity)))))
+      (:symbol/doc entity) (assoc :doc (:symbol/doc entity))
+      (:symbol/literals entity) (assoc :literals (:symbol/literals entity)))))
 
 (defn- topic->record [entity]
   {:id (:topic/id entity)

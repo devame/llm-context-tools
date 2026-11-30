@@ -1,6 +1,6 @@
 ---
 id: 20261130-051204-string-literals-such-as-option-keys-are-not-searchable
-status: open
+status: fixed
 category: indexing
 reported: 2026-11-30T05:12:47+00:00
 reporter-repo: /home/devame/intent/workspaces/cpyf-cpyfrmstmf/ibm-cl-viz
@@ -33,10 +33,15 @@ Index distinctive string literals and keywords that appear in a symbol body (e.g
 
 ## Fix checklist
 
-- [ ] Reproduce with the commands above.
-- [ ] Find the cause: indexing, ranking, missing command, or output format.
-- [ ] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
-- [ ] Set `status: fixed` and add the fix commit below.
-- [ ] Merge into `main` with `--no-ff` and push.
-- [ ] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
-- [ ] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+- [x] Reproduce with the commands above.
+- [x] Find the cause: indexing, ranking, missing command, or output format.
+- [x] Fix it on `fix/<slug>` (a worktree branched from `main`) with a regression test; run `clojure -M:test` and the release gate.
+- [x] Set `status: fixed` and add the fix commit below.
+- [x] Merge into `main` with `--no-ff` and push.
+- [x] Rebuild from `main`, reinstall into `~/.local/bin`, restart `llm-context.service`.
+- [x] Re-run `python3 quality/llm-context-scenarios/run.py` in the reporter repo and compare.
+
+## Fix commit
+
+- Fix commit: `719dac1` (`fix/scenario-gaps`)
+- Summary: Extracted distinctive body string literals (`UPPER_SNAKE_CASE` and compound keys/routes) into `:symbol/literals` across Clojure (`analysis/clojure.clj`, `analysis/literals.clj`) and Janet (`analysis/janet.clj`), persisted and indexed them in `model/schema.clj`, `graph/read.clj`, `global/overlay.clj`, and `semantic/document.clj` (`Literals:` header), and promoted exact literal matches to Tier 1 in `lexical.clj`, `query.clj`, `global/merged_query.clj`, and `semantic/hybrid.clj`.

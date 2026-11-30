@@ -2,6 +2,7 @@
   (:require [clojure.string :as str]
             [llm-context.graph.read :as graph-read]
             [llm-context.intent :as intent]
+            [llm-context.lexical :as lexical]
             [llm-context.model.schema :as schema]
             [llm-context.query :as query]
             [llm-context.store :as store])
@@ -54,9 +55,9 @@
 (defn- queue-comparator []
   (reify Comparator
     (compare [_ left right]
-      (compare [(:cost left) (:proximity left)
+      (compare [(:cost left) (:seed-index left) (:proximity left)
                 (:qualified left) (:id left)]
-               [(:cost right) (:proximity right)
+               [(:cost right) (:seed-index right) (:proximity right)
                 (:qualified right) (:id right)]))))
 
 (defn- node-records [db ids]
@@ -72,9 +73,10 @@
         best (atom {})
         discovered (atom (set seeds))
         depth-truncated? (atom false)]
-    (doseq [seed seeds
+    (doseq [[seed-index seed] (map-indexed vector seeds)
             :let [symbol (get seed-catalog seed)]]
-      (.add queue {:id seed :cost 0.0 :depth 0 :proximity 0
+      (.add queue {:id seed :cost 0.0 :seed-index seed-index
+                   :depth 0 :proximity 0
                    :qualified (:qualified-name symbol)
                    :path []}))
     (loop [selected []]
@@ -129,6 +131,7 @@
                         (.add queue
                               {:id neighbor-id
                                :cost (+ (:cost entry) (:cost path-step))
+                               :seed-index Integer/MAX_VALUE
                                :depth (inc (:depth entry))
                                :proximity
                                (if (= :topic (:to-type step))
@@ -218,13 +221,15 @@
                  :alternatives [])))
 
     (= level 1)
-    (let [inv (:inventory focus-resolution)]
+    (let [inv (:inventory focus-resolution)
+          alts (:alternatives focus-resolution)]
       (cond-> (assoc focus-resolution
                      :selected (mapv #(select-keys % [:id :name :qualified-name
                                                      :file :rank :matched-by
                                                      :source-role])
                                      (:selected focus-resolution))
-                     :alternatives []
+                     :alternatives (mapv #(select-keys % [:id :qualified-name :file])
+                                         (take 4 alts))
                      :inventory (vec (take 8 inv))
                      :inventory-truncated? (boolean
                                             (or (:inventory-truncated? focus-resolution)
@@ -454,7 +459,8 @@
      (ex-info
       (str "No symbol matches context intent: " focus)
       {:exit-code 2 :focus focus :retrieval retrieval})))
-  (let [candidate
+  (let [results (lexical/collapse-platforms results)
+        candidate
         (fn [rank symbol]
           (into {}
                 (remove (comp nil? val))
@@ -484,9 +490,9 @@
         plan (or (:query-plan retrieval)
                  {:shape :lookup :seed-mode :single :max-seeds 1})
         selected-results (intent/select-seeds results plan)
-        selected-ids (set (map :id selected-results))
-        selected (->> candidates
-                      (filter #(contains? selected-ids (:id %))) vec)
+        by-id (into {} (map (juxt :id identity)) candidates)
+        selected (vec (keep #(get by-id (:id %)) selected-results))
+        selected-ids (set (map :id selected))
         qualified (filter :structurally-qualified? candidates)
         inventory-limit 24
         inventory (if (= :set (:shape plan))
@@ -723,6 +729,15 @@
                (when (seq selected-path)
                  (str "\n  - Selected path: "
                       (str/join " → " (map (comp name :kind) selected-path)))))))
+       (let [shown (set (map :id (:symbols packet)))
+             others (remove #(contains? shown (:id %))
+                            (get-in packet [:focus-resolution :alternatives]))]
+         (when (seq others)
+           (str "\n\n## Other matches\n\n"
+                (str/join
+                 "\n"
+                 (for [{:keys [id qualified-name file]} others]
+                   (str "- `" qualified-name "` — in `" file "` (`" id "`)"))))))
        "\n\n## Topics\n\n"
        (if (seq (:topics packet))
          (str/join

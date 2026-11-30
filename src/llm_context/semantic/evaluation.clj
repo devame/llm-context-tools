@@ -212,7 +212,9 @@
      true)
    (every? (fn [field]
              (or (not (contains? selector field))
-                 (= (get selector field) (get result field))))
+                 (if (and (= :platform field) (seq (:platforms result)))
+                   (contains? (set (:platforms result)) (get selector field))
+                   (= (get selector field) (get result field)))))
            selector-fields)))
 
 (defn- normalized-relevance [relevance]
