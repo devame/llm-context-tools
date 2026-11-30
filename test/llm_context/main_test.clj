@@ -5,6 +5,8 @@
             [llm-context.analysis.full :as analysis-full]
             [llm-context.cli :as cli]
             [llm-context.config :as config]
+            [llm-context.global.client :as global-client]
+            [llm-context.global.systemd :as global-systemd]
             [llm-context.main :as main]
             [llm-context.project :as project]
             [llm-context.runtime.setup :as runtime-setup]
@@ -43,6 +45,24 @@
           :command "analyze"
           :args ["--full"]}
          (cli/parse-args ["--quiet" "analyze" "-C" "/tmp/example" "--full"])))
+  (is (= {:project "/tmp/example"
+          :quiet? true
+          :local? true
+          :no-autostart? true
+          :repo-id "custom-repo"
+          :command "query"
+          :args ["stats"]}
+         (cli/parse-args ["--local" "--no-autostart" "--repo-id" "custom-repo"
+                          "--quiet" "query" "-C" "/tmp/example" "stats"])))
+  (is (= {:project "."
+          :quiet? false
+          :global? true
+          :command "service"
+          :args ["foreground"]}
+         (cli/parse-args ["--global" "service" "foreground"])))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                        #"requires an identifier"
+                        (cli/parse-args ["query" "--repo-id"])))
   (is (thrown-with-msg? clojure.lang.ExceptionInfo
                         #"requires a path"
                         (cli/parse-args ["analyze" "--project"]))))
@@ -172,7 +192,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-local-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         request (atom nil)]
     (with-redefs [service-client/request
                   (fn [_ payload options]
@@ -188,7 +209,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-incompatible-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         request (atom nil)]
     (with-redefs [store/graph-state (constantly :incompatible)
                   service-client/request
@@ -206,7 +228,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-local-analysis-progress-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :empty)
                   analysis-full/analyze!
@@ -224,7 +247,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-auto-service-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         started? (atom false)]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :empty)
@@ -244,7 +268,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-no-auto-service-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :empty)
                   analysis-full/analyze!
@@ -260,7 +285,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-auto-service-failure-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         error-output (java.io.StringWriter.)
         exit-code (binding [*err* error-output]
                     (with-redefs [service-client/request (fn [& _] nil)
@@ -283,7 +309,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-local-incompatible-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request (fn [& _] nil)
                   store/graph-state (constantly :incompatible)
                   analysis-full/analyze!
@@ -301,7 +328,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-analysis-check-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         checked? (atom false)]
     (with-redefs [service-client/request
                   (fn [& _]
@@ -323,7 +351,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         output (with-out-str
                  (is (zero? (cli/execute context "semantic"
                                          ["status" "--verbose"]))))]
@@ -334,7 +363,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-aggregate-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         status {:desired 4 :indexed 4 :pending 0 :leased 0 :failed 0 :dirty 0
                 :completeness :complete
                 :aggregate-analysis {:aggregates 2 :memberships 3
@@ -356,7 +386,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-service-timeout-query-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (with-redefs [service-client/request
                   (fn [_ _]
                     {:ok false
@@ -372,7 +403,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-service-stop-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         output (with-out-str
                  (with-redefs [service-client/request (fn [& _] nil)]
                    (is (zero? (cli/execute context "service" ["stop"])))))]
@@ -382,7 +414,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-sync-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})]
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})]
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"requires a running project service"
@@ -400,7 +433,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-worker-failure-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         status {:indexed 0 :dirty 1 :pending 10 :leased 0 :failed 0
                 :runtime {:status :ready
                           :worker-status :failed
@@ -416,7 +450,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-semantic-sync-recovery-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         calls (atom 0)
         recovering {:indexed 0 :desired 1 :pending 1 :leased 0 :failed 0
                     :dirty 0 :completeness :partial
@@ -482,7 +517,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-maintenance-copy-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         request (atom nil)
         output (with-out-str
                  (with-redefs
@@ -505,7 +541,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-maintenance-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         requested? (atom false)
         output (with-out-str
                  (with-redefs [service-client/request
@@ -519,7 +556,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-maintenance-cleanup-"
               (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root)) :options {:quiet? true})
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
         calls (atom [])]
     (with-redefs [storage/cleanup-plan
                   (fn [_ _ days] (swap! calls conj [:plan days]) {:applied? false})
@@ -530,6 +568,44 @@
       (with-out-str (cli/execute context "maintenance"
                                 ["cleanup" "--older-than-days" "30" "--apply"])))
     (is (= [[:plan 30] [:apply 30]] @calls))))
+
+(deftest global-cli-flag-validation-and-routing
+  (let [root (Files/createTempDirectory
+              "llm-context-global-cli-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        context (assoc (project/context (str root)) :options {:quiet? true})]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"cannot be combined"
+                          (cli/execute context "analyze" ["--promote-base" "--overlay-only"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"cannot be combined with write flags"
+                          (cli/execute context "analyze" ["--check" "--promote-base"])))
+    (is (= {:dry-run? true :overlay-ttl-days 3 :keep-bases 1}
+           (#'cli/parse-gc-options ["--dry-run" "--overlay-ttl-days" "3" "--keep-bases" "1"]
+                                   {:dry-run? false})))
+    (is (= {:enable? true :executable "/usr/local/bin/llm-context"}
+           (#'cli/parse-install-systemd-options
+            ["--enable" "--executable" "/usr/local/bin/llm-context"])))
+    (let [requests (atom [])]
+      (with-redefs [global-client/request!
+                    (fn [_ payload _]
+                      (swap! requests conj payload)
+                      {:ok true :value {:dry-run? true :eligible-overlays []}})]
+        (let [out (with-out-str
+                    (is (zero? (cli/execute context "maintenance" ["gc" "--dry-run"]))))]
+          (is (str/includes? out ":dry-run? true"))
+          (is (= :maintenance-gc (:op (first @requests)))))))
+    (let [installed (atom nil)]
+      (with-redefs [global-systemd/install!
+                    (fn [opts]
+                      (reset! installed opts)
+                      {:socket-unit "/tmp/llm-context.socket"
+                       :service-unit "/tmp/llm-context.service"
+                       :enabled? false})]
+        (let [out (with-out-str
+                    (is (zero? (cli/execute context "service" ["install-systemd"]))))]
+          (is (str/includes? out "llm-context.socket"))
+          (is (= {:enable? false} @installed)))))))
 
 (deftest initialization-confirms-the-project-root
   (let [root (Files/createTempDirectory
@@ -555,3 +631,206 @@
     (is (zero? (cli/execute context "init" ["--yes"])))
     (is (Files/exists (:config-file context)
                       (make-array java.nio.file.LinkOption 0)))))
+
+(deftest per-command-and-subcommand-help-output
+  (is (= {:project "." :quiet? false :command "help" :args ["query"]}
+         (cli/parse-args ["query" "--help"])))
+  (is (= {:project "." :quiet? false :command "help" :args ["query" "search"]}
+         (cli/parse-args ["query" "search" "--help"])))
+  (is (= {:project "/tmp/repo" :quiet? false :command "help" :args ["context"]}
+         (cli/parse-args ["-C" "/tmp/repo" "context" "-h"])))
+  (with-redefs [project/context (fn [_]
+                                  (throw (ex-info "help must not inspect project" {})))]
+    (let [query-help (with-out-str (is (zero? (main/run ["query" "--help"]))))
+          search-help (with-out-str (is (zero? (main/run ["query" "search" "--help"]))))
+          search-via-help (with-out-str (is (zero? (main/run ["help" "query" "search"]))))
+          context-help (with-out-str (is (zero? (main/run ["context" "--help"]))))]
+      (is (str/includes? query-help "Subcommands:"))
+      (is (str/includes? query-help "--limit"))
+      (is (str/includes? query-help "--format"))
+      (is (str/includes? search-help "--source-preference"))
+      (is (str/includes? search-help "--mode"))
+      (is (= search-help search-via-help))
+      (is (str/includes? context-help "--intent"))
+      (is (str/includes? context-help "--max-tokens"))
+      (is (str/includes? context-help "--source-preference"))
+      (is (not (str/includes? search-help "install-systemd")))))
+  (is (= 2 (main/run ["help" "unknown-command"]))))
+
+(deftest query-compact-format-and-limit-options
+  (let [root (Files/createTempDirectory
+              "llm-context-query-compact-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
+        sent (atom [])
+        search-resp {:results [{:id "symbol:1"
+                                :qualified-name "app.core/fn-1"
+                                :file "src/app/core.clj" :line 10
+                                :kind :symbol.kind/function :platform :clj
+                                :matched-by #{:lateon :fts}
+                                :source-role :production}
+                               {:id "symbol:2"
+                                :qualified-name "app.core/fn-2"
+                                :file "src/app/core.clj" :line 20
+                                :kind :symbol.kind/function :platform :clj
+                                :matched-by #{:lateon}
+                                :source-role :production}
+                               {:id "symbol:3"
+                                :qualified-name "app.core/fn-3"
+                                :file "src/app/core.clj" :line 30
+                                :kind :symbol.kind/function :platform :clj
+                                :matched-by #{:fts}
+                                :source-role :production}]
+                     :retrieval {:mode :hybrid :status :ok :latency-ms 15
+                                 :resolved-source-preference :production
+                                 :query-plan {:shape :adaptive :seed-mode :multi
+                                              :reason :shape-neutral-retrieval}}}]
+    (with-redefs [service-client/request
+                  (fn [_ payload]
+                    (swap! sent conj payload)
+                    (case (:subcommand payload)
+                      "search" {:ok true :value search-resp}
+                      "find-symbol" (if (= ["missing"] (:args payload))
+                                      {:ok true
+                                       :value {:matches []
+                                               :suggestions [{:id "symbol:1"
+                                                              :qualified-name "app.core/fn-1"
+                                                              :platform :clj
+                                                              :edit-distance 2}]}}
+                                      {:ok true :value (:results search-resp)})
+                      "callers" {:ok true
+                                 :value [{:id "symbol:1" :name "app.core/fn-1"
+                                          :file "src/app/core.clj" :line 12
+                                          :platform :clj :evidence :clj-kondo-var-usage}]}
+                      "callees" {:ok true
+                                 :value [{:id "symbol:2" :name "app.core/fn-2"
+                                          :line 14 :platform :clj
+                                          :kind :edge.kind/calls :evidence :exact}
+                                         {:target "clojure.core/inc"
+                                          :line 15 :kind :edge.kind/calls
+                                          :classification :external :evidence :ref}]}
+                      "trace" {:ok true
+                               :value {:source "symbol:1" :depth 2 :limit 1
+                                       :truncated? true
+                                       :results [{:id "symbol:2"
+                                                  :name "app.core/fn-2" :depth 1}]}}
+                      "stats" {:ok true
+                               :value {:files 3 :symbols 10 :edges 5 :references 2
+                                       :topics 0 :effects 1 :aggregates 0
+                                       :languages {:language/clojure 3}}}))]
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["search" "loop" "--source-preference" "production"
+                                           "--format" "compact" "--limit" "2"]))))]
+        (is (= ["loop" "--source-preference" "production"] (:args (last @sent))))
+        (is (str/includes? out "1. app.core/fn-1  src/app/core.clj:10  [function/clj]  symbol:1  (fts+lateon, production)"))
+        (is (str/includes? out "2. app.core/fn-2  src/app/core.clj:20  [function/clj]  symbol:2  (lateon, production)"))
+        (is (not (str/includes? out "app.core/fn-3")))
+        (is (str/includes? out "# showing 2 of 3 results")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["search" "loop" "--explain"
+                                           "--format" "compact" "--limit" "1"]))))]
+        (is (str/includes? out "# search: hybrid status=ok latency=15ms shown=1/3 source-pref=production"))
+        (is (str/includes? out "1. app.core/fn-1")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["find-symbol" "missing" "--format" "compact"]))))]
+        (is (str/includes? out "No matches."))
+        (is (str/includes? out "Suggestions:"))
+        (is (str/includes? out "app.core/fn-1  [clj]  symbol:1  (distance 2)")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["callers" "symbol:2" "--format" "compact"]))))]
+        (is (str/includes? out "app.core/fn-1  src/app/core.clj:12  [clj]  symbol:1")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["callees" "symbol:1" "--include-external" "--format" "compact"]))))]
+        (is (str/includes? out "app.core/fn-2  line:14  [calls/clj]  symbol:2"))
+        (is (str/includes? out "clojure.core/inc  line:15  [calls/external]")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["trace" "symbol:1" "--limit" "1" "--format" "compact"]))))]
+        (is (= ["symbol:1" "--limit" "1"] (:args (last @sent))))
+        (is (str/includes? out "# trace: symbol:1 depth=2 limit=1 results=1 (truncated)"))
+        (is (str/includes? out "depth 1: app.core/fn-2  symbol:2")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query" ["stats" "--format" "compact"]))))]
+        (is (str/includes? out "files=3 symbols=10 edges=5"))
+        (is (str/includes? out "languages: clojure=3"))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"edn or compact"
+                          (cli/execute context "query" ["stats" "--format" "json"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive integer"
+                          (cli/execute context "query" ["find-symbol" "x" "--limit" "0"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"edn or compact"
+                          (cli/execute context "query" ["stats" "--format" "json"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive integer"
+                          (cli/execute context "query" ["find-symbol" "x" "--limit" "0"])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not accept --limit"
+                          (cli/execute context "query" ["stats" "--limit" "5"])))))
+
+(deftest query-outline-and-files-cli-help-and-compact-formatting
+  (with-redefs [project/context (fn [_]
+                                  (throw (ex-info "help must not inspect project" {})))]
+    (let [outline-help (with-out-str (is (zero? (main/run ["query" "outline" "--help"]))))
+          alias-help (with-out-str (is (zero? (main/run ["query" "file-symbols" "--help"]))))
+          files-help (with-out-str (is (zero? (main/run ["query" "files" "--help"]))))]
+      (is (str/includes? outline-help "--kind"))
+      (is (str/includes? outline-help "--format"))
+      (is (= outline-help alias-help))
+      (is (str/includes? files-help "pattern"))))
+  (let [root (Files/createTempDirectory
+              "llm-context-outline-cli-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        context (assoc (project/context (str root))
+                       :options {:quiet? true :local? true})
+        sent (atom [])]
+    (with-redefs [service-client/request
+                  (fn [_ payload]
+                    (swap! sent conj payload)
+                    (case (:subcommand payload)
+                      ("outline" "file-symbols")
+                      {:ok true
+                       :value {:file "backend/shared/evaluator.janet"
+                               :symbols [{:id "symbol:mod"
+                                          :name "backend/shared/evaluator"
+                                          :qualified-name "backend/shared/evaluator"
+                                          :kind :symbol.kind/module
+                                          :platform :janet
+                                          :line 1 :end-line 100}
+                                         {:id "symbol:f1"
+                                          :name "eval-program"
+                                          :qualified-name "backend/shared/evaluator/eval-program"
+                                          :kind :symbol.kind/function
+                                          :platform :janet
+                                          :signature "[program]"
+                                          :line 12 :end-line 45}
+                                         {:id "symbol:f2"
+                                          :name "eval-step"
+                                          :qualified-name "backend/shared/evaluator/eval-step"
+                                          :kind :symbol.kind/function
+                                          :platform :janet
+                                          :signature "[step state]"
+                                          :line 47 :end-line 80}]}}
+                      "files"
+                      {:ok true
+                       :value [{:file "backend/shared/evaluator.janet"}
+                               {:file "backend/shared/evaluator/statements.janet"}]}))]
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["outline" "evaluator.janet" "--kind" "function"
+                                           "--format" "compact" "--limit" "2"]))))]
+        (is (= ["evaluator.janet" "--kind" "function"] (:args (last @sent))))
+        (is (str/includes? out "# outline: backend/shared/evaluator.janet (3 symbols)"))
+        (is (str/includes? out "L1-100"))
+        (is (str/includes? out "eval-program  [program]  symbol:f1"))
+        (is (not (str/includes? out "eval-step")))
+        (is (str/includes? out "# showing 2 of 3 symbols")))
+      (let [out (with-out-str
+                  (is (zero? (cli/execute context "query"
+                                          ["files" "evaluator" "--format" "compact" "--limit" "1"]))))]
+        (is (= ["evaluator"] (:args (last @sent))))
+        (is (str/includes? out "backend/shared/evaluator.janet"))
+        (is (not (str/includes? out "statements.janet")))
+        (is (str/includes? out "# showing 1 of 2 results"))))))

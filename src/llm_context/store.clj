@@ -451,6 +451,17 @@
       (assoc :llm-context/analyzer-configuration-fingerprint
              analyzer-configuration-fingerprint))]))
 
+(defn update-semantic-index-name!
+  "Update only :llm-context/semantic-index-name on the analysis-format metadata
+  entity without modifying any other compatibility attributes."
+  [store index-name]
+  (when (and (string? index-name) (seq index-name) (graph-metadata store))
+    (d/transact!
+     (:connection store)
+     [{:llm-context/meta-key graph-metadata-key
+       :llm-context/semantic-index-name index-name}])
+    index-name))
+
 (defn reset-semantic-state!
   "Remove queue, indexed-record, dirty-marker, and watermark entities before
   rebuilding a versioned semantic index. Canonical graph facts are untouched."

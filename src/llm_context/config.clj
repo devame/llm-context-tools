@@ -12,10 +12,15 @@
 (def default-resource "llm_context/default-config.edn")
 
 (def ^:private semantic-modes #{:background :disabled})
+(def ^:private service-modes #{:global :local})
 (def ^:private semantic-ingestion-profiles #{:steady :cold :auto})
 
 (defn- non-blank-string? [value]
   (and (string? value) (not (str/blank? value))))
+
+(defn- valid-repo-id? [value]
+  (and (non-blank-string? value)
+       (boolean (re-matches #"[A-Za-z0-9._-]+" value))))
 
 (defn- positive-number? [value]
   (and (number? value) (pos? value)))
@@ -96,6 +101,32 @@
              (non-blank-string?
               (get-in config [:store :free-space-probe-path]))))
     (conj ":store/:free-space-probe-path must be nil or a non-blank path")
+
+    (not (contains? service-modes (get-in config [:service :mode])))
+    (conj ":service/:mode must be :global or :local")
+
+    (not (or (nil? (get-in config [:service :repo-id]))
+             (valid-repo-id? (get-in config [:service :repo-id]))))
+    (conj ":service/:repo-id must be nil or match [A-Za-z0-9._-]+")
+
+    (not (map? (get config :global)))
+    (conj ":global must be a map")
+
+    (not (or (= :auto (get-in config [:global :base-ref]))
+             (non-blank-string? (get-in config [:global :base-ref]))))
+    (conj ":global/:base-ref must be :auto or a non-blank string")
+
+    (not (pos-int? (get-in config [:global :overlay-max-files])))
+    (conj ":global/:overlay-max-files must be a positive integer")
+
+    (not (pos-int? (get-in config [:global :overlay-ttl-days])))
+    (conj ":global/:overlay-ttl-days must be a positive integer")
+
+    (not (pos-int? (get-in config [:global :keep-bases])))
+    (conj ":global/:keep-bases must be a positive integer")
+
+    (not (pos-int? (get-in config [:global :gc-interval-ms])))
+    (conj ":global/:gc-interval-ms must be a positive integer")
 
     (not (boolean? (get-in config [:service :watch])))
     (conj ":service/:watch must be true or false")

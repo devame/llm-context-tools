@@ -6,66 +6,106 @@
   Datalevin; callers receive only bounded domain records."
   (:require [datalevin.core :as d]))
 
+(defprotocol OverlayReadable
+  "Optional read backend implemented by merged base+overlay database views."
+  (-entity-counts [db])
+  (-grouped-counts [db attribute])
+  (-any-file? [db])
+  (-any-entity? [db])
+  (-files-by-path [db])
+  (-file-hashes [db])
+  (-file-path [db file-id])
+  (-symbol-by-id [db id])
+  (-exact-symbols [db term] [db term limit])
+  (-symbols-by-ids [db ids])
+  (-file-symbols [db file-path])
+  (-aggregates-for-symbols [db symbol-ids])
+  (-containers-for-symbols [db symbol-ids])
+  (-adjacent-exact [db frontier-ids opts])
+  (-outgoing-call-targets [db source-ids visited limit])
+  (-topics-by-ids [db ids])
+  (-reference-summary [db symbol-ids])
+  (-effects-for-symbols [db symbol-ids])
+  (-entry-points [db])
+  (-summary-entry-points [db])
+  (-summary-effects [db])
+  (-unresolved-reference-count [db])
+  (-semantic-candidate-state [db provider symbol-ids]))
+
 (defn entity-counts [db]
-  (into {}
-        (map (fn [[type count]] [type count]))
-        (d/q '[:find ?type (count ?entity)
-               :where [?entity :entity/type ?type]]
-             db)))
+  (if (satisfies? OverlayReadable db)
+    (-entity-counts db)
+    (into {}
+          (map (fn [[type count]] [type count]))
+          (d/q '[:find ?type (count ?entity)
+                 :where [?entity :entity/type ?type]]
+               db))))
 
 (defn grouped-counts [db attribute]
-  (into (sorted-map)
-        (map (fn [[value count]] [value count]))
-        (d/q '[:find ?value (count ?entity)
-               :in $ ?attribute
-               :where [?entity ?attribute ?value]]
-             db attribute)))
+  (if (satisfies? OverlayReadable db)
+    (-grouped-counts db attribute)
+    (into (sorted-map)
+          (map (fn [[value count]] [value count]))
+          (d/q '[:find ?value (count ?entity)
+                 :in $ ?attribute
+                 :where [?entity ?attribute ?value]]
+               db attribute))))
 
 (defn any-file? [db]
-  (boolean
-   (d/q '[:find ?file .
-          :where [?file :file/id _]]
-        db)))
+  (if (satisfies? OverlayReadable db)
+    (-any-file? db)
+    (boolean
+     (d/q '[:find ?file .
+            :where [?file :file/id _]]
+          db))))
 
 (defn any-entity? [db]
-  (boolean
-   (d/q '[:find ?entity .
-          :where [?entity :entity/type _]]
-        db)))
+  (if (satisfies? OverlayReadable db)
+    (-any-entity? db)
+    (boolean
+     (d/q '[:find ?entity .
+            :where [?entity :entity/type _]]
+          db))))
 
 (defn files-by-path [db]
-  (let [semantic (into {}
-                       (d/q '[:find ?id ?semantic
-                              :where
-                              [?file :file/id ?id]
-                              [?file :file/semantic-hash ?semantic]]
-                            db))]
-    (into {}
-          (map (fn [[path id hash]]
-                 [path {:id id :hash hash
-                        :semantic-hash (get semantic id "")}]))
-          (d/q '[:find ?path ?id ?hash
+  (if (satisfies? OverlayReadable db)
+    (-files-by-path db)
+    (let [semantic (into {}
+                         (d/q '[:find ?id ?semantic
+                                :where
+                                [?file :file/id ?id]
+                                [?file :file/semantic-hash ?semantic]]
+                              db))]
+      (into {}
+            (map (fn [[path id hash]]
+                   [path {:id id :hash hash
+                          :semantic-hash (get semantic id "")}]))
+            (d/q '[:find ?path ?id ?hash
+                   :where
+                   [?file :file/path ?path]
+                   [?file :file/id ?id]
+                   [?file :file/content-hash ?hash]]
+                 db)))))
+
+(defn file-hashes [db]
+  (if (satisfies? OverlayReadable db)
+    (-file-hashes db)
+    (into (sorted-map)
+          (d/q '[:find ?id ?hash
                  :where
-                 [?file :file/path ?path]
                  [?file :file/id ?id]
                  [?file :file/content-hash ?hash]]
                db))))
 
-(defn file-hashes [db]
-  (into (sorted-map)
-        (d/q '[:find ?id ?hash
-               :where
-               [?file :file/id ?id]
-               [?file :file/content-hash ?hash]]
-             db)))
-
 (defn file-path [db file-id]
-  (d/q '[:find ?path .
-         :in $ ?id
-         :where
-         [?file :file/id ?id]
-         [?file :file/path ?path]]
-       db file-id))
+  (if (satisfies? OverlayReadable db)
+    (-file-path db file-id)
+    (d/q '[:find ?path .
+           :in $ ?id
+           :where
+           [?file :file/id ?id]
+           [?file :file/path ?path]]
+         db file-id)))
 
 (def symbol-pull
   '[:symbol/id
@@ -102,65 +142,102 @@
         (assoc :doc (:symbol/doc entity))))))
 
 (defn symbol-by-id [db id]
-  (when-let [eid (d/q '[:find ?symbol .
-                        :in $ ?id
-                        :where [?symbol :symbol/id ?id]]
-                      db id)]
-    (symbol-record (d/pull db symbol-pull eid))))
+  (if (satisfies? OverlayReadable db)
+    (-symbol-by-id db id)
+    (when-let [eid (d/q '[:find ?symbol .
+                          :in $ ?id
+                          :where [?symbol :symbol/id ?id]]
+                        db id)]
+      (symbol-record (d/pull db symbol-pull eid)))))
 
 (defn exact-symbols
   ([db term]
-   (let [eids
-         (d/q '[:find [?symbol ...]
-                :in $ ?term
-                :where
-                (or [?symbol :symbol/id ?term]
-                    [?symbol :symbol/name ?term]
-                    [?symbol :symbol/qualified-name ?term])]
-              db term)]
-     (->> (if (seq eids) (d/pull-many db symbol-pull eids) [])
-          (map symbol-record)
-          (sort-by (juxt :qualified-name :id))
-          vec)))
+   (if (satisfies? OverlayReadable db)
+     (-exact-symbols db term)
+     (let [eids
+           (d/q '[:find [?symbol ...]
+                  :in $ ?term
+                  :where
+                  (or [?symbol :symbol/id ?term]
+                      [?symbol :symbol/name ?term]
+                      [?symbol :symbol/qualified-name ?term])]
+                db term)]
+       (->> (if (seq eids) (d/pull-many db symbol-pull eids) [])
+            (map symbol-record)
+            (sort-by (juxt :qualified-name :id))
+            vec))))
   ([db term limit]
-   (let [rows
-         (d/q
-          (conj
-           '[:find ?qualified ?id ?symbol
-             :in $ ?term
-             :where
-             (or [?symbol :symbol/id ?term]
-                 [?symbol :symbol/name ?term]
-                 [?symbol :symbol/qualified-name ?term])
-             [?symbol :symbol/id ?id]
-             [?symbol :symbol/qualified-name ?qualified]
-             :order-by [?qualified :asc ?id :asc]
-             :limit]
-           (long limit))
-          db term)
-         eids (mapv #(nth % 2) rows)]
-     (mapv symbol-record
-           (if (seq eids) (d/pull-many db symbol-pull eids) [])))))
+   (if (satisfies? OverlayReadable db)
+     (-exact-symbols db term limit)
+     (let [rows
+           (d/q
+            (conj
+             '[:find ?qualified ?id ?symbol
+               :in $ ?term
+               :where
+               (or [?symbol :symbol/id ?term]
+                   [?symbol :symbol/name ?term]
+                   [?symbol :symbol/qualified-name ?term])
+               [?symbol :symbol/id ?id]
+               [?symbol :symbol/qualified-name ?qualified]
+               :order-by [?qualified :asc ?id :asc]
+               :limit]
+             (long limit))
+            db term)
+           eids (mapv #(nth % 2) rows)]
+       (mapv symbol-record
+             (if (seq eids) (d/pull-many db symbol-pull eids) []))))))
 
 (defn symbols-by-ids [db ids]
-  (if (seq ids)
+  (if (satisfies? OverlayReadable db)
+    (-symbols-by-ids db ids)
+    (if (seq ids)
+      (let [eids (d/q '[:find [?symbol ...]
+                        :in $ [?id ...]
+                        :where [?symbol :symbol/id ?id]]
+                      db (vec ids))]
+        (->> (d/pull-many db symbol-pull eids)
+             (map symbol-record)
+             (map (juxt :id identity))
+             (into {})))
+      {})))
+
+(def ^:private outline-symbol-pull
+  (conj symbol-pull :source/end-line))
+
+(defn- outline-symbol-record [entity]
+  (when-let [rec (symbol-record entity)]
+    (cond-> rec
+      (:source/end-line entity) (assoc :end-line (:source/end-line entity)))))
+
+(defn file-symbols
+  "Return all indexed symbols belonging to `file-path`, ordered by source range."
+  [db file-path]
+  (if (satisfies? OverlayReadable db)
+    (-file-symbols db file-path)
     (let [eids (d/q '[:find [?symbol ...]
-                      :in $ [?id ...]
-                      :where [?symbol :symbol/id ?id]]
-                    db (vec ids))]
-      (->> (d/pull-many db symbol-pull eids)
-           (map symbol-record)
-           (map (juxt :id identity))
-           (into {})))
-    {}))
+                      :in $ ?path
+                      :where
+                      [?file :file/path ?path]
+                      [?symbol :symbol/file ?file]]
+                    db file-path)]
+      (->> (if (seq eids) (d/pull-many db outline-symbol-pull eids) [])
+           (map outline-symbol-record)
+           (sort-by (juxt #(or (:line %) 0)
+                          #(or (:end-line %) (:line %) 0)
+                          :name
+                          :id))
+           vec))))
 
 (defn aggregates-for-symbols
   "Return deterministic aggregate evidence keyed by canonical owner symbol ID.
   Memberships are source facts; completeness is analyzer-owned and must be
   checked before treating the members as an exhaustive inventory."
   [db symbol-ids]
-  (if-not (seq symbol-ids)
-    {}
+  (if (satisfies? OverlayReadable db)
+    (-aggregates-for-symbols db symbol-ids)
+    (if-not (seq symbol-ids)
+      {}
     (let [aggregate-rows
           (d/q '[:find ?owner-id ?aggregate-id ?name ?kind ?completeness
                         ?member-count ?member-kind ?path ?line
@@ -219,53 +296,55 @@
            (into {}
                  (map (fn [[owner-id rows]]
                         [owner-id
-                         (->> rows (map second) (sort-by :id) vec)])))))))
+                         (->> rows (map second) (sort-by :id) vec)]))))))))
 
 (defn containers-for-symbols
   "Return exact namespace/module membership for selected container symbols.
   The result is a deterministic coarse summary backed only by canonical
   `contains` edges."
   [db symbol-ids]
-  (if-not (seq symbol-ids)
-    []
-    (let [rows
-          (d/q '[:find ?container-id ?container-name ?container-kind
-                        ?member-id ?member-name ?qualified ?member-kind
-                        ?path ?line
-                 :in $ [?container-id ...]
-                 :where
-                 [?container :symbol/id ?container-id]
-                 [?container :symbol/qualified-name ?container-name]
-                 [?container :symbol/kind ?container-kind]
-                 [(contains? #{:symbol.kind/namespace :symbol.kind/module}
-                             ?container-kind)]
-                 [?edge :edge/from ?container]
-                 [?edge :edge/kind :edge.kind/contains]
-                 [?edge :edge/to ?member]
-                 [?member :symbol/id ?member-id]
-                 [?member :symbol/name ?member-name]
-                 [?member :symbol/qualified-name ?qualified]
-                 [?member :symbol/kind ?member-kind]
-                 [?member :symbol/file ?file]
-                 [?file :file/path ?path]
-                 [(get-else $ ?member :source/start-line 1) ?line]]
-               db (vec symbol-ids))]
-      (->> rows
-           (group-by first)
-           (map (fn [[container-id entries]]
-                  (let [[_ container-name container-kind] (first entries)]
-                    {:id container-id :name container-name
-                     :kind container-kind :completeness :complete-static
-                     :members
-                     (->> entries
-                          (map (fn [[_ _ _ member-id member-name qualified
-                                     member-kind path line]]
-                                 {:id member-id :name member-name
-                                  :qualified-name qualified :kind member-kind
-                                  :file path :line line}))
-                          (sort-by (juxt :qualified-name :id)) vec)})))
-           (sort-by :name)
-           vec))))
+  (if (satisfies? OverlayReadable db)
+    (-containers-for-symbols db symbol-ids)
+    (if-not (seq symbol-ids)
+      []
+      (let [rows
+            (d/q '[:find ?container-id ?container-name ?container-kind
+                          ?member-id ?member-name ?qualified ?member-kind
+                          ?path ?line
+                   :in $ [?container-id ...]
+                   :where
+                   [?container :symbol/id ?container-id]
+                   [?container :symbol/qualified-name ?container-name]
+                   [?container :symbol/kind ?container-kind]
+                   [(contains? #{:symbol.kind/namespace :symbol.kind/module}
+                               ?container-kind)]
+                   [?edge :edge/from ?container]
+                   [?edge :edge/kind :edge.kind/contains]
+                   [?edge :edge/to ?member]
+                   [?member :symbol/id ?member-id]
+                   [?member :symbol/name ?member-name]
+                   [?member :symbol/qualified-name ?qualified]
+                   [?member :symbol/kind ?member-kind]
+                   [?member :symbol/file ?file]
+                   [?file :file/path ?path]
+                   [(get-else $ ?member :source/start-line 1) ?line]]
+                 db (vec symbol-ids))]
+        (->> rows
+             (group-by first)
+             (map (fn [[container-id entries]]
+                    (let [[_ container-name container-kind] (first entries)]
+                      {:id container-id :name container-name
+                       :kind container-kind :completeness :complete-static
+                       :members
+                       (->> entries
+                            (map (fn [[_ _ _ member-id member-name qualified
+                                       member-kind path line]]
+                                   {:id member-id :name member-name
+                                    :qualified-name qualified :kind member-kind
+                                    :file path :line line}))
+                            (sort-by (juxt :qualified-name :id)) vec)})))
+             (sort-by :name)
+             vec)))))
 
 (defn adjacent-exact
   "Return a bounded exact-edge frontier over symbol and topic IDs. Filtering
@@ -273,9 +352,12 @@
   plan four Datalog joins for every visited node."
   [db frontier-ids {:keys [directions edge-kinds limit]
                     :or {directions #{:outgoing :incoming}
-                         limit 200}}]
-  (if-not (and (seq frontier-ids) (pos? limit))
-    []
+                         limit 200}
+                    :as opts}]
+  (if (satisfies? OverlayReadable db)
+    (-adjacent-exact db frontier-ids opts)
+    (if-not (and (seq frontier-ids) (pos? limit))
+      []
     (let [kinds (set edge-kinds)
           node-id (fn [entity]
                     (or (:symbol/id entity) (:topic/id entity)))
@@ -311,202 +393,220 @@
                          (contains? kinds (:kind %))))
            (sort-by (juxt :kind :from :to :edge-id :direction))
            (take limit)
-           (mapv #(dissoc % ::resolution))))))
+           (mapv #(dissoc % ::resolution)))))))
 
 (defn outgoing-call-targets
   "Return at most limit distinct exact call targets from a frontier, excluding
   already visited symbol IDs. Results are stable by qualified name and ID."
   [db source-ids visited limit]
-  (if-not (and (seq source-ids) (pos? limit))
-    []
-    (mapv
-     (fn [[id qualified]] {:id id :qualified-name qualified})
-     (d/q
-      (conj
-       '[:find ?target-id ?qualified
-         :in $ [?source-id ...] ?visited
-         :where
-         [?source :symbol/id ?source-id]
-         [?edge :edge/from ?source]
-         [?edge :edge/kind :edge.kind/calls]
-         [?edge :edge/resolution :resolution/exact]
-         [?edge :edge/to ?target]
-         [?target :symbol/id ?target-id]
-         [?target :symbol/qualified-name ?qualified]
-         [(not (contains? ?visited ?target-id))]
-         :order-by [?qualified :asc ?target-id :asc]
-         :limit]
-       (long limit))
-      db (vec source-ids) visited))))
+  (if (satisfies? OverlayReadable db)
+    (-outgoing-call-targets db source-ids visited limit)
+    (if-not (and (seq source-ids) (pos? limit))
+      []
+      (mapv
+       (fn [[id qualified]] {:id id :qualified-name qualified})
+       (d/q
+        (conj
+         '[:find ?target-id ?qualified
+           :in $ [?source-id ...] ?visited
+           :where
+           [?source :symbol/id ?source-id]
+           [?edge :edge/from ?source]
+           [?edge :edge/kind :edge.kind/calls]
+           [?edge :edge/resolution :resolution/exact]
+           [?edge :edge/to ?target]
+           [?target :symbol/id ?target-id]
+           [?target :symbol/qualified-name ?qualified]
+           [(not (contains? ?visited ?target-id))]
+           :order-by [?qualified :asc ?target-id :asc]
+           :limit]
+         (long limit))
+        db (vec source-ids) visited)))))
 
 (defn topics-by-ids [db ids]
-  (if-not (seq ids)
-    {}
-    (->> (d/q '[:find ?id ?kind ?key ?platform
-                :in $ [?id ...]
-                :where
-                [?topic :topic/id ?id]
-                [?topic :topic/kind ?kind]
-                [?topic :topic/key ?key]
-                [?topic :topic/platform ?platform]]
-              db (vec ids))
-         (map (fn [[id kind key platform]]
-                [id {:id id :kind kind :key key :platform platform}]))
-         (into {}))))
+  (if (satisfies? OverlayReadable db)
+    (-topics-by-ids db ids)
+    (if-not (seq ids)
+      {}
+      (->> (d/q '[:find ?id ?kind ?key ?platform
+                  :in $ [?id ...]
+                  :where
+                  [?topic :topic/id ?id]
+                  [?topic :topic/kind ?kind]
+                  [?topic :topic/key ?key]
+                  [?topic :topic/platform ?platform]]
+                db (vec ids))
+           (map (fn [[id kind key platform]]
+                  [id {:id id :kind kind :key key :platform platform}]))
+           (into {})))))
 
 (defn reference-summary [db symbol-ids]
-  (if-not (seq symbol-ids)
-    {}
-    (into
-     (sorted-map)
-     (d/q '[:find ?classification (count ?reference)
-            :in $ [?symbol-id ...]
-            :where
-            [?symbol :symbol/id ?symbol-id]
-            [?reference :reference/symbol ?symbol]
-            [?reference :reference/classification ?classification]]
-          db (vec symbol-ids)))))
+  (if (satisfies? OverlayReadable db)
+    (-reference-summary db symbol-ids)
+    (if-not (seq symbol-ids)
+      {}
+      (into
+       (sorted-map)
+       (d/q '[:find ?classification (count ?reference)
+              :in $ [?symbol-id ...]
+              :where
+              [?symbol :symbol/id ?symbol-id]
+              [?reference :reference/symbol ?symbol]
+              [?reference :reference/classification ?classification]]
+            db (vec symbol-ids))))))
 
 (defn effects-for-symbols [db symbol-ids]
-  (if-not (seq symbol-ids)
-    []
-    (->> (d/q '[:find ?kind ?symbol-id ?detail ?confidence ?path ?line
-                :in $ ?selected
-                :where
-                [?symbol :symbol/id ?symbol-id]
-                [(contains? ?selected ?symbol-id)]
-                [?effect :effect/symbol ?symbol]
-                [?effect :effect/kind ?kind]
-                [?effect :effect/detail ?detail]
-                [?effect :effect/confidence ?confidence]
-                [?symbol :symbol/file ?file]
-                [?file :file/path ?path]
-                [?effect :source/start-line ?line]]
-              db (set symbol-ids))
-         (map (fn [[kind symbol-id detail confidence file line]]
-                {:kind kind :symbol-id symbol-id :detail detail
-                 :confidence confidence :file file :line line}))
-         (sort-by (juxt :symbol-id :line :kind))
-         vec)))
+  (if (satisfies? OverlayReadable db)
+    (-effects-for-symbols db symbol-ids)
+    (if-not (seq symbol-ids)
+      []
+      (->> (d/q '[:find ?kind ?symbol-id ?detail ?confidence ?path ?line
+                  :in $ ?selected
+                  :where
+                  [?symbol :symbol/id ?symbol-id]
+                  [(contains? ?selected ?symbol-id)]
+                  [?effect :effect/symbol ?symbol]
+                  [?effect :effect/kind ?kind]
+                  [?effect :effect/detail ?detail]
+                  [?effect :effect/confidence ?confidence]
+                  [?symbol :symbol/file ?file]
+                  [?file :file/path ?path]
+                  [?effect :source/start-line ?line]]
+                db (set symbol-ids))
+           (map (fn [[kind symbol-id detail confidence file line]]
+                  {:kind kind :symbol-id symbol-id :detail detail
+                   :confidence confidence :file file :line line}))
+           (sort-by (juxt :symbol-id :line :kind))
+           vec))))
 
 (defn entry-points [db]
-  (->> (d/q '[:find ?id ?name ?qualified ?kind ?path ?line
-              :in $ ?kinds
-              :where
-              [?symbol :symbol/id ?id]
-              [?symbol :symbol/name ?name]
-              [?symbol :symbol/qualified-name ?qualified]
-              [?symbol :symbol/kind ?kind]
-              [(contains? ?kinds ?kind)]
-              [?symbol :symbol/file ?file]
-              [?file :file/path ?path]
-              [?symbol :source/start-line ?line]
-              (not-join [?symbol]
-                        [?edge :edge/to ?symbol]
-                        [?edge :edge/kind :edge.kind/calls])]
-            db #{:symbol.kind/function :symbol.kind/method})
-       (map (fn [[id name qualified kind file line]]
-              {:id id :name name :qualified-name qualified :kind kind
-               :file file :line line}))
-       (sort-by (juxt :qualified-name :id))
-       vec))
+  (if (satisfies? OverlayReadable db)
+    (-entry-points db)
+    (->> (d/q '[:find ?id ?name ?qualified ?kind ?path ?line
+                :in $ ?kinds
+                :where
+                [?symbol :symbol/id ?id]
+                [?symbol :symbol/name ?name]
+                [?symbol :symbol/qualified-name ?qualified]
+                [?symbol :symbol/kind ?kind]
+                [(contains? ?kinds ?kind)]
+                [?symbol :symbol/file ?file]
+                [?file :file/path ?path]
+                [?symbol :source/start-line ?line]
+                (not-join [?symbol]
+                          [?edge :edge/to ?symbol]
+                          [?edge :edge/kind :edge.kind/calls])]
+              db #{:symbol.kind/function :symbol.kind/method})
+         (map (fn [[id name qualified kind file line]]
+                {:id id :name name :qualified-name qualified :kind kind
+                 :file file :line line}))
+         (sort-by (juxt :qualified-name :id))
+         vec)))
 
 (defn summary-entry-points
   "Return a stable, database-bounded entry-point sample for human summaries."
   [db]
-  (->> (d/q '[:find ?id ?qualified ?path ?line
-              :in $ ?kinds
-              :where
-              [?symbol :symbol/id ?id]
-              [?symbol :symbol/qualified-name ?qualified]
-              [?symbol :symbol/kind ?kind]
-              [(contains? ?kinds ?kind)]
-              [?symbol :symbol/file ?file]
-              [?file :file/path ?path]
-              [?symbol :source/start-line ?line]
-              (not-join [?symbol]
-                        [?edge :edge/to ?symbol]
-                        [?edge :edge/kind :edge.kind/calls])
-              :order-by [?qualified :asc]
-              :limit 20]
-            db #{:symbol.kind/function :symbol.kind/method})
-       (mapv (fn [[id qualified file line]]
-               {:id id :qualified-name qualified :file file :line line}))))
+  (if (satisfies? OverlayReadable db)
+    (-summary-entry-points db)
+    (->> (d/q '[:find ?id ?qualified ?path ?line
+                :in $ ?kinds
+                :where
+                [?symbol :symbol/id ?id]
+                [?symbol :symbol/qualified-name ?qualified]
+                [?symbol :symbol/kind ?kind]
+                [(contains? ?kinds ?kind)]
+                [?symbol :symbol/file ?file]
+                [?file :file/path ?path]
+                [?symbol :source/start-line ?line]
+                (not-join [?symbol]
+                          [?edge :edge/to ?symbol]
+                          [?edge :edge/kind :edge.kind/calls])
+                :order-by [?qualified :asc]
+                :limit 20]
+              db #{:symbol.kind/function :symbol.kind/method})
+         (mapv (fn [[id qualified file line]]
+                 {:id id :qualified-name qualified :file file :line line})))))
 
 (defn summary-effects
   "Return a stable, database-bounded effect sample for human summaries."
   [db]
-  (->> (d/q '[:find ?kind ?symbol-name ?path ?line
-              :where
-              [?effect :effect/kind ?kind]
-              [?effect :effect/symbol ?symbol]
-              [?symbol :symbol/qualified-name ?symbol-name]
-              [?symbol :symbol/file ?file]
-              [?file :file/path ?path]
-              [?effect :source/start-line ?line]
-              :order-by [?symbol-name :asc ?line :asc ?kind :asc]
-              :limit 20]
-            db)
-       (mapv (fn [[kind symbol file line]]
-               {:kind kind :symbol symbol :file file :line line}))))
+  (if (satisfies? OverlayReadable db)
+    (-summary-effects db)
+    (->> (d/q '[:find ?kind ?symbol-name ?path ?line
+                :where
+                [?effect :effect/kind ?kind]
+                [?effect :effect/symbol ?symbol]
+                [?symbol :symbol/qualified-name ?symbol-name]
+                [?symbol :symbol/file ?file]
+                [?file :file/path ?path]
+                [?effect :source/start-line ?line]
+                :order-by [?symbol-name :asc ?line :asc ?kind :asc]
+                :limit 20]
+              db)
+         (mapv (fn [[kind symbol file line]]
+                 {:kind kind :symbol symbol :file file :line line})))))
 
 (defn unresolved-reference-count [db]
-  (or
-   (d/q '[:find (count ?reference) .
-          :where
-          [?reference :reference/classification ?classification]
-          [(contains? #{:unresolved :ambiguous} ?classification)]]
-        db)
-   0))
+  (if (satisfies? OverlayReadable db)
+    (-unresolved-reference-count db)
+    (or
+     (d/q '[:find (count ?reference) .
+            :where
+            [?reference :reference/classification ?classification]
+            [(contains? #{:unresolved :ambiguous} ?classification)]]
+          db)
+     0)))
 
 (defn semantic-candidate-state
   "Return freshness state only for bounded semantic candidate symbol IDs."
   [db provider symbol-ids]
-  (if-not (seq symbol-ids)
-    {:indexed {} :jobs #{} :dirty-files #{}}
-    (let [ids (set symbol-ids)
-          indexed-rows
-          (d/q '[:find ?symbol-id ?file-id ?hash ?revision ?version
-                 :in $ ?provider ?ids
-                 :where
-                 [?record :semantic.indexed/provider ?provider]
-                 [?record :semantic.indexed/symbol-id ?symbol-id]
-                 [(contains? ?ids ?symbol-id)]
-                 [?record :semantic.indexed/file-id ?file-id]
-                 [?record :semantic.indexed/document-hash ?hash]
-                 [?record :semantic.indexed/model-revision ?revision]
-                 [?record :semantic.indexed/document-version ?version]]
-               db provider ids)
-          indexed
-          (into {}
-                (map (fn [[symbol-id file-id hash revision version]]
-                       [symbol-id
-                        {:semantic.indexed/symbol-id symbol-id
-                         :semantic.indexed/file-id file-id
-                         :semantic.indexed/document-hash hash
-                         :semantic.indexed/model-revision revision
-                         :semantic.indexed/document-version version}]))
-                indexed-rows)
-          jobs
-          (set
-           (d/q '[:find [?symbol-id ...]
-                  :in $ ?provider ?ids
-                  :where
-                  [?job :semantic.job/provider ?provider]
-                  [?job :semantic.job/symbol-id ?symbol-id]
-                  [(contains? ?ids ?symbol-id)]]
-                db provider ids))
-          files (conj (set (map second indexed-rows)) "project:*")
-          dirty-files
-          (set
-           (d/q '[:find [?file-id ...]
-                  :in $ ?provider ?files
-                  :where
-                  [?dirty :semantic.dirty/provider ?provider]
-                  [?dirty :semantic.dirty/file-id ?file-id]
-                  [(contains? ?files ?file-id)]]
-                db provider files))]
-      {:indexed indexed :jobs jobs :dirty-files dirty-files})))
+  (if (satisfies? OverlayReadable db)
+    (-semantic-candidate-state db provider symbol-ids)
+    (if-not (seq symbol-ids)
+      {:indexed {} :jobs #{} :dirty-files #{}}
+      (let [ids (set symbol-ids)
+            indexed-rows
+            (d/q '[:find ?symbol-id ?file-id ?hash ?revision ?version
+                   :in $ ?provider ?ids
+                   :where
+                   [?record :semantic.indexed/provider ?provider]
+                   [?record :semantic.indexed/symbol-id ?symbol-id]
+                   [(contains? ?ids ?symbol-id)]
+                   [?record :semantic.indexed/file-id ?file-id]
+                   [?record :semantic.indexed/document-hash ?hash]
+                   [?record :semantic.indexed/model-revision ?revision]
+                   [?record :semantic.indexed/document-version ?version]]
+                 db provider ids)
+            indexed
+            (into {}
+                  (map (fn [[symbol-id file-id hash revision version]]
+                         [symbol-id
+                          {:semantic.indexed/symbol-id symbol-id
+                           :semantic.indexed/file-id file-id
+                           :semantic.indexed/document-hash hash
+                           :semantic.indexed/model-revision revision
+                           :semantic.indexed/document-version version}]))
+                  indexed-rows)
+            jobs
+            (set
+             (d/q '[:find [?symbol-id ...]
+                    :in $ ?provider ?ids
+                    :where
+                    [?job :semantic.job/provider ?provider]
+                    [?job :semantic.job/symbol-id ?symbol-id]
+                    [(contains? ?ids ?symbol-id)]]
+                  db provider ids))
+            files (conj (set (map second indexed-rows)) "project:*")
+            dirty-files
+            (set
+             (d/q '[:find [?file-id ...]
+                    :in $ ?provider ?files
+                    :where
+                    [?dirty :semantic.dirty/provider ?provider]
+                    [?dirty :semantic.dirty/file-id ?file-id]
+                    [(contains? ?files ?file-id)]]
+                  db provider files))]
+        {:indexed indexed :jobs jobs :dirty-files dirty-files}))))
 
 (defn semantic-counts [db provider]
   (let [entity-counts

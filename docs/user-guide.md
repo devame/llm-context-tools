@@ -71,9 +71,13 @@ readers, and state writers without inventing direct calls.
 ## Query the project
 
 ```bash
-llm-context query stats
-llm-context query find-symbol authenticate
-llm-context query search "where is authentication handled?"
+llm-context query --help
+llm-context query search --help
+llm-context query stats --format compact
+llm-context query files [pattern] --format compact
+llm-context query outline evaluator.janet --kind function --format compact
+llm-context query find-symbol authenticate --format compact --limit 10
+llm-context query search "where is authentication handled?" --format compact --limit 5
 llm-context query search "where is authentication handled?" --explain
 llm-context query search "where is authentication handled?" --source-preference production --explain
 llm-context query callers symbol:...
@@ -84,6 +88,14 @@ llm-context query topics
 llm-context query dispatchers event-key
 llm-context query state-readers saved-programs
 ```
+
+Run `llm-context <command> --help` or `llm-context query <subcommand> --help`
+for full command-specific options and defaults. `query outline <file>` (alias
+`file-symbols`) lists all indexed symbols in a single file ordered by source
+line range, and `query files [pattern]` lists indexed repository files. All
+`query` subcommands default to `--format edn` and accept `--format compact` for
+one-line-per-hit output plus `--limit N` (for list/outline/search/find-symbol
+commands and `trace`) to bound displayed results.
 
 `find-symbol` and the lexical half of `search` use Datalevin FTS. `search`
 supports `--mode fts-only`, `--mode lateon-only`, and `--mode hybrid` (the

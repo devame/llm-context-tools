@@ -404,26 +404,33 @@
                       {:file relative :project (:root-str project)})))
     path))
 
+(defn- decode-validated-bytes [file-id file bytes]
+  (if-not bytes
+    {:status :source-changed
+     :file-id file-id
+     :expected-hash (:file/content-hash file)
+     :actual-hash nil
+     :diagnostics [{:level :warning :kind :semantic-source-missing
+                    :file (:file/path file)}]}
+    (let [source-text (:content (source/decode-utf8 bytes))
+          actual-hash (ids/content-hash source-text)]
+      (if (= actual-hash (:file/content-hash file))
+        {:status :ready :file-id file-id :file-hash actual-hash
+         :source-text source-text :diagnostics []}
+        {:status :source-changed
+         :file-id file-id
+         :expected-hash (:file/content-hash file)
+         :actual-hash actual-hash
+         :diagnostics [{:level :info :kind :semantic-source-changed
+                        :file (:file/path file)}]}))))
+
 (defn- validated-source [project file-id file]
-  (let [path (project-file project (:file/path file))]
-    (if-not (Files/isRegularFile path (make-array LinkOption 0))
-      {:status :source-changed
-       :file-id file-id
-       :expected-hash (:file/content-hash file)
-       :actual-hash nil
-       :diagnostics [{:level :warning :kind :semantic-source-missing
-                      :file (:file/path file)}]}
-      (let [source-text (:content (source/read-utf8 path))
-            actual-hash (ids/content-hash source-text)]
-        (if (= actual-hash (:file/content-hash file))
-          {:status :ready :file-id file-id :file-hash actual-hash
-           :source-text source-text :diagnostics []}
-          {:status :source-changed
-           :file-id file-id
-           :expected-hash (:file/content-hash file)
-           :actual-hash actual-hash
-           :diagnostics [{:level :info :kind :semantic-source-changed
-                          :file (:file/path file)}]})))))
+  (if-let [source-reader (:source-reader project)]
+    (decode-validated-bytes file-id file (source-reader (:file/path file)))
+    (let [path (project-file project (:file/path file))]
+      (if-not (Files/isRegularFile path (make-array LinkOption 0))
+        (decode-validated-bytes file-id file nil)
+        (decode-validated-bytes file-id file (Files/readAllBytes path))))))
 
 (defn- build-selected [db lateon file source-state symbols]
   (let [relationships

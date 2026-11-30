@@ -369,3 +369,249 @@
                      (:selected-path (get by-id "symbol:handler")))))
         (is (= ":saved" (:key (first (:topics packet)))))
         (is (false? (get-in packet [:truncation :graph?])))))))
+
+(deftest large-container-does-not-starve-direct-relationships-under-tight-budget
+  (let [root (Files/createTempDirectory
+              "llm-context-tight-budget-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        clj-file {:entity/type :entity.type/file :file/id "file:big.clj"
+                  :file/path "src/big/ns.clj" :file/language :language/clojure
+                  :file/content-hash (ids/content-hash "big-ns")
+                  :file/size 100 :file/modified-at 1}
+        mk-sym (fn [file-id platform id name qualified kind line doc]
+                 (cond-> {:entity/type :entity.type/symbol
+                          :symbol/id id :symbol/name name
+                          :symbol/qualified-name qualified
+                          :symbol/kind kind :symbol/file file-id
+                          :symbol/platform platform :symbol/analyzer :test
+                          :symbol/scope (if (#{:symbol.kind/namespace :symbol.kind/module} kind)
+                                          :scope/namespace :scope/top-level)
+                          :symbol/role :role/definition
+                          :symbol/indexable? true
+                          :source/start-line line :source/start-column 1
+                          :source/end-line line :source/end-column 12}
+                   doc (assoc :symbol/doc doc)))
+        mk-edge (fn [id kind from to target line]
+                  {:entity/type :entity.type/edge :edge/id id :edge/kind kind
+                   :edge/from from :edge/to to :edge/target-text target
+                   :edge/resolution :resolution/exact :edge/confidence 1.0
+                   :edge/evidence :test-exact
+                   :source/start-line line :source/start-column 1
+                   :source/end-line line :source/end-column 5})
+        ns-sym (mk-sym (:file/id clj-file) :clj "symbol:big-ns" "big.ns"
+                       "big.ns" :symbol.kind/namespace 1 nil)
+        focus (mk-sym (:file/id clj-file) :clj "symbol:focus" "focus"
+                      "big.ns/focus" :symbol.kind/function 2 "Focus function.")
+        callers (mapv #(mk-sym (:file/id clj-file) :clj
+                               (str "symbol:caller-" %) (str "caller-" %)
+                               (str "big.ns/caller-" %) :symbol.kind/function (+ 10 %) nil)
+                      [1 2])
+        callees (mapv #(mk-sym (:file/id clj-file) :clj
+                               (str "symbol:callee-" %) (str "callee-" %)
+                               (str "big.ns/callee-" %) :symbol.kind/function (+ 20 %) nil)
+                      [1 2 3])
+        huge-doc (apply str (repeat 350 "oversized documentation token padding "))
+        huge-callee (mk-sym (:file/id clj-file) :clj "symbol:a-huge-callee" "a-huge-callee"
+                            "big.ns/a-huge-callee" :symbol.kind/function 5 huge-doc)
+        siblings (mapv #(mk-sym (:file/id clj-file) :clj
+                                (str "symbol:sibling-" %) (str "sibling-" %)
+                                (str "big.ns/sibling-" %) :symbol.kind/function (+ 40 %) nil)
+                       (range 55))
+        all-members (concat [focus huge-callee] callers callees siblings)
+        contains-edges (map-indexed
+                        (fn [i m]
+                          (mk-edge (str "edge:ns-contains-" i) :edge.kind/contains
+                                   (:symbol/id ns-sym) (:symbol/id m) (:symbol/name m) (+ 2 i)))
+                        all-members)
+        call-edges (concat
+                    (map-indexed
+                     (fn [i c]
+                       (mk-edge (str "edge:caller-" i) :edge.kind/calls
+                                (:symbol/id c) (:symbol/id focus) "focus" (+ 10 i)))
+                     callers)
+                    (map-indexed
+                     (fn [i c]
+                       (mk-edge (str "edge:callee-" i) :edge.kind/calls
+                                (:symbol/id focus) (:symbol/id c) (:symbol/name c) (+ 20 i)))
+                     callees)
+                    [(mk-edge "edge:huge-callee" :edge.kind/calls
+                              (:symbol/id focus) (:symbol/id huge-callee) "a-huge-callee" 5)])
+        janet-file {:entity/type :entity.type/file :file/id "file:mod.janet"
+                    :file/path "backend/mod.janet" :file/language :language/janet
+                    :file/content-hash (ids/content-hash "mod-janet")
+                    :file/size 100 :file/modified-at 1}
+        jmod (mk-sym (:file/id janet-file) :janet "symbol:jmod" "backend/mod"
+                     "backend/mod" :symbol.kind/module 1 nil)
+        jfocus (mk-sym (:file/id janet-file) :janet "symbol:eval-loop" "eval-loop"
+                       "backend/mod/eval-loop" :symbol.kind/function 2 nil)
+        jcaller (mk-sym (:file/id janet-file) :janet "symbol:jcaller" "eval-caller"
+                        "backend/mod/eval-caller" :symbol.kind/function 3 nil)
+        jcallee (mk-sym (:file/id janet-file) :janet "symbol:jcallee" "eval-callee"
+                        "backend/mod/eval-callee" :symbol.kind/function 4 nil)
+        jsiblings (mapv #(mk-sym (:file/id janet-file) :janet
+                                 (str "symbol:jsibling-" %) (str "j-sibling-" %)
+                                 (str "backend/mod/j-sibling-" %) :symbol.kind/function (+ 10 %) nil)
+                        (range 25))
+        jcontains (map-indexed
+                   (fn [i m]
+                     (mk-edge (str "edge:jmod-contains-" i) :edge.kind/contains
+                              (:symbol/id jmod) (:symbol/id m) (:symbol/name m) (+ 2 i)))
+                   (concat [jfocus jcaller jcallee] jsiblings))
+        jcalls [(mk-edge "edge:jcaller" :edge.kind/calls
+                         (:symbol/id jcaller) (:symbol/id jfocus) "eval-loop" 3)
+                (mk-edge "edge:jcallee" :edge.kind/calls
+                         (:symbol/id jfocus) (:symbol/id jcallee) "eval-callee" 4)]]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph clj-file
+                           (concat [ns-sym] all-members contains-edges call-edges))
+      (let [packet (context/build graph {:focus "symbol:focus" :depth 2 :max-tokens 1500})
+            by-id (into {} (map (juxt :id identity)) (:symbols packet))
+            md (context/markdown packet)]
+        (is (<= (get-in packet [:budget :estimated-tokens]) 1500))
+        (is (not (contains? by-id "symbol:a-huge-callee")))
+        (doseq [expected ["symbol:caller-1" "symbol:caller-2"
+                          "symbol:callee-1" "symbol:callee-2" "symbol:callee-3"]]
+          (is (contains? by-id expected) (str "Missing direct neighbor " expected))
+          (is (= 1.0 (:path-cost (get by-id expected)))))
+        (is (seq (:relationships packet)))
+        (is (not (re-find #"## Relationships\n\nNone" md)))
+        (is (not-any? #(re-find #"sibling-" (:id %)) (:symbols packet)))
+        (when-let [c (first (:containers packet))]
+          (is (pos? (long (or (:omitted-members c) 0))))
+          (is (re-find #"other members" md))))
+
+      (store/replace-file! graph janet-file
+                           (concat [jmod jfocus jcaller jcallee] jsiblings jcontains jcalls))
+      (let [jpacket (context/build graph {:focus "symbol:eval-loop" :depth 2 :max-tokens 1500})
+            jby-id (into {} (map (juxt :id identity)) (:symbols jpacket))]
+        (is (<= (get-in jpacket [:budget :estimated-tokens]) 1500))
+        (is (= 1.0 (:path-cost (get jby-id "symbol:jcaller"))))
+        (is (= 1.0 (:path-cost (get jby-id "symbol:jcallee"))))
+        (is (>= (count (:relationships jpacket)) 2))
+        (is (not-any? #(re-find #"jsibling-" (:id %)) (:symbols jpacket)))))))
+
+(deftest intent-tight-budget-compacts-large-aggregates-and-resolution
+  (let [root (Files/createTempDirectory
+              "llm-context-intent-tight-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:limits.clj"
+              :file/path "src/limits.clj" :file/language :language/clojure
+              :file/content-hash (ids/content-hash "limits")
+              :file/size 100 :file/modified-at 1}
+        focus {:entity/type :entity.type/symbol
+               :symbol/id "symbol:focus"
+               :symbol/name "enforce-limit"
+               :symbol/qualified-name "limits/enforce-limit"
+               :symbol/kind :symbol.kind/function
+               :symbol/file (:file/id file)
+               :symbol/platform :clj :symbol/analyzer :test
+               :symbol/scope :scope/top-level :symbol/role :role/definition
+               :symbol/indexable? true
+               :symbol/signature "[limit]"
+               :symbol/doc "Enforces backward jump loop limits cleanly."
+               :source/start-line 1 :source/start-column 1
+               :source/end-line 5 :source/end-column 1}
+        callee {:entity/type :entity.type/symbol
+                :symbol/id "symbol:helper"
+                :symbol/name "check-bounds"
+                :symbol/qualified-name "limits/check-bounds"
+                :symbol/kind :symbol.kind/function
+                :symbol/file (:file/id file)
+                :symbol/platform :clj :symbol/analyzer :test
+                :symbol/scope :scope/top-level :symbol/role :role/definition
+                :symbol/indexable? true
+                :source/start-line 10 :source/start-column 1
+                :source/end-line 12 :source/end-column 1}
+        edge {:entity/type :entity.type/edge :edge/id "edge:call"
+              :edge/kind :edge.kind/calls
+              :edge/from "symbol:focus" :edge/to "symbol:helper"
+              :edge/target-text "check-bounds"
+              :edge/resolution :resolution/exact :edge/confidence 1.0
+              :edge/evidence :test-exact
+              :source/start-line 2 :source/start-column 1}
+        long-val (apply str (repeat 25 "very-long-literal-token-"))
+        agg {:entity/type :entity.type/aggregate
+             :aggregate/id "aggregate:huge"
+             :aggregate/name "huge-keys"
+             :aggregate/kind :aggregate.kind/literal-vector
+             :aggregate/owner "symbol:focus"
+             :aggregate/file (:file/id file)
+             :aggregate/completeness :complete-static
+             :aggregate/member-count 20
+             :aggregate/member-kind :string
+             :aggregate/analyzer :test
+             :source/start-line 1 :source/start-column 1
+             :source/end-line 5 :source/end-column 1}
+        members (mapv (fn [idx]
+                        {:entity/type :entity.type/membership
+                         :membership/id (str "membership:m-" idx)
+                         :membership/aggregate "aggregate:huge"
+                         :membership/value (str "item-" idx "-" long-val)
+                         :membership/value-kind :string
+                         :membership/ordinal idx
+                         :membership/evidence :literal
+                         :source/start-line 2 :source/start-column 2})
+                      (range 20))
+        raw-members (mapv #(hash-map :value (:membership/value %)) members)
+        search-results
+        (into [{:id "symbol:focus" :name "enforce-limit"
+                :qualified-name "limits/enforce-limit" :file "src/limits.clj"
+                :matched-by #{:lateon :fts} :score 0.03 :source-role :production
+                :fused-rank 1 :final-rank 1 :learned-score 0.94
+                :intent-score 3.0 :relevance-qualified? true
+                :structurally-qualified? true
+                :structural-reasons [:canonical-definition]
+                :intent-qualified? true
+                :aggregates [{:id "aggregate:huge" :name "huge-keys"
+                              :kind :aggregate.kind/literal-vector
+                              :completeness :complete-static
+                              :member-count 20 :member-kind :string
+                              :members raw-members}]}]
+              (map (fn [i]
+                     {:id "symbol:helper" :name (str "alt-" i)
+                      :qualified-name (str "limits/alt-" i)
+                      :file "src/limits.clj"
+                      :matched-by #{:lateon} :score 0.01 :source-role :production
+                      :aggregates [{:id (str "agg-" i) :name (str "alt-agg-" i)
+                                    :members raw-members}]})
+                   (range 4)))
+        retrieval {:status :ok :mode :hybrid :latency-ms 40
+                   :effective-timeout-ms 1500
+                   :requested-source-preference :production
+                   :resolved-source-preference :production
+                   :source-preference-reason :explicit-preference
+                   :reranker {:provider :mixedbread :status :shadow :latency-ms 12
+                              :candidate-count 5 :cache-hits 1 :cache-misses 4}
+                   :query-plan {:shape :adaptive :seed-mode :multi :max-seeds 4
+                                :planning-authority :shape-neutral-fallback
+                                :reason :advisory-below-margin
+                                :evidence-status :structural-evidence
+                                :seed-selection-authority :structural
+                                :structural-support {:qualified-candidates 1
+                                                     :exact-relationships 0
+                                                     :complete-aggregates 1}
+                                :answerability {:status :unknown
+                                                :reason :no-enforced-requirement}}}
+        resolution (context/resolve-intent-focus
+                    "where are backward jump limits enforced"
+                    {:results search-results :retrieval retrieval})]
+    (is (nil? (get-in resolution [:selected 0 :aggregates 0 :members])))
+    (is (nil? (get-in resolution [:alternatives 0 :aggregates 0 :members])))
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file (into [focus callee edge agg] members))
+      (let [generous (context/build-from-seeds
+                      graph {:focus "where are backward jump limits enforced"
+                             :depth 2 :max-tokens 8000}
+                      resolution)
+            tight (context/build-from-seeds
+                   graph {:focus "where are backward jump limits enforced"
+                          :depth 2 :max-tokens 800}
+                   resolution)
+            tight-md (context/markdown tight)]
+        (is (= resolution (:focus-resolution generous)))
+        (is (<= (get-in tight [:budget :estimated-tokens]) 800))
+        (is (pos? (long (or (get-in tight [:aggregates 0 :omitted-members]) 0))))
+        (is (re-find #"other members" tight-md))
+        (is (re-find #"Focus resolution:" tight-md))))))

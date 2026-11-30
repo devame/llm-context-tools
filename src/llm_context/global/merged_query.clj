@@ -1,0 +1,731 @@
+(ns llm-context.global.merged-query
+  "Overlay-aware queries, hybrid/semantic fusion, context building, and exports.
+  Clean workspaces (overlay nil) take the sub-50ms base fast path directly."
+  (:require [clojure.data.json :as json]
+            [clojure.pprint :as pprint]
+            [clojure.set :as set]
+            [clojure.string :as str]
+            [datalevin.core :as d]
+            [llm-context.context :as context]
+            [llm-context.export :as export]
+            [llm-context.global.merged-view :as merged-view]
+            [llm-context.global.overlay-semantic :as overlay-semantic]
+            [llm-context.graph.read :as graph-read]
+            [llm-context.intent :as intent]
+            [llm-context.intent.reranker :as learned-reranker]
+            [llm-context.model.schema :as schema]
+            [llm-context.query :as query]
+            [llm-context.semantic.document :as document]
+            [llm-context.semantic.hybrid :as hybrid]
+            [llm-context.semantic.mode :as retrieval-mode]
+            [llm-context.semantic.reconcile :as reconcile]
+            [llm-context.semantic.state :as state]
+            [llm-context.source-role :as source-role]
+            [llm-context.store :as store]))
+
+(defn- tokenize-terms [query-str]
+  (->> (str/split (str/lower-case (or query-str "")) #"[^\p{L}\p{N}]+")
+       (remove str/blank?)
+       distinct
+       vec))
+
+(defn- overlay-lexical-score [text tokens needle]
+  (let [lower (str/lower-case (or text ""))]
+    (when (seq lower)
+      (let [matched (count (filter #(str/includes? lower %) tokens))
+            sub? (str/includes? lower needle)]
+        (when (or (pos? matched) sub?)
+          (+ (if sub? 2.0 0.0)
+             (* 1.0 matched)))))))
+
+(defn- overlay-symbols
+  "Lexical symbol search over overlay symbols (exact, FTS-style tokens, substring)."
+  [overlay term limit]
+  (let [needle (str/lower-case term)
+        tokens (tokenize-terms term)
+        term-grams (schema/symbol-search-grams {:symbol/name term :symbol/qualified-name term})]
+    (->> (:raw-symbols overlay)
+         (keep (fn [sym]
+                 (let [id (:symbol/id sym)
+                       name (:symbol/name sym)
+                       qname (:symbol/qualified-name sym)
+                       exact? (or (= term id) (= term name) (= term qname))
+                       search-text (:symbol/search-text sym)
+                       token-score (overlay-lexical-score search-text tokens needle)
+                       sub? (or (str/includes? (str/lower-case name) needle)
+                                (str/includes? (str/lower-case qname) needle))
+                       gram-overlap (count (set/intersection
+                                            term-grams
+                                            (or (:symbol/search-grams sym) #{})))]
+                   (when (or exact? token-score sub? (and (>= (count term-grams) 3)
+                                                         (= (count term-grams) gram-overlap)))
+                     (let [rec (get (:symbols-by-id overlay) id)]
+                       (assoc rec
+                              ::exact? exact?
+                              ::substring? sub?
+                              ::score (or token-score (double gram-overlap))))))))
+         (sort-by (juxt #(if (::exact? %) 0 (if (::substring? %) 1 2))
+                        #(- (double (::score %)))
+                        :qualified-name))
+         (take limit)
+         (mapv #(dissoc % ::exact? ::substring? ::score)))))
+
+(defn- overlay-aggregate-symbols [overlay term limit]
+  (let [needle (str/lower-case term)
+        tokens (tokenize-terms term)
+        aggs (:raw-aggregates overlay)]
+    (->> aggs
+         (keep (fn [agg]
+                 (when-let [score (overlay-lexical-score (:aggregate/search-text agg) tokens needle)]
+                   (when-let [sym (get-in overlay [:symbols-by-id (:aggregate/owner agg)])]
+                     (assoc sym
+                            :retrieval-classes #{:aggregate}
+                            :aggregates (get-in overlay [:aggregates-by-owner (:id sym)] [])
+                            ::score score)))))
+         (sort-by (juxt #(- (double (::score %))) :qualified-name))
+         (take limit)
+         (mapv #(dissoc % ::score)))))
+
+(defn symbols
+  ([base-graph overlay term] (symbols base-graph overlay term 128))
+  ([base-graph overlay term limit]
+   (if-not overlay
+     (query/symbols base-graph term limit)
+     (let [tombstone-files (:tombstone-file-ids overlay)
+           ov-ids (set (keys (:symbols-by-id overlay)))
+           base-hits (->> (query/symbols base-graph term (* 2 (long limit)))
+                          (remove #(or (contains? tombstone-files (:file-id %))
+                                       (contains? ov-ids (:id %)))))
+           ov-hits (overlay-symbols overlay term limit)
+           needle (str/lower-case term)]
+       (->> (concat ov-hits base-hits)
+            (sort-by (juxt #(if (or (= term (:id %))
+                                    (= term (:name %))
+                                    (= term (:qualified-name %)))
+                              0 1)
+                           #(if (or (str/includes? (str/lower-case (:name %)) needle)
+                                    (str/includes? (str/lower-case (:qualified-name %)) needle))
+                              0 1)
+                           :qualified-name))
+            (take limit)
+            vec)))))
+
+(defn symbol-suggestions [base-graph overlay term]
+  (if-not overlay
+    (query/symbol-suggestions base-graph term)
+    (let [maximum (max 2 (min 5 (quot (inc (count term)) 3)))
+          tombstone-files (:tombstone-file-ids overlay)
+          ov-ids (set (keys (:symbols-by-id overlay)))
+          base-sugs (->> (query/symbol-suggestions base-graph term)
+                         (remove #(contains? ov-ids (:id %)))
+                         (filter (fn [{:keys [id]}]
+                                   (when-let [rec (graph-read/symbol-by-id (store/database base-graph) id)]
+                                     (not (contains? tombstone-files (:file-id rec)))))))
+          ov-sugs (->> (vals (:symbols-by-id overlay))
+                       (keep (fn [{:keys [id name qualified-name platform]}]
+                               (let [d (query/edit-distance term name)]
+                                 (when (<= d maximum)
+                                   {:id id :qualified-name qualified-name
+                                    :platform platform :edit-distance d})))))]
+      (->> (concat ov-sugs base-sugs)
+           (sort-by (juxt :edit-distance :qualified-name :id))
+           (take 8)
+           vec))))
+
+(defn find-symbol [base-graph overlay term]
+  (let [matches (symbols base-graph overlay term 128)]
+    (if (seq matches)
+      matches
+      {:matches [] :suggestions (symbol-suggestions base-graph overlay term)})))
+
+(defn outline
+  ([base-graph overlay target]
+   (query/outline (merged-view/wrap-graph base-graph overlay) target))
+  ([base-graph overlay target opts]
+   (query/outline (merged-view/wrap-graph base-graph overlay) target opts)))
+
+(defn outline-command [base-graph overlay args]
+  (query/outline-command (merged-view/wrap-graph base-graph overlay) args))
+
+(defn files
+  ([base-graph overlay]
+   (query/files (merged-view/wrap-graph base-graph overlay)))
+  ([base-graph overlay pattern]
+   (query/files (merged-view/wrap-graph base-graph overlay) pattern)))
+
+(defn files-command [base-graph overlay args]
+  (query/files-command (merged-view/wrap-graph base-graph overlay) args))
+
+(defn callers [base-graph overlay target]
+  (if-not overlay
+    (query/callers base-graph target)
+    (if (contains? (:removed-symbol-ids overlay) target)
+      []
+      (let [tombstone-syms (:tombstone-symbol-ids overlay)
+            base-db (store/database base-graph)
+            base-rows (->> (query/callers base-graph target)
+                           (remove #(contains? tombstone-syms (:id %))))
+            ov-rows (->> (get-in overlay [:edges-by-to target])
+                         (filter #(= :resolution/exact (:edge/resolution %)))
+                         (keep (fn [edge]
+                                 (let [fid (:edge/from edge)
+                                       caller (or (get-in overlay [:symbols-by-id fid])
+                                                  (when-not (contains? tombstone-syms fid)
+                                                    (graph-read/symbol-by-id base-db fid)))]
+                                   (when caller
+                                     {:id (:id caller)
+                                      :name (:qualified-name caller)
+                                      :file (:file caller)
+                                      :line (or (:source/start-line edge) 1)
+                                      :platform (:platform caller)
+                                      :evidence (:edge/evidence edge)})))))]
+        (->> (concat base-rows ov-rows)
+             (sort-by (juxt :name :line :id))
+             (take 100)
+             vec)))))
+
+(defn callees
+  ([base-graph overlay source] (callees base-graph overlay source {}))
+  ([base-graph overlay source {:keys [include-external?] :as opts}]
+   (if-not overlay
+     (query/callees base-graph source opts)
+     (let [base-db (store/database base-graph)
+           tombstone-syms (:tombstone-symbol-ids overlay)
+           removed-syms (:removed-symbol-ids overlay)
+           suppressed-refs (:suppressed-reference-ids overlay)
+           source-tombstoned? (contains? tombstone-syms source)
+           base-rows (when-not source-tombstoned?
+                       (->> (query/callees base-graph source opts)
+                            (remove (fn [row]
+                                      (if (:id row)
+                                        (contains? removed-syms (:id row))
+                                        false)))))
+           ;; Also remove suppressed external refs from base if include-external?
+           base-rows (if (and base-rows include-external? (seq suppressed-refs))
+                       (let [sup-targets
+                             (set (d/q '[:find [?t ...]
+                                         :in $ [?rid ...]
+                                         :where
+                                         [?r :reference/id ?rid]
+                                         [?r :reference/target-text ?t]]
+                                       base-db (vec suppressed-refs)))]
+                         (remove #(and (= :external (:classification %))
+                                       (contains? sup-targets (:target %)))
+                                 base-rows))
+                       base-rows)
+           ov-edges (->> (get-in overlay [:edges-by-from source])
+                         (filter #(= :resolution/exact (:edge/resolution %)))
+                         (keep (fn [edge]
+                                 (let [tid (:edge/to edge)
+                                       target (or (get-in overlay [:symbols-by-id tid])
+                                                  (when-not (or (contains? tombstone-syms tid)
+                                                                (str/starts-with? (str tid) "topic:"))
+                                                    (graph-read/symbol-by-id base-db tid)))]
+                                   (when target
+                                     {:id (:id target)
+                                      :name (:qualified-name target)
+                                      :line (or (:source/start-line edge) 1)
+                                      :platform (:platform target)
+                                      :kind (:edge/kind edge)
+                                      :evidence (:edge/evidence edge)})))))
+           ov-ext (when include-external?
+                    (->> (get-in overlay [:references-by-symbol source])
+                         (filter #(= :external (:reference/classification %)))
+                         (map (fn [r]
+                                {:target (:reference/target-text r)
+                                 :line (or (:source/start-line r) 1)
+                                 :kind (:reference/kind r)
+                                 :evidence (:reference/evidence r)
+                                 :classification :external}))))
+           exact (->> (concat (filter :id base-rows) ov-edges)
+                      (sort-by (juxt :name :line :id))
+                      (take 100))
+           external (->> (concat (remove :id base-rows) ov-ext)
+                         (sort-by (juxt :target :line))
+                         (take 100))]
+       (vec (concat exact external))))))
+
+(defn effects [base-graph overlay]
+  (if-not overlay
+    (query/effects base-graph)
+    (let [tombstone-syms (:tombstone-symbol-ids overlay)
+          base-db (store/database base-graph)
+          base-rows (->> (query/effects base-graph)
+                         (remove #(contains? tombstone-syms (:symbol-id %))))
+          ov-rows (map (fn [eff]
+                         (let [sym (get-in overlay [:symbols-by-id (:effect/symbol eff)])]
+                           {:kind (:effect/kind eff)
+                            :symbol-id (:effect/symbol eff)
+                            :symbol (:qualified-name sym)
+                            :file (:file sym)
+                            :line (or (:source/start-line eff) 1)
+                            :detail (:effect/detail eff)
+                            :confidence (:effect/confidence eff)}))
+                       (:effects overlay))]
+      (->> (concat base-rows ov-rows)
+           (sort-by (juxt :file :line :symbol-id))
+           vec))))
+
+(defn unresolved
+  ([base-graph overlay] (unresolved base-graph overlay {}))
+  ([base-graph overlay {:keys [file platform kind classification]
+                        :or {classification #{:unresolved :ambiguous}} :as opts}]
+   (if-not overlay
+     (query/unresolved base-graph opts)
+     (let [classifications (if (set? classification) classification #{classification})
+           tombstone-syms (:tombstone-symbol-ids overlay)
+           suppressed (:suppressed-reference-ids overlay)
+           base-db (store/database base-graph)
+           sup-ids-filter (when (seq suppressed)
+                            (set (d/q '[:find [?t ...]
+                                        :in $ [?rid ...]
+                                        :where
+                                        [?r :reference/id ?rid]
+                                        [?r :reference/target-text ?t]]
+                                      base-db (vec suppressed))))
+           base-rows (->> (query/unresolved base-graph opts)
+                          (remove (fn [row]
+                                    (or (contains? tombstone-syms (:from-id row))
+                                        (and sup-ids-filter
+                                             (contains? sup-ids-filter (:target row)))))))
+           ov-rows (->> (:references overlay)
+                        (keep (fn [r]
+                                (let [sym (get-in overlay [:symbols-by-id (:reference/symbol r)])
+                                      cls (:reference/classification r)
+                                      rkind (:reference/kind r)
+                                      rplat (:platform sym)
+                                      rpath (:file sym)]
+                                  (when (and (contains? classifications cls)
+                                             (or (nil? file) (= file rpath))
+                                             (or (nil? platform) (= platform rplat))
+                                             (or (nil? kind) (= kind rkind)))
+                                    {:kind rkind
+                                     :target (:reference/target-text r)
+                                     :from-id (:reference/symbol r)
+                                     :from (:qualified-name sym)
+                                     :file rpath
+                                     :line (or (:source/start-line r) 1)
+                                     :platform rplat
+                                     :classification cls
+                                     :evidence (:reference/evidence r)})))))]
+       (->> (concat base-rows ov-rows)
+            (sort-by (juxt :file :line :target))
+            (take 500)
+            vec)))))
+
+(defn topic-relationships
+  ([base-graph overlay topic] (topic-relationships base-graph overlay topic {}))
+  ([base-graph overlay topic {:keys [edge-kind] :as opts}]
+   (if-not overlay
+     (query/topic-relationships base-graph topic opts)
+     (let [base-db (store/database base-graph)
+           tombstone-syms (:tombstone-symbol-ids overlay)
+           base-rows (->> (query/topic-relationships base-graph topic opts)
+                          (remove #(contains? tombstone-syms (:symbol-id %))))
+           ov-topics (or (when-let [t (get-in overlay [:topics-by-id topic])] [t])
+                         (get-in overlay [:topics-by-key topic])
+                         (let [bt (graph-read/topics-by-ids base-db [topic])]
+                           (when-let [t (get bt topic)] [t]))
+                         (let [rows (d/q '[:find ?id ?kind ?key ?platform
+                                           :in $ ?key
+                                           :where
+                                           [?t :topic/key ?key]
+                                           [?t :topic/id ?id]
+                                           [?t :topic/kind ?kind]
+                                           [?t :topic/platform ?platform]]
+                                         base-db topic)]
+                           (map (fn [[id kind k plat]] {:id id :kind kind :key k :platform plat}) rows)))
+           ov-rows (mapcat
+                    (fn [t]
+                      (->> (get-in overlay [:edges-by-to (:id t)])
+                           (filter #(or (nil? edge-kind) (= edge-kind (:edge/kind %))))
+                           (keep (fn [e]
+                                   (when-let [sym (or (get-in overlay [:symbols-by-id (:edge/from e)])
+                                                      (when-not (contains? tombstone-syms (:edge/from e))
+                                                        (graph-read/symbol-by-id base-db (:edge/from e))))]
+                                     {:topic-id (:id t)
+                                      :topic-kind (:kind t)
+                                      :key (:key t)
+                                      :relationship (:edge/kind e)
+                                      :symbol-id (:id sym)
+                                      :symbol (:qualified-name sym)
+                                      :platform (:platform sym)
+                                      :file (:file sym)
+                                      :line (or (:source/start-line e) 1)
+                                      :evidence (:edge/evidence e)})))))
+                    ov-topics)]
+       (->> (concat base-rows ov-rows)
+            (sort-by (juxt :relationship :symbol :line))
+            (take 200)
+            vec)))))
+
+(defn- exact-relationship-count-merged [merged-graph candidates]
+  (let [db (store/database merged-graph)
+        ids (->> candidates
+                 (filter #(and (:structurally-qualified? %)
+                               (pos? (double (:intent-score % 0.0)))))
+                 (take 12) (map :id) distinct vec)]
+    (if (< (count ids) 2)
+      0
+      (let [id-set (set ids)
+            edges (graph-read/adjacent-exact
+                   db ids {:directions #{:outgoing}
+                           :edge-kinds #{:edge.kind/calls :edge.kind/macro-invokes}
+                           :limit 2000})]
+        (count (filter #(contains? id-set (:to %)) edges))))))
+
+(defn surviving-base-candidate?
+  "Return true when a base LateOn candidate remains valid under the overlay:
+  deleted/modified-doc symbols are rejected, while untouched symbols in
+  modified files stay fresh when their document-hash matches."
+  [tombstone-file-ids reusable-hashes stale-syms candidate]
+  (let [meta (:metadata candidate)
+        sid (:llm_symbol_id meta)
+        fid (:llm_file_id meta)
+        dhash (:llm_document_hash meta)]
+    (cond
+      (contains? stale-syms sid) false
+      (contains? reusable-hashes sid) (= dhash (get reusable-hashes sid))
+      (contains? tombstone-file-ids fid) false
+      :else true)))
+
+(defn retrieve-base-semantic-with-overfetch!
+  "Query the base NextPlaid index and execute one bounded over-fetch when
+  overlay staleness rejects many candidates and starves target-k."
+  [base-graph overlay semantic-client config term
+   {:keys [mode semantic-timeout-ms candidate-count]}]
+  (let [lateon (get-in config [:semantic :lateon-code])
+        target-k (long (or candidate-count (:candidate-count lateon) 50))
+        effective-timeout (long (or semantic-timeout-ms
+                                    (:query-timeout-ms lateon)
+                                    1500))
+        started (System/currentTimeMillis)
+        first-attempt (query/semantic-search-attempt
+                       semantic-client config term
+                       {:mode mode
+                        :semantic-timeout-ms effective-timeout
+                        :candidate-count target-k})]
+    (if (or (nil? overlay)
+            (= :fts-only (retrieval-mode/normalize mode))
+            (not= :ok (:status first-attempt))
+            (empty? (:candidates first-attempt)))
+      first-attempt
+      (let [raw (:candidates first-attempt)
+            delta (overlay-semantic/semantic-delta base-graph overlay config)
+            tombstone-file-ids (:tombstone-file-ids overlay)
+            reusable (:reusable-base-hashes delta)
+            stale (:stale-base-symbol-ids delta)
+            surviving-count (count (filter #(surviving-base-candidate?
+                                             tombstone-file-ids reusable stale %)
+                                           raw))
+            rejected-count (- (count raw) surviving-count)
+            remaining-ms (- effective-timeout (- (System/currentTimeMillis) started))]
+        (if (and (pos? rejected-count)
+                 (< surviving-count target-k)
+                 (>= (count raw) target-k)
+                 (>= remaining-ms 150))
+          (let [overfetch-k (min 200 (+ target-k (* 2 rejected-count)))
+                second-attempt (query/semantic-search-attempt
+                                semantic-client config term
+                                {:mode mode
+                                 :semantic-timeout-ms remaining-ms
+                                 :candidate-count overfetch-k})]
+            (if (and (= :ok (:status second-attempt))
+                     (seq (:candidates second-attempt)))
+              (assoc second-attempt
+                     :latency-ms (+ (long (:latency-ms first-attempt 0))
+                                    (long (:latency-ms second-attempt 0)))
+                     :overfetched? true
+                     :overfetch-candidate-count overfetch-k)
+              first-attempt))
+          first-attempt)))))
+
+(defn- fuse-merged-search
+  [base-graph overlay config term semantic-attempt overlay-candidates
+   {:keys [mode source-preference intent-rerank? seed-mode max-seeds
+           intent-advisory candidate-reranker]}]
+  (let [merged-graph (merged-view/wrap-graph base-graph overlay)
+        db (store/database merged-graph)
+        mode (retrieval-mode/normalize (or mode (:mode semantic-attempt) retrieval-mode/default))
+        source-preference (source-role/normalize-preference (or source-preference :none))
+        plan (intent/analyze
+              term {:seed-mode (if intent-rerank?
+                                 (or seed-mode (get-in config [:context :intent-seed-mode]))
+                                 :single)
+                    :max-seeds (or max-seeds (get-in config [:context :intent-max-seeds]))
+                    :default-max-seeds (get-in config [:context :intent-max-seeds])
+                    :default-candidate-count (get-in config [:semantic :lateon-code :candidate-count])
+                    :semantic-candidate-count (get-in config [:semantic :lateon-code :candidate-count])
+                    :multi-candidate-count (get-in config [:context :intent-candidate-count])})
+        candidate-limit (or (:candidate-count plan)
+                            (get-in config [:semantic :lateon-code :candidate-count])
+                            50)
+        lexical-sym (symbols base-graph overlay term candidate-limit)
+        lexical-agg (when intent-rerank?
+                      (let [ov-agg (overlay-aggregate-symbols overlay term candidate-limit)
+                            tombstones (:tombstone-file-ids overlay)
+                            ov-ids (set (keys (:symbols-by-id overlay)))
+                            base-agg (->> (query/aggregate-symbols base-graph term candidate-limit)
+                                          (remove #(or (contains? tombstones (:file-id %))
+                                                       (contains? ov-ids (:id %)))))]
+                        (concat ov-agg base-agg)))
+        lexical-results (->> (concat lexical-sym lexical-agg)
+                             (reduce (fn [{:keys [seen results]} c]
+                                       (if (contains? seen (:id c))
+                                         {:seen seen :results results}
+                                         {:seen (conj seen (:id c)) :results (conj results c)}))
+                                     {:seen #{} :results []})
+                             :results
+                             (take candidate-limit)
+                             vec)
+        response
+        (if (= :fts-only mode)
+          (hybrid/fts-explain lexical-results)
+          (let [lateon (get-in config [:semantic :lateon-code])
+                delta (overlay-semantic/semantic-delta base-graph overlay config)
+                ov-map? (map? overlay-candidates)
+                ov-cands (vec (if ov-map? (:candidates overlay-candidates) overlay-candidates))
+                tombstone-file-ids (:tombstone-file-ids overlay)
+                reusable (:reusable-base-hashes delta)
+                stale-syms (:stale-base-symbol-ids delta)
+                raw-base (:candidates semantic-attempt)
+                surviving-base (filter #(surviving-base-candidate?
+                                         tombstone-file-ids reusable stale-syms %)
+                                       raw-base)
+                ;; Keep fresh base candidates validated against base DB and merge with overlay candidates
+                base-ids (mapv #(get-in % [:metadata :llm_symbol_id]) surviving-base)
+                base-db (store/database base-graph)
+                base-syms (graph-read/symbols-by-ids base-db base-ids)
+                op-state (assoc (graph-read/semantic-candidate-state
+                                 base-db reconcile/provider base-ids)
+                                :graph-revision (document/graph-revision base-db)
+                                :watermark-revision (:semantic.watermark/graph-revision
+                                                     (state/watermark base-graph reconcile/provider)))
+                current-pred @(ns-resolve 'llm-context.semantic.hybrid 'current-candidate?)
+                collapse-fn @(ns-resolve 'llm-context.semantic.hybrid 'collapse-chunks)
+                fresh-base (vec (filter #(current-pred lateon base-syms op-state %) surviving-base))
+                all-semantic (->> (concat fresh-base ov-cands)
+                                  collapse-fn)
+                semantic-ids (mapv #(get-in % [:metadata :llm_symbol_id]) all-semantic)
+                lexical-ids (if (= :lateon-only mode) [] (vec (keep :id lexical-results)))
+                all-ids (distinct (concat lexical-ids semantic-ids))
+                all-syms (graph-read/symbols-by-ids db all-ids)
+                lexical-set (set lexical-ids)
+                semantic-set (set semantic-ids)
+                lexical-scores (into {} (map-indexed (fn [i id] [id (/ 1.0 (+ 60.0 (inc i)))]) lexical-ids))
+                semantic-scores (into {} (map-indexed (fn [i id] [id (/ 1.0 (+ 60.0 (inc i)))]) semantic-ids))
+                results (->> all-ids
+                             (keep (fn [id]
+                                     (when-let [sym (get all-syms id)]
+                                       (let [exact? (or (= term id)
+                                                        (= term (:name sym))
+                                                        (= term (:qualified-name sym)))]
+                                         (assoc sym
+                                                :matched-by (cond-> #{}
+                                                              (contains? lexical-set id) (conj :fts)
+                                                              (contains? semantic-set id) (conj :lateon))
+                                                :score (+ (get lexical-scores id 0.0)
+                                                          (get semantic-scores id 0.0))
+                                                ::exact? exact?)))))
+                             (sort-by (juxt #(if (::exact? %) 0 1)
+                                            (comp - :score)
+                                            :qualified-name))
+                             (mapv #(dissoc % ::exact?)))
+                raw-count (+ (count raw-base) (count ov-cands))
+                accepted-count (count all-semantic)
+                rejected-count (max 0 (- (count raw-base) (count fresh-base)))
+                sem-status (cond
+                             (and (seq ov-cands)
+                                  (contains? #{:unavailable :no-matches} (:status semantic-attempt)))
+                             :ok
+
+                             (and (= :ok (:status semantic-attempt)) (zero? raw-count))
+                             :no-matches
+
+                             :else
+                             (:status semantic-attempt))]
+            {:results results
+             :retrieval (cond-> {:mode mode
+                                 :status sem-status
+                                 :latency-ms (:latency-ms semantic-attempt 0)
+                                 :requested-timeout-ms (:requested-timeout-ms semantic-attempt)
+                                 :effective-timeout-ms (:effective-timeout-ms semantic-attempt)
+                                 :fallback? (and (= :hybrid mode) (not= :ok sem-status))
+                                 :raw-candidate-count raw-count
+                                 :accepted-fresh-candidate-count accepted-count
+                                 :rejected-stale-candidate-count rejected-count
+                                 :overlay-semantic-freshness (if ov-map?
+                                                               (or (:overlay-semantic-freshness overlay-candidates) :complete)
+                                                               :complete)
+                                 :overlay-reused-base-symbols (:reused-count delta)
+                                 :overlay-delta-chunks (:delta-chunk-count delta)
+                                 :overlay-encoded-chunks (if ov-map?
+                                                           (or (:delta-chunks-encoded overlay-candidates) (count ov-cands))
+                                                           (count ov-cands))}
+                          (:overfetched? semantic-attempt)
+                          (assoc :base-overfetched? true
+                                 :base-overfetch-candidate-count (:overfetch-candidate-count semantic-attempt))
+                          (:error semantic-attempt)
+                          (assoc :error (:error semantic-attempt)))}))
+        agg-ev (graph-read/aggregates-for-symbols db (mapv :id (:results response)))
+        response (update response :results
+                         (fn [rs]
+                           (mapv (fn [c]
+                                   (if-let [aggs (seq (get agg-ev (:id c)))]
+                                     (assoc c :aggregates (vec aggs)
+                                            :retrieval-classes (conj (set (:retrieval-classes c)) :aggregate))
+                                     c))
+                                 rs)))
+        preferred (source-role/prefer (:results response) term source-preference
+                                      (get-in config [:context :source-role-overrides]))
+        {:keys [requested resolved reason]} (:resolution preferred)
+        reranked (if intent-rerank?
+                   (learned-reranker/safely-rerank candidate-reranker term (:results preferred))
+                   {:results (:results preferred) :provider :none :status :not-requested
+                    :candidate-count 0 :cache-hits 0 :cache-misses 0 :latency-ms 0 :reordered? false})
+        minimum-margin (get-in config [:context :query-router :minimum-margin])
+        advisory-shape (when (= :auto (:requested-seed-mode plan))
+                         (intent/confident-advisory-shape
+                          intent-advisory minimum-margin))
+        qplan (cond-> plan
+                advisory-shape (assoc :advisory-shape advisory-shape))
+        qualified (if intent-rerank?
+                    (intent/qualify term (:results reranked) qplan)
+                    {:results (:results reranked) :provider :none :status :not-requested :reordered? false})
+        resolved-plan (if intent-rerank?
+                        (intent/resolve-plan
+                         plan (:results qualified)
+                         {:advisory (or intent-advisory {:provider :none :status :not-requested})
+                          :minimum-advisory-margin minimum-margin
+                          :exact-relationship-count (exact-relationship-count-merged merged-graph (:results qualified))})
+                        plan)]
+    (assoc response
+           :results (:results qualified)
+           :retrieval (assoc (:retrieval response)
+                             :requested-source-preference requested
+                             :resolved-source-preference resolved
+                             :source-preference-reason reason
+                             :source-role-counts (:role-counts preferred)
+                             :source-preference-reordered? (:reordered? preferred)
+                             :query-plan (dissoc resolved-plan :query-terms)
+                             :reranker (select-keys reranked [:provider :status :reason :detail :model
+                                                              :model-revision :mode :candidate-count
+                                                              :cache-hits :cache-misses :latency-ms
+                                                              :would-reorder? :reordered?])
+                             :structural-qualification {:provider (:provider qualified)
+                                                        :status (:status qualified)
+                                                        :reordered? false}))))
+
+(defn search-explain
+  ([base-graph overlay semantic-client config term opts]
+   (search-explain base-graph overlay semantic-client config term opts nil))
+  ([base-graph overlay semantic-client config term opts overlay-semantic-candidates]
+   (if-not overlay
+     (query/search-explain base-graph semantic-client config term opts)
+     (let [mode (retrieval-mode/normalize (or (:mode opts) retrieval-mode/default))
+           attempt (query/semantic-search-attempt
+                    semantic-client config term
+                    {:mode mode :semantic-timeout-ms (:semantic-timeout-ms opts)
+                     :candidate-count (:candidate-count opts)})]
+       (fuse-merged-search base-graph overlay config term attempt
+                           (or overlay-semantic-candidates [])
+                           opts)))))
+
+(defn search-explain-with-attempt
+  [base-graph overlay config term semantic-attempt overlay-candidates opts]
+  (if-not overlay
+    (query/search-explain-with-attempt base-graph config term semantic-attempt opts)
+    (fuse-merged-search base-graph overlay config term semantic-attempt
+                        (or overlay-candidates []) opts)))
+
+(defn stats [base-graph overlay]
+  (query/stats (merged-view/wrap-graph base-graph overlay)))
+
+(defn entry-points [base-graph overlay]
+  (query/entry-points (merged-view/wrap-graph base-graph overlay)))
+
+(defn transitive-callees [base-graph overlay source opts]
+  (query/transitive-callees (merged-view/wrap-graph base-graph overlay) source opts))
+
+(defn resolve-symbol-focus [base-graph overlay focus limit]
+  (let [merged-graph (merged-view/wrap-graph base-graph overlay)
+        db (store/database merged-graph)
+        exact (graph-read/exact-symbols db focus limit)
+        matches (or (seq exact)
+                    (seq (symbols base-graph overlay focus limit)))
+        selected (mapv (fn [idx sym]
+                         {:id (:id sym)
+                          :name (:name sym)
+                          :qualified-name (:qualified-name sym)
+                          :rank (inc idx)
+                          :matched-by (if (seq exact) #{:exact} #{:fts})})
+                       (range)
+                       (or (seq exact) (seq matches)))]
+    (when-not (seq selected)
+      (throw (ex-info (str "No symbol matches context focus: " focus)
+                      {:exit-code 2 :focus focus
+                       :suggestions (symbol-suggestions base-graph overlay focus)})))
+    {:mode :symbol
+     :strategy (if (seq exact) :exact :lexical)
+     :selected selected
+     :alternatives []}))
+
+(defn build-context
+  [base-graph overlay options resolution-fn]
+  (let [merged-graph (merged-view/wrap-graph base-graph overlay)
+        resolution (resolution-fn merged-graph)]
+    (context/build-from-seeds merged-graph options resolution)))
+
+(defn- export-entities-merged [base-graph overlay]
+  (if-not overlay
+    (export/entities base-graph)
+    (let [tombstone-file-ids (:tombstone-file-ids overlay)
+          tombstone-sym-ids (:tombstone-symbol-ids overlay)
+          removed-sym-ids (:removed-symbol-ids overlay)
+          suppressed-refs (:suppressed-reference-ids overlay)
+          base-entities (export/entities base-graph)
+          surviving-base
+          (remove (fn [e]
+                    (case (:entity/type e)
+                      :entity.type/file (contains? tombstone-file-ids (:file/id e))
+                      :entity.type/symbol (contains? tombstone-sym-ids (:symbol/id e))
+                      :entity.type/edge (or (contains? tombstone-sym-ids (:edge/from e))
+                                            (contains? removed-sym-ids (:edge/to e)))
+                      :entity.type/effect (contains? tombstone-sym-ids (:effect/symbol e))
+                      :entity.type/reference (or (contains? tombstone-sym-ids (:reference/symbol e))
+                                                 (contains? suppressed-refs (:reference/id e)))
+                      false))
+                  base-entities)
+          ov-exportable
+          (->> (concat (vals (:files-by-path overlay)) (:entities overlay))
+               (filter #(contains? #{:entity.type/file :entity.type/symbol
+                                     :entity.type/edge :entity.type/effect}
+                                   (:entity/type %)))
+               (map #(select-keys % [:entity/type :file/id :file/path :file/language
+                                     :file/content-hash :file/size :file/modified-at
+                                     :symbol/id :symbol/name :symbol/qualified-name
+                                     :symbol/kind :symbol/signature :symbol/doc :symbol/file
+                                     :edge/id :edge/kind :edge/target-text :edge/resolution
+                                     :edge/confidence :edge/from :edge/to
+                                     :effect/id :effect/kind :effect/detail :effect/confidence
+                                     :effect/symbol
+                                     :source/start-line :source/start-column
+                                     :source/end-line :source/end-column :source/snippet])))]
+      (->> (concat surviving-base ov-exportable)
+           (sort-by (juxt :entity/type #(or (:file/id %) (:symbol/id %)
+                                           (:edge/id %) (:effect/id %))))
+           vec))))
+
+(defn export-render [base-graph overlay format]
+  (if-not overlay
+    (export/render base-graph format)
+    (case format
+      :edn (with-out-str (pprint/pprint {:schema/version export/schema-version
+                                         :entities (export-entities-merged base-graph overlay)}))
+      :json (json/write-str (export/json-ready {:schema/version export/schema-version
+                                                :entities (export-entities-merged base-graph overlay)}))
+      :jsonl (str (str/join "\n" (map #(json/write-str (export/json-ready %))
+                                      (export-entities-merged base-graph overlay))) "\n")
+      :markdown (export/summary-markdown (merged-view/wrap-graph base-graph overlay))
+      (throw (ex-info (str "Unsupported export format: " (name format))
+                      {:exit-code 2 :format format})))))

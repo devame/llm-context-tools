@@ -1,0 +1,443 @@
+(ns llm-context.global.git
+  "Offline Git metadata, canonical repo-id resolution, base selection, and delta computation."
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
+            [llm-context.analysis.full :as full]
+            [llm-context.global.paths :as paths]
+            [llm-context.model.ids :as ids]
+            [llm-context.parser.provider :as parser]
+            [llm-context.project :as project])
+  (:import [java.io ByteArrayOutputStream InputStream]
+           [java.net URI]
+           [java.nio.charset StandardCharsets]
+           [java.nio.file Files LinkOption Path Paths]
+           [java.security MessageDigest]
+           [java.util.concurrent TimeUnit]
+           [java.util.zip ZipEntry ZipInputStream]))
+
+(def ^:private git-timeout-seconds 30)
+
+(defn run-git-bytes
+  "Run an offline git command in workspace-root, capturing stdout bytes."
+  [workspace-root args]
+  (let [root-str (str (paths/canonical-path workspace-root))
+        command (into ["git" "-C" root-str] args)
+        builder (doto (ProcessBuilder. ^java.util.List command)
+                  (.redirectErrorStream false))
+        _ (.put (.environment builder) "GIT_TERMINAL_PROMPT" "0")
+        process (.start builder)
+        stdout-future (future (.readAllBytes (.getInputStream process)))
+        stderr-future (future (.readAllBytes (.getErrorStream process)))
+        finished? (.waitFor process git-timeout-seconds TimeUnit/SECONDS)]
+    (if-not finished?
+      (do
+        (.destroyForcibly process)
+        {:ok? false :exit -1 :stdout (byte-array 0)
+         :stderr "git command timed out"})
+      (let [exit (.exitValue process)]
+        {:ok? (zero? exit)
+         :exit exit
+         :stdout @stdout-future
+         :stderr (String. ^bytes @stderr-future StandardCharsets/UTF_8)}))))
+
+(defn run-git
+  [workspace-root args]
+  (let [result (run-git-bytes workspace-root args)]
+    (update result :stdout #(String. ^bytes % StandardCharsets/UTF_8))))
+
+(defn git-repo? [workspace-root]
+  (let [result (run-git workspace-root ["rev-parse" "--is-inside-work-tree"])]
+    (and (:ok? result) (= "true" (str/trim (:stdout result))))))
+
+(defn head-sha [workspace-root]
+  (let [result (run-git workspace-root ["rev-parse" "--verify" "--quiet" "HEAD^{commit}"])]
+    (when (:ok? result)
+      (let [sha (str/trim (:stdout result))]
+        (when (re-matches #"[0-9a-fA-F]{40,64}" sha)
+          (str/lower-case sha))))))
+
+(defn commit-exists? [workspace-root sha]
+  (when (and (string? sha) (not= "working-tree" sha))
+    (:ok? (run-git workspace-root ["cat-file" "-e" (str sha "^{commit}")]))))
+
+(defn ancestor? [workspace-root ancestor descendant]
+  (and (commit-exists? workspace-root ancestor)
+       (commit-exists? workspace-root descendant)
+       (:ok? (run-git workspace-root ["merge-base" "--is-ancestor" ancestor descendant]))))
+
+(defn- strip-trailing-git [path]
+  (-> path
+      (str/replace #"/+$" "")
+      (str/replace #"\.git$" "")
+      (str/replace #"/+$" "")))
+
+(defn normalize-remote-url
+  "Normalize SSH, SCP, HTTPS, and local git remote URLs into a canonical string."
+  [url]
+  (when-let [raw (some-> url str/trim)]
+    (when (seq raw)
+      (cond
+        (or (str/starts-with? raw "file://")
+            (str/starts-with? raw "/")
+            (re-matches #"^[A-Za-z]:[/\\].*" raw))
+        (let [path-str (if (str/starts-with? raw "file://")
+                         (try (.getPath (URI/create raw))
+                              (catch Throwable _ (subs raw 7)))
+                         raw)
+              resolved (str (paths/canonical-path path-str))]
+          (strip-trailing-git (str/replace resolved "\\" "/")))
+
+        (re-find #"^[A-Za-z][A-Za-z0-9+.-]*://" raw)
+        (let [uri (URI/create raw)
+              host (some-> (.getHost uri) str/lower-case)
+              port (.getPort uri)
+              scheme (some-> (.getScheme uri) str/lower-case)
+              host-part (if (and (pos? port)
+                                 (not (and (= "ssh" scheme) (= 22 port)))
+                                 (not (and (= "https" scheme) (= 443 port)))
+                                 (not (and (= "http" scheme) (= 80 port))))
+                          (str host ":" port)
+                          host)
+              path (-> (or (.getPath uri) "")
+                       (str/replace #"^/+" "")
+                       strip-trailing-git
+                       str/lower-case)]
+          (if (seq path)
+            (str host-part "/" path)
+            host-part))
+
+        (re-matches #"^(?:[^@:/]+@)?([^:/]+):(.+)$" raw)
+        (let [[_ host path] (re-matches #"^(?:[^@:/]+@)?([^:/]+):(.+)$" raw)
+              clean-path (-> path
+                             (str/replace #"^/+" "")
+                             strip-trailing-git
+                             str/lower-case)]
+          (str (str/lower-case host) "/" clean-path))
+
+        :else
+        (-> raw strip-trailing-git str/lower-case)))))
+
+(defn- primary-remote [workspace-root]
+  (let [origin (run-git workspace-root ["remote" "get-url" "origin"])]
+    (if (and (:ok? origin) (not (str/blank? (:stdout origin))))
+      {:name "origin" :url (str/trim (:stdout origin))}
+      (let [remotes (run-git workspace-root ["remote"])]
+        (when (:ok? remotes)
+          (when-let [first-remote (->> (str/split-lines (:stdout remotes))
+                                       (remove str/blank?)
+                                       sort
+                                       first)]
+            (let [res (run-git workspace-root ["remote" "get-url" first-remote])]
+              (when (and (:ok? res) (not (str/blank? (:stdout res))))
+                {:name first-remote :url (str/trim (:stdout res))}))))))))
+
+(defn- first-root-commit [workspace-root]
+  (let [res (run-git workspace-root ["rev-list" "--max-parents=0" "HEAD"])]
+    (when (:ok? res)
+      (->> (str/split-lines (:stdout res))
+           (remove str/blank?)
+           sort
+           first))))
+
+(defn resolve-repo-id
+  "Resolve canonical repo-id in order: explicit override, normalized remote URL,
+  root commit SHA, or canonical directory realpath."
+  [workspace-root explicit-override]
+  (let [override (when (and (string? explicit-override)
+                            (not (str/blank? explicit-override)))
+                   (str/trim explicit-override))]
+    (if override
+      (do
+        (when-not (re-matches #"[A-Za-z0-9._-]+" override)
+          (throw (ex-info (str "Invalid repo-id: " override)
+                          {:exit-code 2 :repo-id override})))
+        {:repo-id override :source :explicit :canonical-name override})
+      (if-let [{:keys [name url]} (when (git-repo? workspace-root)
+                                    (primary-remote workspace-root))]
+        (let [normalized (normalize-remote-url url)]
+          {:repo-id (str "remote-" (subs (ids/sha256 normalized) 0 16))
+           :source :remote
+           :remote-name name
+           :remote-url url
+           :canonical-name normalized})
+        (if-let [root-sha (when (git-repo? workspace-root)
+                            (first-root-commit workspace-root))]
+          {:repo-id (str "root-" root-sha)
+           :source :root-commit
+           :canonical-name root-sha}
+          (let [real (str (paths/canonical-path workspace-root))]
+            {:repo-id (str "dir-" (subs (ids/sha256 real) 0 16))
+             :source :directory
+             :canonical-name real}))))))
+
+(defn- resolve-commit-ref [workspace-root ref]
+  (let [res (run-git workspace-root ["rev-parse" "--verify" "--quiet" (str ref "^{commit}")])]
+    (when (:ok? res)
+      {:ref ref :sha (str/lower-case (str/trim (:stdout res)))})))
+
+(defn resolve-default-ref
+  "Resolve the default branch reference offline for base-ref (:auto or ref string)."
+  [workspace-root base-ref]
+  (when (and (git-repo? workspace-root) (head-sha workspace-root))
+    (if (or (nil? base-ref) (= :auto base-ref))
+      (let [sym (run-git workspace-root ["symbolic-ref" "-q" "refs/remotes/origin/HEAD"])
+            sym-ref (when (:ok? sym)
+                      (str/replace (str/trim (:stdout sym)) #"^refs/remotes/" ""))
+            candidates (cond-> []
+                         (and sym-ref (not (str/blank? sym-ref))) (conj sym-ref)
+                         true (into ["origin/main" "origin/master" "main" "master" "HEAD"]))]
+        (some #(resolve-commit-ref workspace-root %) candidates))
+      (or (resolve-commit-ref workspace-root base-ref)
+          (resolve-commit-ref workspace-root "HEAD")))))
+
+(defn resolve-target-base-sha
+  "Return the target merge-base SHA for base snapshots, or 'working-tree' for non-git."
+  [workspace-root base-ref]
+  (if-let [head (when (git-repo? workspace-root) (head-sha workspace-root))]
+    (if-let [{:keys [sha]} (resolve-default-ref workspace-root base-ref)]
+      (let [mb (run-git workspace-root ["merge-base" "HEAD" sha])]
+        (if (:ok? mb)
+          (str/lower-case (str/trim (:stdout mb)))
+          head))
+      head)
+    "working-tree"))
+
+(defn- split-nul [value]
+  (if (str/blank? value)
+    []
+    (vec (remove str/blank? (str/split value #"\u0000")))))
+
+(defn- excluded? [relative-path excluded]
+  (some (fn [prefix]
+          (let [prefix (str/replace prefix #"[/\\]+$" "")]
+            (or (= relative-path prefix)
+                (str/starts-with? relative-path (str prefix "/"))
+                (and (not (str/includes? prefix "/"))
+                     (contains? (set (str/split relative-path #"/")) prefix)))))
+        excluded))
+
+(defn- in-includes? [relative includes]
+  (some (fn [include]
+          (let [prefix (-> include
+                           (str/replace #"^\./" "")
+                           (str/replace #"[/\\]+$" ""))]
+            (or (contains? #{"" "."} prefix)
+                (= relative prefix)
+                (str/starts-with? relative (str prefix "/")))))
+        includes))
+
+(defn supported-project-path? [relative config]
+  (let [includes (get-in config [:analysis :include] ["."])
+        excludes (set (get-in config [:analysis :exclude] []))
+        language (parser/language-for-path relative)]
+    (and language
+         (contains? full/supported-languages language)
+         (in-includes? relative includes)
+         (not (excluded? relative excludes)))))
+
+(defn changed-file-count
+  "Count supported changed+untracked files against base-sha, or Long/MAX_VALUE if unreachable."
+  [workspace-root base-sha config]
+  (cond
+    (= "working-tree" base-sha) 0
+    (not (commit-exists? workspace-root base-sha)) Long/MAX_VALUE
+    :else
+    (let [diff-res (run-git workspace-root ["diff" "--name-only" "-z" "--no-renames" "--relative" base-sha])
+          untracked-res (run-git workspace-root ["ls-files" "--others" "--exclude-standard" "-z"])]
+      (if-not (and (:ok? diff-res) (:ok? untracked-res))
+        Long/MAX_VALUE
+        (let [paths (->> (concat (split-nul (:stdout diff-res))
+                                 (split-nul (:stdout untracked-res)))
+                         distinct
+                         (filter #(supported-project-path? % config)))]
+          (count paths))))))
+
+(defn- best-base-candidate [workspace-root shas match-kind max-files config]
+  (->> shas
+       (map (fn [sha]
+              {:base-sha sha
+               :match match-kind
+               :changed-count (changed-file-count workspace-root sha config)}))
+       (filter #(<= (:changed-count %) max-files))
+       (sort-by (juxt :changed-count :base-sha))
+       first))
+
+(defn select-best-base
+  "Select the best existing indexed base SHA for workspace-root:
+  1. exact match with HEAD
+  2. nearest indexed ancestor within overlay-max-files minimizing changed files
+  3. nearest reachable base within overlay-max-files"
+  [workspace-root indexed-shas config]
+  (let [shas (vec (distinct indexed-shas))]
+    (if-not (git-repo? workspace-root)
+      (when (some #{"working-tree"} shas)
+        {:base-sha "working-tree" :match :exact :changed-count 0})
+      (when-let [head (head-sha workspace-root)]
+        (let [shas (remove #{"working-tree"} shas)
+              max-files (get-in config [:global :overlay-max-files] 200)]
+          (if (some #{head} shas)
+            {:base-sha head :match :exact
+             :changed-count (changed-file-count workspace-root head config)}
+            (or (best-base-candidate workspace-root
+                                     (filter #(ancestor? workspace-root % head) shas)
+                                     :ancestor max-files config)
+                (best-base-candidate workspace-root
+                                     (filter #(commit-exists? workspace-root %) shas)
+                                     :reachable max-files config))))))))
+
+(defn- parse-name-status-z [stdout]
+  (let [tokens (str/split (or stdout "") #"\u0000")]
+    (loop [idx 0 acc []]
+      (if (>= idx (count tokens))
+        acc
+        (let [status (nth tokens idx)]
+          (if (str/blank? status)
+            (recur (inc idx) acc)
+            (if (or (str/starts-with? status "R")
+                    (str/starts-with? status "C"))
+              (let [old-path (nth tokens (inc idx) nil)
+                    new-path (nth tokens (+ idx 2) nil)]
+                (recur (+ idx 3)
+                       (cond-> acc
+                         old-path (conj [:deleted old-path])
+                         new-path (conj [:added new-path]))))
+              (let [path (nth tokens (inc idx) nil)]
+                (recur (+ idx 2)
+                       (if path
+                         (conj acc [(cond
+                                      (= "D" status) :deleted
+                                      (= "A" status) :added
+                                      :else :modified)
+                                    path])
+                         acc))))))))))
+
+(defn- file-sha256 [^Path path]
+  (let [digest (MessageDigest/getInstance "SHA-256")
+        bytes (Files/readAllBytes path)
+        hash (.digest digest bytes)]
+    (let [sb (StringBuilder. (* 2 (alength hash)))]
+      (dotimes [i (alength hash)]
+        (.append sb (format "%02x" (bit-and 0xff (aget hash i)))))
+      (str sb))))
+
+(defn workspace-delta
+  "Compute workspace changes relative to base-sha, filtered to supported analyzable files."
+  [workspace-root base-sha config]
+  (let [^Path root (paths/canonical-path workspace-root)
+        max-bytes (get-in config [:analysis :max-file-bytes] 1048576)]
+    (if (or (= "working-tree" base-sha) (not (git-repo? root)))
+      {:base-sha "working-tree"
+       :head-sha nil
+       :added []
+       :modified []
+       :deleted []
+       :tombstone-paths #{}
+       :parse-paths []
+       :changed-count 0
+       :fingerprint (ids/sha256 "working-tree\u0000clean")}
+      (let [head (head-sha root)
+            diff-res (run-git root ["diff" "--name-status" "-z" "--no-renames" "--relative" base-sha])
+            untracked-res (run-git root ["ls-files" "--others" "--exclude-standard" "-z"])
+            _ (when-not (and (:ok? diff-res) (:ok? untracked-res))
+                (throw (ex-info (str "Failed to compute git delta against " base-sha ": "
+                                     (or (:stderr diff-res) (:stderr untracked-res)))
+                                {:exit-code 1 :base-sha base-sha})))
+            diff-entries (parse-name-status-z (:stdout diff-res))
+            untracked (map (fn [p] [:added p]) (split-nul (:stdout untracked-res)))
+            grouped (reduce (fn [m [kind p]]
+                              (if-not (supported-project-path? p config)
+                                m
+                                (let [full (.normalize (.resolve root ^String p))]
+                                  (if (or (= kind :deleted)
+                                          (not (Files/isRegularFile full (make-array LinkOption 0))))
+                                    (-> m
+                                        (update :deleted conj p)
+                                        (update :added disj p)
+                                        (update :modified disj p))
+                                    (if (> (Files/size full) max-bytes)
+                                      m
+                                      (update m kind conj p))))))
+                            {:added #{} :modified #{} :deleted #{}}
+                            (concat diff-entries untracked))
+            added (vec (sort (:added grouped)))
+            modified (vec (sort (set/difference (:modified grouped) (:added grouped))))
+            deleted (vec (sort (:deleted grouped)))
+            parse-paths (vec (sort (concat added modified)))
+            tombstone-paths (set (concat deleted parse-paths))
+            changed-count (+ (count deleted) (count parse-paths))
+            fingerprint
+            (if (zero? changed-count)
+              (ids/sha256 (str base-sha "\u0000" (or head "") "\u0000clean"))
+              (let [file-hashes (mapv (fn [rel]
+                                        [rel (file-sha256 (.resolve root ^String rel))])
+                                      parse-paths)]
+                (ids/sha256 (pr-str [base-sha head deleted file-hashes]))))]
+        {:base-sha base-sha
+         :head-sha head
+         :added added
+         :modified modified
+         :deleted deleted
+         :tombstone-paths tombstone-paths
+         :parse-paths parse-paths
+         :changed-count changed-count
+         :fingerprint fingerprint}))))
+
+(defn extract-tree-to-temp!
+  "Extract the git tree at sha into a temporary directory via git archive --format=zip.
+  Returns the temporary Path. Caller is responsible for deleting it."
+  [workspace-root sha]
+  (let [root-str (str (paths/canonical-path workspace-root))
+        temp-dir (Files/createTempDirectory
+                  "llm-context-base-tree-"
+                  (make-array java.nio.file.attribute.FileAttribute 0))
+        builder (doto (ProcessBuilder. ^java.util.List
+                                       ["git" "-C" root-str "archive" "--format=zip" (str sha)])
+                  (.redirectErrorStream false))
+        _ (.put (.environment builder) "GIT_TERMINAL_PROMPT" "0")
+        process (.start builder)
+        stderr-future (future (String. (.readAllBytes (.getErrorStream process))
+                                       StandardCharsets/UTF_8))]
+    (try
+      (with-open [zis (ZipInputStream. (.getInputStream process))]
+        (let [buf (byte-array 8192)]
+          (loop []
+            (when-let [^ZipEntry entry (.getNextEntry zis)]
+              (let [name (.getName entry)
+                    target (.normalize (.resolve temp-dir name))]
+                (when-not (.startsWith target temp-dir)
+                  (throw (ex-info "Unsafe archive entry escapes temp root" {:entry name})))
+                (if (.isDirectory entry)
+                  (Files/createDirectories target (make-array java.nio.file.attribute.FileAttribute 0))
+                  (do
+                    (when-let [parent (.getParent target)]
+                      (Files/createDirectories parent (make-array java.nio.file.attribute.FileAttribute 0)))
+                    (with-open [os (Files/newOutputStream target (make-array java.nio.file.OpenOption 0))]
+                      (loop []
+                        (let [n (.read zis buf)]
+                          (when (pos? n)
+                            (.write os buf 0 n)
+                            (recur))))))))
+              (.closeEntry zis)
+              (recur)))))
+      (let [finished? (.waitFor process git-timeout-seconds TimeUnit/SECONDS)
+            exit (when finished? (.exitValue process))
+            err @stderr-future]
+        (when-not (and finished? (zero? exit))
+          (throw (ex-info (str "git archive failed for " sha ": " err)
+                          {:exit-code 1 :sha sha}))))
+      temp-dir
+      (catch Throwable error
+        (.destroyForcibly process)
+        (try
+          (with-open [entries (Files/walk temp-dir (make-array java.nio.file.FileVisitOption 0))]
+            (doseq [^Path p (sort-by #(.getNameCount ^Path %) > (iterator-seq (.iterator entries)))]
+              (Files/deleteIfExists p)))
+          (catch Throwable _))
+        (throw error)))))
+
+(defn show-file-bytes
+  "Read raw file bytes at a git commit via git show."
+  [workspace-root sha relative-path]
+  (when (and (string? sha) (not= "working-tree" sha))
+    (let [{:keys [ok? stdout]} (run-git-bytes workspace-root ["show" (str sha ":" relative-path)])]
+      (when ok? stdout))))

@@ -1,10 +1,14 @@
 (ns llm-context.runtime.doctor-test
   (:require [clojure.test :refer [deftest is]]
             [llm-context.config :as config]
+            [llm-context.global.paths :as global-paths]
             [llm-context.project :as project]
             [llm-context.runtime.doctor :as doctor]
             [llm-context.service.client :as service-client])
-  (:import [java.nio.file Files]))
+  (:import [java.nio.file Files LinkOption]))
+
+(defn- local-defaults []
+  (assoc-in (config/defaults) [:service :mode] :local))
 
 (deftest java-version-parsing
   (is (= 8 (doctor/java-feature "1.8.0_402")))
@@ -29,7 +33,7 @@
 (deftest embedded-store-check-is-live
   (let [root (Files/createTempDirectory "llm-context-doctor-"
                                         (make-array java.nio.file.attribute.FileAttribute 0))
-        checks (doctor/check (project/context (str root)) (config/defaults))]
+        checks (doctor/check (project/context (str root)) (local-defaults))]
     (is (:ok? (first (filter #(= :datalevin (:check %)) checks))))
     (is (= #{:cuda-host :project-service}
            (->> checks
@@ -55,7 +59,7 @@
                                 :worker-detail "fixture decoding failed"}}})]
       (let [service-check
             (first (filter #(= :project-service (:check %))
-                           (doctor/check project (config/defaults))))]
+                           (doctor/check project (local-defaults))))]
         (is (false? (:ok? service-check)))
         (is (re-find #"runtime ready; worker failed: fixture decoding failed"
                      (:detail service-check)))))))
@@ -76,7 +80,7 @@
                                 :worker-status :not-running}}})]
       (let [service-check
             (first (filter #(= :project-service (:check %))
-                           (doctor/check project (config/defaults))))]
+                           (doctor/check project (local-defaults))))]
         (is (false? (:ok? service-check)))
         (is (re-find #"CUDA support not compiled"
                      (:detail service-check)))))))
@@ -98,8 +102,29 @@
                                  :action "fix NVIDIA/WSL CUDA device visibility"}}}})]
       (let [service-check
             (first (filter #(= :project-service (:check %))
-                           (doctor/check project (config/defaults))))]
+                           (doctor/check project (local-defaults))))]
         (is (:ok? service-check))
         (is (:warning? service-check))
         (is (re-find #"fix NVIDIA/WSL CUDA device visibility"
                      (:detail service-check)))))))
+
+(deftest global-mode-doctor-reports-daemon-repo-and-sidecar
+  (let [root (Files/createTempDirectory
+              "llm-context-doctor-global-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        rt (Files/createTempDirectory
+            "llm-context-doctor-rt-"
+            (make-array java.nio.file.attribute.FileAttribute 0))
+        dd (Files/createTempDirectory
+            "llm-context-doctor-dd-"
+            (make-array java.nio.file.attribute.FileAttribute 0))]
+    (with-redefs [global-paths/runtime-dir (fn [& _] rt)
+                  global-paths/data-dir (fn [& _] dd)]
+      (let [checks (doctor/check (project/context (str root)) (config/defaults))
+            by-name (into {} (map (juxt :check identity)) checks)]
+        (is (contains? by-name :global-daemon))
+        (is (contains? by-name :global-repo))
+        (is (contains? by-name :shared-sidecar))
+        (is (not (contains? by-name :datalevin)))
+        (is (not (Files/exists (.resolve root ".llm-context")
+                               (make-array LinkOption 0))))))))

@@ -209,7 +209,8 @@
                 index-path (.normalize (.resolve ^Path (:root project)
                                                  (:index-path settings)))
                 log-directory (.resolve ^Path (:state-dir project) "logs")
-                log-path (.resolve log-directory "query-router.log")
+                log-path (.resolve log-directory (or (:log-filename settings)
+                                                     "query-router.log"))
                 _ (Files/createDirectories
                    index-path (make-array java.nio.file.attribute.FileAttribute 0))
                 _ (Files/createDirectories
@@ -265,6 +266,8 @@
                       client settings reranker-settings)
                      (candidate-reranker/unavailable :disabled))
                    :owner owner
+                   :process process
+                   :pid (.pid process)
                    :endpoint endpoint :log-path log-path
                    :inference selection
                    :model (:model settings)

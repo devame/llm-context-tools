@@ -53,7 +53,37 @@
     (is (= :int8 (get-in loaded [:context :query-router :quantization])))
     (is (= 250 (get-in loaded [:context :query-router :query-timeout-ms])))
     (is (= 0.02 (get-in loaded [:context :query-router :minimum-margin])))
+    (is (= :global (get-in loaded [:service :mode])))
+    (is (nil? (get-in loaded [:service :repo-id])))
+    (is (= :auto (get-in loaded [:global :base-ref])))
+    (is (= 200 (get-in loaded [:global :overlay-max-files])))
+    (is (= 7 (get-in loaded [:global :overlay-ttl-days])))
+    (is (= 2 (get-in loaded [:global :keep-bases])))
+    (is (= 3600000 (get-in loaded [:global :gc-interval-ms])))
     (is (= [] (get-in loaded [:context :source-role-overrides])))))
+
+(deftest global-settings-are-validated
+  (let [context (temp-project)]
+    (spit (str (:config-file context))
+          (pr-str {:service {:mode :cluster
+                             :repo-id "bad/repo id"}
+                   :global {:base-ref ""
+                            :overlay-max-files 0
+                            :overlay-ttl-days 0
+                            :keep-bases -1
+                            :gc-interval-ms 0}}))
+    (let [errors (:errors
+                  (ex-data
+                   (try (config/load-config context)
+                        nil
+                        (catch clojure.lang.ExceptionInfo error error))))]
+      (is (some #(re-find #":service/:mode" %) errors))
+      (is (some #(re-find #":service/:repo-id" %) errors))
+      (is (some #(re-find #":global/:base-ref" %) errors))
+      (is (some #(re-find #":global/:overlay-max-files" %) errors))
+      (is (some #(re-find #":global/:overlay-ttl-days" %) errors))
+      (is (some #(re-find #":global/:keep-bases" %) errors))
+      (is (some #(re-find #":global/:gc-interval-ms" %) errors)))))
 
 (deftest trace-bounds-must-be-positive
   (let [context (temp-project)]
