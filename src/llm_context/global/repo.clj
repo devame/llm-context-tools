@@ -421,7 +421,9 @@
                 cfg (base-config data-dir repo-id target-sha settings)]
             (try
               (when force-rebuild?
-                (delete-tree! (paths/base-db-dir data-dir repo-id target-sha)))
+                (delete-tree! (paths/base-db-dir data-dir repo-id target-sha))
+                (delete-tree! (.resolve (paths/base-state-dir data-dir repo-id target-sha)
+                                        "analysis-staging")))
               (paths/ensure-dir-0700! (paths/base-dir data-dir repo-id target-sha))
               (paths/ensure-dir-0700! (paths/base-semantic-dir data-dir repo-id target-sha))
               (let [result (full/analyze! proj cfg progress-fn)]

@@ -179,7 +179,8 @@
                  (let [id (:id symbol)
                        exact? (or (contains? exact-ids id)
                                   (lexical/exact-identifier-match? term symbol))
-                       lit? (lexical/exact-literal-match? term symbol)
+                       lit-count (lexical/exact-literal-match-count term symbol)
+                       lit? (pos? lit-count)
                        norm-sub? (and single-token?
                                       (not exact?)
                                       (or (str/includes?
@@ -195,7 +196,8 @@
                                          (Double/isFinite (double raw-fts)))
                                   (/ (double raw-fts) max-fts)
                                   0.0)
-                       blended (+ (* 0.65 wcov) (* 0.35 norm-fts))
+                       lit-bonus (* 0.05 (min 3 (max 0 (dec lit-count))))
+                       blended (+ (* 0.65 wcov) (* 0.35 norm-fts) lit-bonus)
                        score (if (or exact? lit?)
                                blended
                                (hybrid/container-damping term false symbol blended))]

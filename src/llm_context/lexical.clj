@@ -141,28 +141,43 @@
              (= norm (normalize-identifier (:name symbol)))
              (= norm (normalize-identifier (:qualified-name symbol)))))))
 
+(defn- literal-spellings [s]
+  (let [lower (str/lower-case (str/trim (or s "")))]
+    (when-not (str/blank? lower)
+      (let [bare (str/replace lower #"^:+" "")
+            norm (str/replace bare "_" "-")]
+        (into #{} (remove str/blank?) [lower bare norm])))))
+
+(defn exact-literal-match-count
+  "Count distinct indexed body literals on `symbol` matching the query or any
+  whitespace token in it (case- and :/_/-/normalized)."
+  [term symbol]
+  (let [lits (literal-tokens symbol)
+        trimmed (str/trim (or term ""))]
+    (if (or (empty? lits) (str/blank? trimmed))
+      0
+      (let [tokens (into []
+                         (comp (map #(str/replace % #"^[\"'`(\[]+|[\"'`),\]]+$" ""))
+                               (remove str/blank?))
+                         (str/split trimmed #"\s+"))
+            query-spellings (into #{}
+                                  (mapcat literal-spellings)
+                                  (if (str/includes? trimmed " ")
+                                    (cons trimmed tokens)
+                                    tokens))]
+        (if (empty? query-spellings)
+          0
+          (long
+           (count
+            (filter (fn [l]
+                      (some query-spellings (literal-spellings l)))
+                    lits))))))))
+
 (defn exact-literal-match?
   "True when the query or any whitespace token in it matches one of the
   symbol's indexed body literals (case-insensitively)."
   [term symbol]
-  (let [lits (literal-tokens symbol)]
-    (when (seq lits)
-      (let [lit-set (into #{}
-                          (mapcat (fn [l]
-                                    (let [lower (str/lower-case l)]
-                                      (if (str/starts-with? lower ":")
-                                        [lower (str/replace lower #"^:+" "")]
-                                        [lower]))))
-                          lits)
-            trimmed (str/trim (or term ""))
-            tokens (into #{}
-                         (comp (map #(str/replace % #"^[\"'`(\[]+|[\"'`),\]]+$" ""))
-                               (map str/lower-case)
-                               (remove str/blank?))
-                         (when-not (str/blank? trimmed)
-                           (str/split trimmed #"\s+")))]
-        (boolean (or (contains? lit-set (str/lower-case trimmed))
-                     (some lit-set tokens)))))))
+  (pos? (exact-literal-match-count term symbol)))
 
 (defn symbol-stems
   "Set of stemmed content words from a symbol's name, qualified name,

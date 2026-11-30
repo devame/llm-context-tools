@@ -123,7 +123,8 @@
         sem-set (set sem-keys)
         trimmed (str/trim (or term ""))
         term-count (count (lexical/query-terms term))
-        semantic-weight (if (and (seq lex-keys) (seq sem-keys) (> term-count 2))
+        prose-query? (and (str/includes? trimmed " ") (> term-count 2))
+        semantic-weight (if (and (seq lex-keys) (seq sem-keys) prose-query?)
                           1.25
                           1.0)
         all-keys (distinct (concat lex-keys sem-keys))]
@@ -146,11 +147,15 @@
                       enriched (lexical/merge-platform-metadata symbol syms-for-k)
                       exact? (boolean (some #(lexical/exact-identifier-match? term %)
                                             syms-for-k))
-                      lit? (boolean (some #(lexical/exact-literal-match? term %)
-                                          syms-for-k))
+                      lit-count (long (reduce max 0
+                                              (map #(lexical/exact-literal-match-count term %)
+                                                   syms-for-k)))
+                      lit? (pos? lit-count)
                       tier (cond exact? 0 lit? 1 :else 2)
+                      lit-bonus (* 0.03 (min 3 (max 0 (dec lit-count))))
                       raw-rrf (+ (get lex-scores k 0.0)
-                                 (* semantic-weight (get sem-scores k 0.0)))
+                                 (* semantic-weight (get sem-scores k 0.0))
+                                 lit-bonus)
                       score (if (or exact? lit?)
                               (double raw-rrf)
                               (container-damping term false enriched raw-rrf))]

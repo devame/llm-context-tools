@@ -79,7 +79,8 @@
                                       (= term (:name rec))
                                       (= term (:qualified-name rec))
                                       (lexical/exact-identifier-match? term rec))
-                           lit? (lexical/exact-literal-match? term rec)
+                           lit-count (lexical/exact-literal-match-count term rec)
+                           lit? (pos? lit-count)
                            sub? (and (seq norm-needle)
                                      (or (str/includes? norm-name norm-needle)
                                          (str/includes? norm-qname norm-needle)))
@@ -97,6 +98,7 @@
                           :text-sub? text-sub?
                           :exact? exact?
                           :lit? lit?
+                          :lit-count lit-count
                           :sub? sub?}))))
              vec)
         stem-map (into {}
@@ -104,13 +106,15 @@
                        matched)
         weights (lexical/term-idf-weights tokens (vals stem-map))]
     (->> matched
-         (map (fn [{:keys [rec stems text-sub? exact? lit? sub?]}]
+         (map (fn [{:keys [rec stems text-sub? exact? lit? lit-count sub?]}]
                 (let [covered (lexical/weighted-coverage tokens weights stems)
-                      base-score (cond
-                                   (or (pos? covered) text-sub?)
-                                   (+ (if text-sub? 2.0 0.0) covered)
-                                   sub? 1.0
-                                   :else 0.5)
+                      lit-bonus (* 0.05 (min 3 (max 0 (dec (or lit-count 0)))))
+                      base-score (+ (cond
+                                      (or (pos? covered) text-sub?)
+                                      (+ (if text-sub? 2.0 0.0) covered)
+                                      sub? 1.0
+                                      :else 0.5)
+                                    lit-bonus)
                       tier (cond exact? 0
                                  lit? 1
                                  (and single-token? sub?) 2
@@ -167,7 +171,8 @@
        (->> combined
             (map (fn [h]
                    (let [exact? (lexical/exact-identifier-match? term h)
-                         lit? (lexical/exact-literal-match? term h)
+                         lit-count (lexical/exact-literal-match-count term h)
+                         lit? (pos? lit-count)
                          sub? (or (str/includes?
                                    (lexical/normalize-identifier (:name h))
                                    norm-needle)
@@ -179,7 +184,8 @@
                                     (and single-token? sub?) 2
                                     :else 3)
                          wcov (lexical/weighted-coverage terms weights (get stem-map (:id h)))
-                         blended (+ wcov (* 0.15 (/ 1.0 (inc (double (::rank h))))))
+                         lit-bonus (* 0.05 (min 3 (max 0 (dec lit-count))))
+                         blended (+ wcov (* 0.15 (/ 1.0 (inc (double (::rank h))))) lit-bonus)
                          score (if (or exact? lit?)
                                  blended
                                  (hybrid/container-damping term false h blended))]
