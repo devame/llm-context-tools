@@ -54,4 +54,14 @@
            :platforms [:clj :cljs] :matched-by #{:fts :lateon}}]
          (lexical/collapse-platforms
           [{:id "s:1" :qualified-name "a/b" :file "a.cljc" :platform :clj :matched-by #{:fts}}
-           {:id "s:2" :qualified-name "a/b" :file "a.cljc" :platform :cljs :matched-by #{:lateon}}]))))
+           {:id "s:2" :qualified-name "a/b" :file "a.cljc" :platform :cljs :matched-by #{:lateon}}])))
+  (is (lexical/exact-literal-match? ":file-flow/target" {:literals ":file-flow/target"}))
+  (is (lexical/exact-literal-match? "file-flow/target" {:literals ":file-flow/target"}))
+  (is (= [{:id "s:1" :qualified-name "a/b" :file "a.cljc" :platform :clj
+           :platforms [:clj :cljs] :matched-by #{:fts :lateon}
+           :literals "CPYF_RULE"}]
+         (lexical/collapse-platforms
+          [{:id "s:1" :qualified-name "a/b" :file "a.cljc" :platform :clj
+            :matched-by #{:fts} :literals "CPYF_RULE"}
+           {:id "s:2" :qualified-name "a/b" :file "a.cljc" :platform :cljs
+            :matched-by #{:lateon}}]))))

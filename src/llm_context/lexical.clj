@@ -147,7 +147,13 @@
   [term symbol]
   (let [lits (literal-tokens symbol)]
     (when (seq lits)
-      (let [lit-set (into #{} (map str/lower-case) lits)
+      (let [lit-set (into #{}
+                          (mapcat (fn [l]
+                                    (let [lower (str/lower-case l)]
+                                      (if (str/starts-with? lower ":")
+                                        [lower (str/replace lower #"^:+" "")]
+                                        [lower]))))
+                          lits)
             trimmed (str/trim (or term ""))
             tokens (into #{}
                          (comp (map #(str/replace % #"^[\"'`(\[]+|[\"'`),\]]+$" ""))
@@ -233,12 +239,29 @@
     [qname (:file symbol)]
     [:id (:id symbol)]))
 
+(defn merge-platform-metadata
+  "Merge complementary :literals, :doc, and :signature across sibling
+  platform records of a collapsed .cljc symbol without adding empty keys."
+  [primary siblings]
+  (let [merged-lits (->> (keep :literals siblings)
+                         (mapcat #(str/split (str/trim %) #"\s+"))
+                         (remove str/blank?)
+                         distinct
+                         vec)
+        merged-doc (or (:doc primary) (some :doc siblings))
+        merged-sig (or (:signature primary) (some :signature siblings))]
+    (cond-> primary
+      (seq merged-lits) (assoc :literals (str/join " " merged-lits))
+      (and merged-doc (nil? (:doc primary))) (assoc :doc merged-doc)
+      (and merged-sig (nil? (:signature primary))) (assoc :signature merged-sig))))
+
 (defn collapse-platforms
   "Merge results sharing [qualified-name file] (.cljc multi-platform symbols)
   into the first occurrence, listing all distinct platforms in :platforms when
   more than one exists and preserving unioned :matched-by sets."
   [items]
-  (let [platforms (reduce (fn [m item]
+  (let [grouped (group-by canonical-key items)
+        platforms (reduce (fn [m item]
                             (if-let [p (:platform item)]
                               (update m (canonical-key item) (fnil conj []) p)
                               m))
@@ -256,8 +279,9 @@
                        {:seen (conj seen k)
                         :out (conj out
                                    (let [ps (vec (distinct (get platforms k)))
-                                         mb (get matched-by k)]
-                                     (cond-> item
+                                         mb (get matched-by k)
+                                         enriched (merge-platform-metadata item (get grouped k))]
+                                     (cond-> enriched
                                        (> (count ps) 1) (assoc :platforms ps)
                                        mb (assoc :matched-by mb))))})))
                  {:seen #{} :out []})

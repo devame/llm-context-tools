@@ -249,3 +249,82 @@
     (is (= :parse-error (get-in output [:diagnostics 0 :kind])))
     (is (re-find #"preserving the last complete"
                  (get-in output [:diagnostics 0 :message])))))
+
+(deftest janet-quasiquote-keyword-dispatch-and-local-forms
+  (let [root (Files/createTempDirectory
+              "llm-context-janet-forms-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        src (str "(defn parse-num [x] x)\n\n"
+                 "(def peg-grammar\n"
+                 "  ~{:main (* :w+ (cmt ,parse-num ,|$))})\n\n"
+                 "(def quoted-form '(quoted-sym nested-ignored))\n\n"
+                 "(def short-fn |(+ $ $1 $& $args))\n\n"
+                 "(defn flush-stream [stream]\n"
+                 "  (:flush stream))\n\n"
+                 "(defn local-binding-forms [opts xs]\n"
+                 "  (when-let [a (get opts :a)]\n"
+                 "    (a))\n"
+                 "  (if-let [b (get opts :b)]\n"
+                 "    (b)\n"
+                 "    (b))\n"
+                 "  (with-dyns [dyn-fn (fn [] 1)]\n"
+                 "    (dyn-fn))\n"
+                 "  (forv i 0 (count xs)\n"
+                 "    (i))\n"
+                 "  (with-syms [s]\n"
+                 "    (s))\n"
+                 "  (try\n"
+                 "    (parse-num 1)\n"
+                 "    ([err fib]\n"
+                 "      (err)\n"
+                 "      (fib)))\n"
+                 "  (match opts\n"
+                 "    {:k mval} (mval)))\n")
+        result (janet/analyze
+                (project/context (str root))
+                [(input root "forms.janet" src)])
+        entities (mapcat :entities (:outputs result))
+        refs (filter #(= :entity.type/reference (:entity/type %)) entities)
+        unresolved (set (keep #(when (= :unresolved (:reference/classification %))
+                                 (:reference/target-text %))
+                              refs))
+        flush-refs (filter #(= ":flush" (:reference/target-text %)) refs)
+        edges (filter #(= :entity.type/edge (:entity/type %)) entities)]
+    (is (not (contains? unresolved "*")))
+    (is (not (contains? unresolved "cmt")))
+    (is (not (contains? unresolved "$")))
+    (is (not (contains? unresolved "$1")))
+    (is (not (contains? unresolved "$&")))
+    (is (not (contains? unresolved "$args")))
+    (is (not (contains? unresolved "quoted-sym")))
+    (is (not (contains? unresolved "nested-ignored")))
+    (is (not (contains? unresolved "a")))
+    (is (not (contains? unresolved "dyn-fn")))
+    (is (not (contains? unresolved "i")))
+    (is (not (contains? unresolved "s")))
+    (is (not (contains? unresolved "err")))
+    (is (not (contains? unresolved "fib")))
+    (is (not (contains? unresolved "mval")))
+    (is (= #{:dynamic} (set (map :reference/classification flush-refs))))
+    (is (some #(and (= :edge.kind/calls (:edge/kind %))
+                    (= "parse-num" (:edge/target-text %)))
+              edges))))
+
+(deftest janet-external-wildcard-import-marks-later-calls-external
+  (let [root (Files/createTempDirectory
+              "llm-context-janet-wildcard-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        src (str "(defn before-import []\n"
+                 "  (totally-unknown-before))\n\n"
+                 "(import external-mod :prefix \"\")\n\n"
+                 "(defn after-import []\n"
+                 "  (totally-unknown-after))\n")
+        result (janet/analyze
+                (project/context (str root))
+                [(input root "wildcard.janet" src)])
+        refs (->> (:outputs result)
+                  (mapcat :entities)
+                  (filter #(= :entity.type/reference (:entity/type %)))
+                  (into {} (map (juxt :reference/target-text :reference/classification))))]
+    (is (= :unresolved (get refs "totally-unknown-before")))
+    (is (= :external (get refs "totally-unknown-after")))))

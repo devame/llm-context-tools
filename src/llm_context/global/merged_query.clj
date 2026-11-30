@@ -57,50 +57,60 @@
                                             {:symbol/name v :symbol/qualified-name v})]
                                     (when (>= (count gs) 3) gs)))
                                 variants)
+        entries (if-let [cached (:lexical-entries overlay)]
+                  (force cached)
+                  (keep (fn [sym]
+                          (when-let [rec (get (:symbols-by-id overlay) (:symbol/id sym))]
+                            (let [search-text (:symbol/search-text sym)]
+                              {:rec rec
+                               :search-text search-text
+                               :norm-name (lexical/normalize-identifier (:name rec))
+                               :norm-qname (lexical/normalize-identifier (:qualified-name rec))
+                               :norm-search-text (lexical/normalize-identifier search-text)
+                               :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
+                               :stems (lexical/symbol-stems rec)
+                               :grams (or (:symbol/search-grams sym) #{})})))
+                        (:raw-symbols overlay)))
         matched
-        (->> (:raw-symbols overlay)
-             (keep (fn [sym]
-                     (let [id (:symbol/id sym)
-                           rec (get (:symbols-by-id overlay) id)]
-                       (when rec
-                         (let [exact? (or (= term id)
-                                          (= term (:name rec))
-                                          (= term (:qualified-name rec))
-                                          (lexical/exact-identifier-match? term rec))
-                               lit? (lexical/exact-literal-match? term rec)
-                               sub? (or (str/includes?
-                                         (lexical/normalize-identifier (:name rec))
-                                         norm-needle)
-                                        (str/includes?
-                                         (lexical/normalize-identifier (:qualified-name rec))
-                                         norm-needle))
-                               search-text (:symbol/search-text sym)
-                               text-sub? (and (seq norm-needle)
-                                              (str/includes?
-                                               (lexical/normalize-identifier search-text)
-                                               norm-needle))
-                               token-hit? (or text-sub?
-                                              (pos? (lexical/coverage tokens [search-text])))
-                               sym-grams (or (:symbol/search-grams sym) #{})
-                               gram-hit? (some #(set/subset? % sym-grams) variant-gram-sets)]
-                           (when (or exact? lit? token-hit? sub? gram-hit?)
-                             {:rec rec
-                              :search-text search-text
-                              :exact? exact?
-                              :lit? lit?
-                              :sub? sub?
-                              :gram-hit? (boolean gram-hit?)})))))))
+        (->> entries
+             (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems stems grams]
+                         :as entry}]
+                     (let [exact? (or (= term (:id rec))
+                                      (= term (:name rec))
+                                      (= term (:qualified-name rec))
+                                      (lexical/exact-identifier-match? term rec))
+                           lit? (lexical/exact-literal-match? term rec)
+                           sub? (and (seq norm-needle)
+                                     (or (str/includes? norm-name norm-needle)
+                                         (str/includes? norm-qname norm-needle)))
+                           text-sub? (and (seq norm-needle)
+                                          (str/includes? norm-search-text norm-needle))
+                           stem-hit? (boolean
+                                      (some (fn [t]
+                                              (some #(str/starts-with? % t) search-stems))
+                                            tokens))
+                           token-hit? (or text-sub? stem-hit?)
+                           gram-hit? (some #(set/subset? % grams) variant-gram-sets)]
+                       (when (or exact? lit? token-hit? sub? gram-hit?)
+                         {:rec rec
+                          :stems stems
+                          :text-sub? text-sub?
+                          :exact? exact?
+                          :lit? lit?
+                          :sub? sub?}))))
+             vec)
         stem-map (into {}
-                       (map (fn [{:keys [rec]}]
-                              [(:id rec) (lexical/symbol-stems rec)]))
+                       (map (fn [{:keys [rec stems]}] [(:id rec) stems]))
                        matched)
         weights (lexical/term-idf-weights tokens (vals stem-map))]
     (->> matched
-         (map (fn [{:keys [rec search-text exact? lit? sub?]}]
-                (let [stems (get stem-map (:id rec))
-                      base-score (or (overlay-lexical-score
-                                      search-text tokens norm-needle weights stems)
-                                     (if sub? 1.0 0.5))
+         (map (fn [{:keys [rec stems text-sub? exact? lit? sub?]}]
+                (let [covered (lexical/weighted-coverage tokens weights stems)
+                      base-score (cond
+                                   (or (pos? covered) text-sub?)
+                                   (+ (if text-sub? 2.0 0.0) covered)
+                                   sub? 1.0
+                                   :else 0.5)
                       tier (cond exact? 0
                                  lit? 1
                                  (and single-token? sub?) 2
@@ -229,31 +239,61 @@
 (defn callers [base-graph overlay target]
   (if-not overlay
     (query/callers base-graph target)
-    (if (contains? (:removed-symbol-ids overlay) target)
-      []
-      (let [tombstone-syms (:tombstone-symbol-ids overlay)
-            base-db (store/database base-graph)
-            base-rows (->> (query/callers base-graph target)
-                           (remove #(contains? tombstone-syms (:id %))))
-            ov-rows (->> (get-in overlay [:edges-by-to target])
-                         (filter #(and (= :resolution/exact (:edge/resolution %))
-                                       (not= :edge.kind/contains (:edge/kind %))))
-                         (keep (fn [edge]
-                                 (let [fid (:edge/from edge)
-                                       caller (or (get-in overlay [:symbols-by-id fid])
-                                                  (when-not (contains? tombstone-syms fid)
-                                                    (graph-read/symbol-by-id base-db fid)))]
-                                   (when caller
-                                     {:id (:id caller)
-                                      :name (:qualified-name caller)
-                                      :file (:file caller)
-                                      :line (or (:source/start-line edge) 1)
-                                      :platform (:platform caller)
-                                      :evidence (:edge/evidence edge)})))))]
-        (->> (concat base-rows ov-rows)
-             (sort-by (juxt :name :line :id))
-             (take 100)
-             vec)))))
+    (let [merged-db (store/database (merged-view/wrap-graph base-graph overlay))
+          {:keys [ids platform]} (query/cljc-sibling-ids merged-db target)
+          removed-syms (:removed-symbol-ids overlay)
+          active-ids (remove #(contains? removed-syms %) ids)
+          tombstone-syms (:tombstone-symbol-ids overlay)
+          base-db (store/database base-graph)]
+      (if (empty? active-ids)
+        []
+        (let [base-rows (->> (query/callers base-graph target)
+                             (remove #(contains? tombstone-syms (:id %))))
+              ov-rows (mapcat
+                       (fn [tid]
+                         (->> (get-in overlay [:edges-by-to tid])
+                              (filter #(and (= :resolution/exact (:edge/resolution %))
+                                            (not= :edge.kind/contains (:edge/kind %))))
+                              (keep (fn [edge]
+                                      (let [fid (:edge/from edge)
+                                            caller (or (get-in overlay [:symbols-by-id fid])
+                                                       (when-not (contains? tombstone-syms fid)
+                                                         (graph-read/symbol-by-id base-db fid)))]
+                                        (when caller
+                                          {:id (:id caller)
+                                           :name (:qualified-name caller)
+                                           :file (:file caller)
+                                           :line (or (:source/start-line edge) 1)
+                                           :platform (:platform caller)
+                                           :evidence (:edge/evidence edge)}))))))
+                       active-ids)
+              sibling-base-rows (let [other-ids (remove #(= % target) active-ids)]
+                                  (when (seq other-ids)
+                                    (->> (store/query
+                                          base-graph
+                                          '[:find ?caller-id ?caller-name ?path ?line ?platform ?evidence
+                                            :in $ [?target ...]
+                                            :where [?callee :symbol/id ?target]
+                                                   [?edge :edge/to ?callee]
+                                                   [?edge :edge/from ?caller]
+                                                   [?edge :edge/resolution :resolution/exact]
+                                                   [?edge :edge/kind ?kind]
+                                                   [(not= ?kind :edge.kind/contains)]
+                                                   [?edge :edge/evidence ?evidence]
+                                                   [?caller :symbol/id ?caller-id]
+                                                   [?caller :symbol/qualified-name ?caller-name]
+                                                   [?caller :symbol/platform ?platform]
+                                                   [?caller :symbol/file ?file]
+                                                   [?file :file/path ?path]
+                                                   [(get-else $ ?edge :source/start-line 1) ?line]
+                                                   :limit 200]
+                                          [(vec other-ids)])
+                                         (map (fn [[id name path line plat evidence]]
+                                                {:id id :name name :file path :line line
+                                                 :platform plat :evidence evidence}))
+                                         (remove #(contains? tombstone-syms (:id %))))))]
+          (query/deduplicate-callers platform 100
+                                     (concat base-rows sibling-base-rows ov-rows)))))))
 
 (defn callees
   ([base-graph overlay source] (callees base-graph overlay source {}))
@@ -354,11 +394,12 @@
                                         [?r :reference/id ?rid]
                                         [?r :reference/target-text ?t]]
                                       base-db (vec suppressed))))
-           base-rows (->> (query/unresolved base-graph opts)
-                          (remove (fn [row]
-                                    (or (contains? tombstone-syms (:from-id row))
-                                        (and sup-ids-filter
-                                             (contains? sup-ids-filter (:target row)))))))
+           base-rows (when-not (and file (contains? (:tombstone-paths overlay) file))
+                       (->> (query/unresolved base-graph opts)
+                            (remove (fn [row]
+                                      (or (contains? tombstone-syms (:from-id row))
+                                          (and sup-ids-filter
+                                               (contains? sup-ids-filter (:target row))))))))
            ov-rows (->> (:references overlay)
                         (keep (fn [r]
                                 (let [sym (get-in overlay [:symbols-by-id (:reference/symbol r)])

@@ -311,7 +311,12 @@
           kind (if call?
                  (if (:macro record)
                    :edge.kind/macro-invokes :edge.kind/calls)
-                 :edge.kind/references)]
+                 :edge.kind/references)
+          name-ns (when (symbol? (:name record))
+                    (namespace (:name record)))
+          cljs-host? (and (= :cljs platform)
+                          (or (contains? #{"js" "Math" "goog"} name-ns)
+                              (and name-ns (str/starts-with? name-ns "goog."))))]
       (cond
         (contains? suppressed-core-usages
                    (some-> qualified-target clojure.core/symbol))
@@ -328,6 +333,10 @@
         (:to record)
         (diagnostic-reference kind owner record target :external
                               :clj-kondo-var-usage qualified-target)
+
+        cljs-host?
+        (diagnostic-reference kind owner record target :external
+                              :clj-kondo-var-usage target)
 
         :else
         (diagnostic-reference kind owner record target :unresolved
@@ -741,7 +750,7 @@
                                                          (int (- (:source/end-byte entity)
                                                                  (:source/start-byte entity)))
                                                          java.nio.charset.StandardCharsets/UTF_8)]
-                                       (if-let [lits (literals/extract-string-literals body (:symbol/doc entity))]
+                                       (if-let [lits (literals/extract-literals body (:symbol/doc entity))]
                                          (assoc entity :symbol/literals lits)
                                          entity))
                                      entity)))

@@ -8,6 +8,7 @@
             [llm-context.analysis.project-analyzer :as project-analyzer]
             [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
+            [llm-context.lexical :as lexical]
             [llm-context.model.ids :as ids]
             [llm-context.model.schema :as schema]
             [llm-context.parser.provider :as parser]
@@ -350,8 +351,24 @@
            :raw-memberships raw-memberships
            :aggregates-by-owner aggregates-by-owner
            :overlay-counts overlay-counts
+           :lexical-entries
+           (delay
+             (into []
+                   (keep (fn [sym]
+                           (when-let [rec (get symbols-by-id (:symbol/id sym))]
+                             (let [search-text (:symbol/search-text sym)]
+                               {:rec rec
+                                :search-text search-text
+                                :norm-name (lexical/normalize-identifier (:name rec))
+                                :norm-qname (lexical/normalize-identifier (:qualified-name rec))
+                                :norm-search-text (lexical/normalize-identifier search-text)
+                                :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
+                                :stems (lexical/symbol-stems rec)
+                                :grams (or (:symbol/search-grams sym) #{})}))))
+                   raw-symbols))
            :embeddings-cache (atom nil)
            :semantic-delta-cache (atom nil)
+           :semantic-warmed-key (atom nil)
            :encode-lock (Object.))))
 
 (defn- build-overlay-data [registry repo-entry base-handle workspace-root settings delta]

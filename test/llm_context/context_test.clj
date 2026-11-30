@@ -678,3 +678,58 @@
         (is (= ["symbol:alt"] (mapv :id (get-in packet [:focus-resolution :alternatives]))))
         (is (re-find #"## Other matches" md))
         (is (re-find #"b\.other/other-match" md))))))
+
+(deftest tight-budget-uses-level-3-compaction-and-strips-literals
+  (let [root (Files/createTempDirectory "llm-context-tight-budget-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:src/tight.clj"
+              :file/path "src/tight.clj" :file/language :language/clojure
+              :file/content-hash (ids/content-hash "tight")
+              :file/size 200 :file/modified-at 1}
+        make-sym (fn [i]
+                   {:entity/type :entity.type/symbol :symbol/id (str "symbol:t-" i)
+                    :symbol/name (str "seed-" i)
+                    :symbol/qualified-name (str "tight/seed-" i)
+                    :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                    :symbol/platform :clj :symbol/analyzer :test
+                    :symbol/scope :scope/top-level :symbol/role :role/definition
+                    :symbol/indexable? true
+                    :symbol/doc "Detailed docstring describing transport handling logic for tight budget verification."
+                    :symbol/literals "LIT_ALPHA LIT_BETA LIT_GAMMA LIT_DELTA LIT_EPSILON LIT_ZETA"
+                    :source/start-line (inc (* i 3)) :source/start-column 1
+                    :source/end-line (+ 2 (* i 3)) :source/end-column 1})
+        syms (mapv make-sym (range 4))
+        search-results (mapv (fn [i]
+                               {:id (str "symbol:t-" i)
+                                :name (str "seed-" i)
+                                :qualified-name (str "tight/seed-" i)
+                                :file "src/tight.clj"
+                                :matched-by #{:lateon}
+                                :score (- 0.9 (* i 0.1))
+                                :scope :scope/top-level
+                                :role :role/definition
+                                :relevance-qualified? true
+                                :structurally-qualified? true
+                                :structural-reasons [:canonical-definition]})
+                             (range 4))
+        resolution (context/resolve-intent-focus
+                    "transport handler"
+                    {:results search-results
+                     :retrieval {:query-plan {:shape :set :seed-mode :multi :max-seeds 4}}})]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file syms)
+      (let [packet (context/build-from-seeds
+                    graph {:focus "transport handler" :depth 1 :max-tokens 600}
+                    resolution)
+            md (context/markdown packet)]
+        (is (<= (count (:symbols packet)) 1))
+        (is (every? #(not (contains? % :literals)) (:symbols packet)))
+        (is (string? md))
+        (is (re-find #"tight/seed-0" md)))
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"Context token budget is too small"
+           (context/build-from-seeds
+            graph {:focus "transport handler" :depth 1 :max-tokens 50}
+            resolution))))))

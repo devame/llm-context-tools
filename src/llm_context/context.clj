@@ -266,7 +266,7 @@
                                       (select-keys (:answerability qp)
                                                    [:status :reason]))))))))))
 
-    :else
+    (= level 2)
     (cond-> (assoc focus-resolution
                    :selected (mapv #(select-keys % [:id :qualified-name :source-role])
                                    (:selected focus-resolution))
@@ -279,7 +279,17 @@
                 (let [qp (:query-plan r)]
                   (cond-> (select-keys r [:status :mode :resolved-source-preference])
                     qp (assoc :query-plan
-                              (select-keys qp [:shape :seed-mode :reason])))))))))
+                              (select-keys qp [:shape :seed-mode :reason])))))))
+
+    :else
+    (cond-> (assoc focus-resolution
+                   :selected (mapv #(select-keys % [:id :qualified-name])
+                                   (take 1 (:selected focus-resolution)))
+                   :alternatives []
+                   :inventory []
+                   :inventory-truncated? false)
+      (:retrieval focus-resolution)
+      (update :retrieval #(select-keys % [:status :mode])))))
 
 (defn- packet-for-entries
   ([focus focus-resolution max-tokens traversal selected db]
@@ -303,53 +313,69 @@
                         (assoc result (:edge-id relationship) relationship))
                       (sorted-map))
               vals vec)
-         agg-by-owner (graph-read/aggregates-for-symbols db symbol-ids)
-         seed-aggregate-ids (->> (select-keys agg-by-owner seed-ids)
-                                 vals (apply concat) (map :id) set)
-         aggregates (-> (->> agg-by-owner vals (apply concat) (sort-by :id) vec)
-                        (compact-aggregates seed-aggregate-ids set-plan? compact-level))
-         containers (compact-containers
-                     (graph-read/containers-for-symbols db symbol-ids)
-                     seed-ids selected-ids compact-level)
+         agg-by-owner (when (<= compact-level 2)
+                        (graph-read/aggregates-for-symbols db symbol-ids))
+         seed-aggregate-ids (when agg-by-owner
+                              (->> (select-keys agg-by-owner seed-ids)
+                                   vals (apply concat) (map :id) set))
+         aggregates (if (<= compact-level 2)
+                      (-> (->> agg-by-owner vals (apply concat) (sort-by :id) vec)
+                          (compact-aggregates seed-aggregate-ids set-plan? compact-level))
+                      [])
+         containers (if (<= compact-level 2)
+                      (compact-containers
+                       (graph-read/containers-for-symbols db symbol-ids)
+                       seed-ids selected-ids compact-level)
+                      [])
          packet
          {:packet/version 4
           :focus focus
           :focus-resolution focus-resolution
           :budget
-          {:max-tokens max-tokens
-           :allocation
-           {:symbols (long (* max-tokens 0.60))
-            :relationships-and-topics (long (* max-tokens 0.25))
-            :effects (long (* max-tokens 0.10))
-            :diagnostics (- max-tokens
-                            (long (* max-tokens 0.60))
-                            (long (* max-tokens 0.25))
-                            (long (* max-tokens 0.10)))}}
+          (cond-> {:max-tokens max-tokens}
+            (<= compact-level 2)
+            (assoc :allocation
+                   {:symbols (long (* max-tokens 0.60))
+                    :relationships-and-topics (long (* max-tokens 0.25))
+                    :effects (long (* max-tokens 0.10))
+                    :diagnostics (- max-tokens
+                                    (long (* max-tokens 0.60))
+                                    (long (* max-tokens 0.25))
+                                    (long (* max-tokens 0.10)))}))
           :symbols
           (mapv (fn [entry]
-                  (let [sym (get catalog (:id entry))
+                  (let [sym (dissoc (get catalog (:id entry)) :literals)
                         doc (:doc sym)]
-                    (cond-> (assoc sym
-                                   :path-cost (:cost entry)
-                                   :selected-path (if (>= compact-level 2)
-                                                    []
-                                                    (:path entry)))
-                      (and (>= compact-level 2) (string? doc)
-                           (> (count doc) compact-symbol-doc-chars))
-                      (assoc :doc (truncate-text doc compact-symbol-doc-chars)))))
+                    (if (>= compact-level 3)
+                      (assoc (select-keys sym [:id :name :qualified-name :kind :file :line :signature])
+                             :path-cost (:cost entry))
+                      (cond-> (assoc sym
+                                     :path-cost (:cost entry)
+                                     :selected-path (if (>= compact-level 2)
+                                                      []
+                                                      (:path entry)))
+                        (and (>= compact-level 2) (string? doc)
+                             (> (count doc) compact-symbol-doc-chars))
+                        (assoc :doc (truncate-text doc compact-symbol-doc-chars))))))
                 selected-symbols)
           :topics
-          (mapv (fn [entry]
-                  (assoc (get catalog (:id entry))
-                         :path-cost (:cost entry)
-                         :selected-path (:path entry)))
-                selected-topics)
+          (if (>= compact-level 3)
+            []
+            (mapv (fn [entry]
+                    (assoc (get catalog (:id entry))
+                           :path-cost (:cost entry)
+                           :selected-path (:path entry)))
+                  selected-topics))
           :relationships relationships
           :aggregates aggregates
           :containers containers
-          :effects (graph-read/effects-for-symbols db symbol-ids)
-          :diagnostics {:references
-                        (graph-read/reference-summary db symbol-ids)}
+          :effects (if (>= compact-level 3)
+                     []
+                     (graph-read/effects-for-symbols db symbol-ids))
+          :diagnostics (if (>= compact-level 3)
+                         {}
+                         {:references
+                          (graph-read/reference-summary db symbol-ids)})
           :truncation
           {:graph? (:graph-truncated? traversal)
            :token-budget? (< (count selected) (count (:order traversal)))}}]
@@ -541,11 +567,14 @@
             (select-fitting-packet
              focus res-1 max-tokens traversal db 1))
           (let [res-2 (compact-focus-resolution focus-resolution 2)]
+            (select-fitting-packet
+             focus res-2 max-tokens traversal db 2))
+          (let [res-3 (compact-focus-resolution focus-resolution 3)]
             (or (select-fitting-packet
-                 focus res-2 max-tokens traversal db 2)
+                 focus res-3 max-tokens traversal db 3)
                 (let [minimum (packet-for-entries
-                               focus res-2 Long/MAX_VALUE
-                               traversal (subvec (vec (:order traversal)) 0 1) db 2)
+                               focus res-3 Long/MAX_VALUE
+                               traversal (subvec (vec (:order traversal)) 0 1) db 3)
                       tokens (get-in minimum [:budget :estimated-tokens])]
                   (throw
                    (ex-info

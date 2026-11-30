@@ -592,3 +592,34 @@
     (is (every? #(and (contains? % :source/start-byte)
                       (contains? % :source/end-byte))
                 (filter #(contains? % :source/start-line) entities)))))
+
+(deftest cljs-host-namespaces-classify-as-external
+  (let [owner {:symbol/id "symbol:owner"
+               :symbol/file "file:src/sample.cljs"
+               :symbol/platform :cljs
+               :symbol/qualified-name "sample.ui/render"}
+        namespaces {[:cljs 'sample.ui]
+                    {:symbol/id "symbol:namespace"
+                     :symbol/file "file:src/sample.cljs"
+                     :symbol/platform :cljs
+                     :symbol/qualified-name "sample.ui"}}
+        definitions {[:cljs 'sample.ui 'render] [owner]}
+        make-ref (fn [to-ns sym-name]
+                   (#'clojure-analysis/var-relationship
+                    namespaces definitions :cljs
+                    {:platform :cljs :filename "src/sample.cljs"
+                     :from 'sample.ui :from-var 'render
+                     :to to-ns :name sym-name :arity 1
+                     :row 2 :col 3 :end-row 2 :end-col 15}))
+        timeout-ref (make-ref nil 'js/setTimeout)
+        promise-ref (make-ref nil 'js/Promise.)
+        math-ref (make-ref nil 'Math/abs)
+        goog-nil-ref (make-ref nil 'goog.string/format)
+        goog-ref (make-ref 'goog.string 'format)
+        js-to-ref (make-ref 'js 'setTimeout)]
+    (is (= :external (:reference/classification timeout-ref)))
+    (is (= :external (:reference/classification promise-ref)))
+    (is (= :external (:reference/classification math-ref)))
+    (is (= :external (:reference/classification goog-nil-ref)))
+    (is (= :external (:reference/classification goog-ref)))
+    (is (= :external (:reference/classification js-to-ref)))))

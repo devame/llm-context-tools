@@ -716,31 +716,63 @@
        :max-seeds max-seeds :intent-advisory intent-advisory
        :candidate-reranker candidate-reranker}))))
 
+(defn cljc-sibling-ids
+  "Return distinct IDs sharing [qualified-name kind] in the same .cljc file,
+  plus target's platform, so callers queries include cross-platform call sites."
+  [db target]
+  (let [sym (graph-read/symbol-by-id db target)]
+    (if (and sym (str/ends-with? (str (:file sym)) ".cljc"))
+      (let [siblings (->> (graph-read/file-symbols db (:file sym))
+                          (filter #(and (= (:qualified-name %) (:qualified-name sym))
+                                        (= (:kind %) (:kind sym))))
+                          (map :id))
+            ids (->> (cons target siblings) distinct vec)]
+        {:ids ids :platform (:platform sym)})
+      {:ids [target] :platform (:platform sym)})))
+
+(defn deduplicate-callers
+  "Collapse duplicate [caller file line evidence] rows emitted across .cljc
+  platforms, preferring the target's platform, then sort and bound."
+  [preferred-platform limit rows]
+  (->> rows
+       (group-by (juxt :name :file :line :evidence))
+       vals
+       (map (fn [group]
+              (first (sort-by (juxt #(if (= (:platform %) preferred-platform) 0 1)
+                                    :id)
+                              group))))
+       (sort-by (juxt :name :line :id))
+       (take limit)
+       vec))
+
 (defn callers [graph target]
-  (->> (store/query
-        graph
-        '[:find ?caller-id ?caller-name ?path ?line ?platform ?evidence
-          :in $ ?target
-          :where [?callee :symbol/id ?target]
-                 [?edge :edge/to ?callee]
-                 [?edge :edge/from ?caller]
-                 [?edge :edge/resolution :resolution/exact]
-                 ;; A namespace containing the symbol is not a caller.
-                 [?edge :edge/kind ?kind]
-                 [(not= ?kind :edge.kind/contains)]
-                 [?edge :edge/evidence ?evidence]
-                 [?caller :symbol/id ?caller-id]
-                 [?caller :symbol/qualified-name ?caller-name]
-                 [?caller :symbol/platform ?platform]
-                 [?caller :symbol/file ?file]
-                 [?file :file/path ?path]
-                 [(get-else $ ?edge :source/start-line 1) ?line]
-                 :order-by [?caller-name :asc ?line :asc]
-                 :limit 100]
-        [target])
-       (mapv (fn [[id name path line platform evidence]]
-               {:id id :name name :file path :line line
-                :platform platform :evidence evidence}))))
+  (let [db (store/database graph)
+        {:keys [ids platform]} (cljc-sibling-ids db target)]
+    (->> (store/query
+          graph
+          '[:find ?caller-id ?caller-name ?path ?line ?platform ?evidence
+            :in $ [?target ...]
+            :where [?callee :symbol/id ?target]
+                   [?edge :edge/to ?callee]
+                   [?edge :edge/from ?caller]
+                   [?edge :edge/resolution :resolution/exact]
+                   ;; A namespace containing the symbol is not a caller.
+                   [?edge :edge/kind ?kind]
+                   [(not= ?kind :edge.kind/contains)]
+                   [?edge :edge/evidence ?evidence]
+                   [?caller :symbol/id ?caller-id]
+                   [?caller :symbol/qualified-name ?caller-name]
+                   [?caller :symbol/platform ?platform]
+                   [?caller :symbol/file ?file]
+                   [?file :file/path ?path]
+                   [(get-else $ ?edge :source/start-line 1) ?line]
+                   :order-by [?caller-name :asc ?line :asc]
+                   :limit 200]
+          [ids])
+         (map (fn [[id name path line plat evidence]]
+                {:id id :name name :file path :line line
+                 :platform plat :evidence evidence}))
+         (deduplicate-callers platform 100))))
 
 (defn callees
   ([graph source] (callees graph source {}))
@@ -827,36 +859,73 @@
            :or {classification #{:unresolved :ambiguous}}}]
    (let [classifications (if (set? classification)
                            classification #{classification})
-         rows
-         (store/query
-          graph
-          '[:find ?kind ?target ?from-id ?from-name ?path ?line
-                  ?platform ?classification ?evidence
-            :in $ ?classifications ?file-filter ?platform-filter ?kind-filter
-            :where
-            [?reference :reference/kind ?kind]
-            [?reference :reference/target-text ?target]
-            [?reference :reference/classification ?classification]
-            [(contains? ?classifications ?classification)]
-            [?reference :reference/evidence ?evidence]
-            [?reference :reference/symbol ?from]
-            [?from :symbol/id ?from-id]
-            [?from :symbol/qualified-name ?from-name]
-            [?from :symbol/platform ?platform]
-            [?from :symbol/file ?file]
-            [?file :file/path ?path]
-            [(get-else $ ?reference :source/start-line 1) ?line]
-            [(or (nil? ?file-filter) (= ?file-filter ?path))]
-            [(or (nil? ?platform-filter) (= ?platform-filter ?platform))]
-            [(or (nil? ?kind-filter) (= ?kind-filter ?kind))]
-            :order-by [?path :asc ?line :asc ?target :asc]
-            :limit 500]
-          [classifications file platform kind])]
-     (mapv (fn [[kind target id name path line platform classification
-                 evidence]]
-             {:kind kind :target target :from-id id :from name
-              :file path :line line :platform platform
-              :classification classification :evidence evidence})
+         in-syms (cond-> ['$ '?classifications]
+                   file (conj '?file-filter)
+                   platform (conj '?platform-filter)
+                   kind (conj '?kind-filter))
+         in-vals (cond-> [classifications]
+                   file (conj file)
+                   platform (conj platform)
+                   kind (conj kind))
+         where-clauses
+         (vec
+          (concat
+           (cond
+             file
+             ['[?file :file/path ?file-filter]
+              '[?from :symbol/file ?file]
+              '[?reference :reference/symbol ?from]
+              '[?reference :reference/classification ?classification]
+              '[(contains? ?classifications ?classification)]
+              '[?from :symbol/platform ?platform]]
+
+             platform
+             ['[?from :symbol/platform ?platform-filter]
+              '[?reference :reference/symbol ?from]
+              '[?reference :reference/classification ?classification]
+              '[(contains? ?classifications ?classification)]
+              '[?from :symbol/file ?file]
+              '[?file :file/path ?path]]
+
+             :else
+             ['[?reference :reference/classification ?classification]
+              '[(contains? ?classifications ?classification)]
+              '[?reference :reference/symbol ?from]
+              '[?from :symbol/file ?file]
+              '[?file :file/path ?path]
+              '[?from :symbol/platform ?platform]])
+           (when (and file platform)
+             ['[(= ?platform ?platform-filter)]])
+           (if kind
+             ['[?reference :reference/kind ?kind-filter]]
+             ['[?reference :reference/kind ?kind]])
+           ['[?reference :reference/target-text ?target]
+            '[?reference :reference/evidence ?evidence]
+            '[?from :symbol/id ?from-id]
+            '[?from :symbol/qualified-name ?from-name]
+            '[(get-else $ ?reference :source/start-line 1) ?line]]))
+         query-form
+         (vec
+          (concat
+           [:find (if kind '?kind-filter '?kind)
+            '?target '?from-id '?from-name
+            (if file '?file-filter '?path)
+            '?line
+            (if (and platform (not file)) '?platform-filter '?platform)
+            '?classification '?evidence
+            :in]
+           in-syms
+           [:where]
+           where-clauses
+           [:order-by (if file
+                        ['?line :asc '?target :asc]
+                        ['?path :asc '?line :asc '?target :asc])
+            :limit 500]))
+         rows (store/query graph query-form in-vals)]
+     (mapv (fn [[k target id name path line plat cls evidence]]
+             {:kind k :target target :from-id id :from name
+              :file path :line line :platform plat
+              :classification cls :evidence evidence})
            rows))))
 
 (defn- option-pairs [args]
