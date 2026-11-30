@@ -104,4 +104,11 @@
            (lexical/field-weighted-coverage terms weights lit-hit))))
   (is (> (lexical/intent-shape-bonus "Which predicate decides whether file is claimed?" {:name "claimed?"}) 0.0))
   (is (> (lexical/intent-shape-bonus "Where is the record persisted to storage?" {:name "persist!"}) 0.0))
-  (is (> (lexical/intent-shape-bonus "Convert an entity into a map" {:name "entity->map"}) 0.0)))
+  (is (> (lexical/intent-shape-bonus "Convert an entity into a map" {:name "entity->map"}) 0.0))
+  (let [five-lits {:literals ":a :b :c :d :dlyjob-loop-repeat"}
+        many-lits {:literals (apply str (interpose " " (concat [":dlyjob-loop-repeat"]
+                                                               (map #(str ":k" %) (range 38)))))}]
+    (is (> (lexical/literal-specificity 1 five-lits)
+           (lexical/literal-specificity 1 many-lits)))
+    (is (= 0.0 (lexical/literal-specificity 0 five-lits)))
+    (is (= 0.0 (lexical/literal-specificity 1 {:name "no-literals"})))))

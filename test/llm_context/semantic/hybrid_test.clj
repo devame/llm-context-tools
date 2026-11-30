@@ -634,3 +634,103 @@
     (is (= "symbol:verbatim"
            (first (filter #(#{"symbol:verbatim" "symbol:lower-lex-sem" "symbol:happy-ui"} %)
                           (mapv :id lit-fts-priority)))))))
+
+(deftest literal-specificity-and-prose-coverage-gating
+  (let [many-lits (apply str (interpose " " (concat [":dlyjob-loop-repeat"]
+                                                    (map #(str ":opt-" %) (range 38)))))
+        lit-symbols {"symbol:focused" {:id "symbol:focused"
+                                       :name "standard-cl-panel"
+                                       :qualified-name "ui/standard-cl-panel"
+                                       :file "src/ui.cljs"
+                                       :literals ":a :b :c :d :dlyjob-loop-repeat"
+                                       :kind :symbol.kind/function
+                                       :platform :cljs}
+                     "symbol:bag" {:id "symbol:bag"
+                                   :name "new-cl-state"
+                                   :qualified-name "state/new-cl-state"
+                                   :file "src/state.janet"
+                                   :literals many-lits
+                                   :kind :symbol.kind/function
+                                   :platform :janet}
+                     "symbol:pad1" {:id "symbol:pad1" :name "p1" :qualified-name "p/p1"
+                                    :file "src/p.janet" :literals ":dlyjob-loop-repeat"
+                                    :kind :symbol.kind/function :platform :janet}
+                     "symbol:pad2" {:id "symbol:pad2" :name "p2" :qualified-name "p/p2"
+                                    :file "src/p.janet" :literals ":dlyjob-loop-repeat"
+                                    :kind :symbol.kind/function :platform :janet}
+                     "symbol:pad3" {:id "symbol:pad3" :name "p3" :qualified-name "p/p3"
+                                    :file "src/p.janet" :literals ":dlyjob-loop-repeat"
+                                    :kind :symbol.kind/function :platform :janet}
+                     "symbol:pad4" {:id "symbol:pad4" :name "p4" :qualified-name "p/p4"
+                                    :file "src/p.janet" :literals ":dlyjob-loop-repeat"
+                                    :kind :symbol.kind/function :platform :janet}
+                     "symbol:pad5" {:id "symbol:pad5" :name "p5" :qualified-name "p/p5"
+                                    :file "src/p.janet" :literals ":dlyjob-loop-repeat"
+                                    :kind :symbol.kind/function :platform :janet}}
+        lit-ranked (hybrid/fuse-ranked-ids
+                    lit-symbols ":dlyjob-loop-repeat"
+                    ["symbol:pad1" "symbol:pad2" "symbol:pad3" "symbol:pad4"
+                     "symbol:bag" "symbol:pad5" "symbol:focused"]
+                    ["symbol:pad1" "symbol:focused" "symbol:pad2" "symbol:pad3"
+                     "symbol:pad4" "symbol:bag"])
+        prose-symbols {"symbol:accidental" {:id "symbol:accidental"
+                                            :name "choose-monmsg-state"
+                                            :qualified-name "monmsg/choose-monmsg-state"
+                                            :file "src/monmsg.cljs"
+                                            :doc "Pick selected state entry."
+                                            :kind :symbol.kind/function
+                                            :platform :cljs}
+                       "symbol:semantic-target" {:id "symbol:semantic-target"
+                                                 :name "evaluate-request"
+                                                 :qualified-name "eval/evaluate-request"
+                                                 :file "src/eval.cljs"
+                                                 :doc "Dispatch WASM worker or native server API."
+                                                 :kind :symbol.kind/function
+                                                 :platform :cljs}
+                       "symbol:high-cov-lex" {:id "symbol:high-cov-lex"
+                                              :name "wasm-native-server-evaluation"
+                                              :qualified-name "eval/wasm-native-server-evaluation"
+                                              :file "src/eval.cljs"
+                                              :doc "Choose WASM worker or native server for evaluation."
+                                              :kind :symbol.kind/function
+                                              :platform :cljs}
+                       "symbol:s1" {:id "symbol:s1" :name "s1" :qualified-name "s/s1"
+                                    :file "src/s.cljs" :kind :symbol.kind/function :platform :cljs}
+                       "symbol:s2" {:id "symbol:s2" :name "s2" :qualified-name "s/s2"
+                                    :file "src/s.cljs" :kind :symbol.kind/function :platform :cljs}
+                       "symbol:s3" {:id "symbol:s3" :name "s3" :qualified-name "s/s3"
+                                    :file "src/s.cljs" :kind :symbol.kind/function :platform :cljs}
+                       "symbol:s4" {:id "symbol:s4" :name "s4" :qualified-name "s/s4"
+                                    :file "src/s.cljs" :kind :symbol.kind/function :platform :cljs}
+                       "symbol:s5" {:id "symbol:s5" :name "s5" :qualified-name "s/s5"
+                                    :file "src/s.cljs" :kind :symbol.kind/function :platform :cljs}
+                       "symbol:s6" {:id "symbol:s6" :name "s6" :qualified-name "s/s6"
+                                    :file "src/s.cljs" :kind :symbol.kind/function :platform :cljs}}
+        prose-query "choose between the WASM worker and the native server for evaluation"
+        prose-ranked (hybrid/fuse-ranked-ids
+                      prose-symbols prose-query
+                      ["symbol:accidental" "symbol:high-cov-lex"]
+                      ["symbol:s1" "symbol:s2" "symbol:s3" "symbol:s4"
+                       "symbol:s5" "symbol:s6" "symbol:semantic-target"]
+                      {:semantic-score-by-id {"symbol:s1" 20.0 "symbol:s2" 19.0
+                                              "symbol:s3" 18.0 "symbol:s4" 17.0
+                                              "symbol:s5" 16.0 "symbol:s6" 15.0
+                                              "symbol:semantic-target" 14.5}})
+        prose-ids (mapv :id prose-ranked)
+        high-cov-first (hybrid/fuse-ranked-ids
+                        prose-symbols prose-query
+                        ["symbol:high-cov-lex" "symbol:accidental"]
+                        ["symbol:s1" "symbol:s2" "symbol:s3" "symbol:s4"
+                         "symbol:s5" "symbol:s6" "symbol:semantic-target"]
+                        {:semantic-score-by-id {"symbol:s1" 20.0 "symbol:s2" 19.0
+                                                "symbol:s3" 18.0 "symbol:s4" 17.0
+                                                "symbol:s5" 16.0 "symbol:s6" 15.0
+                                                "symbol:semantic-target" 14.5}})]
+    (is (< (.indexOf (mapv :id lit-ranked) "symbol:focused")
+           (.indexOf (mapv :id lit-ranked) "symbol:bag")))
+    (is (< (.indexOf prose-ids "symbol:semantic-target")
+           (.indexOf prose-ids "symbol:accidental")))
+    (is (< (.indexOf prose-ids "symbol:high-cov-lex")
+           (.indexOf prose-ids "symbol:accidental")))
+    (is (< (.indexOf (mapv :id high-cov-first) "symbol:high-cov-lex")
+           (.indexOf (mapv :id high-cov-first) "symbol:semantic-target")))))

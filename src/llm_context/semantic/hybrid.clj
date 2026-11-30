@@ -84,14 +84,15 @@
   #{:symbol.kind/module :symbol.kind/namespace})
 
 (defn container-damping
-  "Multiply scores of coarse namespace/module containers by 0.85 when the
-  query is a non-exact multi-word lookup so leaf definitions rank first."
+  "Multiply scores of coarse namespace/module containers by 0.85 on 2-term
+  lookups and 0.70 on multi-term prose queries so leaf definitions rank first."
   [term exact? symbol score]
-  (if (and (not exact?)
-           (> (count (lexical/query-terms term)) 1)
-           (contains? container-kinds (:kind symbol)))
-    (* 0.85 (double score))
-    (double score)))
+  (let [term-count (count (lexical/query-terms term))]
+    (if (and (not exact?)
+             (> term-count 1)
+             (contains? container-kinds (:kind symbol)))
+      (* (if (> term-count 2) 0.70 0.85) (double score))
+      (double score))))
 
 (defn reexport-alias?
   "True for a thin var re-export alias enriched with sibling alias metadata."
@@ -105,7 +106,7 @@
   canonical target definition ranks ahead of its re-export alias."
   [exact? symbol score]
   (if (and (not exact?) (reexport-alias? symbol))
-    (* 0.88 (double score))
+    (* 0.72 (double score))
     (double score)))
 
 (defn canonical-platform-groups
@@ -146,7 +147,7 @@
          term-count (count terms)
          prose-query? (and (str/includes? trimmed " ") (> term-count 2))
          semantic-weight (if (and (seq lex-keys) (seq sem-keys) prose-query?)
-                           1.25
+                           1.60
                            1.0)
          sem-score-by-id (:semantic-score-by-id opts)
          score-aware? (boolean (and opts (seq lex-keys) (seq sem-keys) (seq sem-score-by-id)))
@@ -207,26 +208,36 @@
                                       (boolean (some #(lexical/verbatim-literal-match? term %)
                                                      syms-for-k)))
                    verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
+                   lit-spec-bonus (if lit?
+                                    (* 0.25 (lexical/literal-specificity lit-count enriched))
+                                    0.0)
                    lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
-                                verbatim-lit-bonus)
+                                verbatim-lit-bonus
+                                lit-spec-bonus)
                    lit-lex-priority? (and lit? single-token-query?
                                           (seq lex-keys) (seq sem-keys))
                    lex-weight (if lit-lex-priority? 1.8 1.0)
                    sem-weight (if lit-lex-priority? 0.25 semantic-weight)
-                   base-rrf (+ (* lex-weight (get lex-scores k 0.0))
-                               (* sem-weight (get sem-scores k 0.0))
-                               lit-bonus)
+                   lex-rrf (* lex-weight (get lex-scores k 0.0))
+                   sem-rrf (* sem-weight (get sem-scores k 0.0))
+                   base-rrf (+ lex-rrf sem-rrf lit-bonus)
                    raw-score (if (and score-aware? (not exact?) (not lit?))
-                               (let [norm-sem (cond
+                               (let [field-cov (lexical/field-weighted-coverage
+                                                terms weights (get field-stem-map k))
+                                     lex-factor (if prose-query?
+                                                  (min 1.0 (+ 0.25 (* 1.5 field-cov)))
+                                                  1.0)
+                                     norm-sem (cond
                                                 (nil? sem-raw) 0.0
                                                 (> sem-max sem-min) (/ (- sem-raw sem-min) (- sem-max sem-min))
                                                 (pos? sem-max) (/ sem-raw sem-max)
                                                 :else 0.0)
-                                     field-cov (lexical/field-weighted-coverage
-                                                terms weights (get field-stem-map k))
+                                     sem-scale (if prose-query? 0.040 0.025)
                                      shape-bonus (lexical/intent-shape-bonus term enriched)]
-                                 (+ base-rrf
-                                    (* 0.025 norm-sem)
+                                 (+ (* lex-factor lex-rrf)
+                                    sem-rrf
+                                    lit-bonus
+                                    (* sem-scale norm-sem)
                                     (* 0.025 field-cov)
                                     (* 0.15 shape-bonus)))
                                base-rrf)
