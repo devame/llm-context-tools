@@ -6,6 +6,7 @@
             [datalevin.core :as d]
             [llm-context.graph.read :as graph-read]
             [llm-context.semantic.reconcile :as semantic-reconcile]
+            [llm-context.source-role :as source-role]
             [llm-context.store :as store])
   (:import [java.io Closeable]))
 
@@ -271,6 +272,70 @@
          (sort-by (juxt :symbol-id :line :kind))
          vec)))
 
+(defn- merged-production-caller-counts [base-db overlay symbol-ids]
+  (if-not (seq symbol-ids)
+    {}
+    (let [ids (vec (distinct symbol-ids))
+          tombstone-syms (or (:tombstone-symbol-ids overlay) #{})
+          base-rows (d/q '[:find ?to-id ?from-id ?from-path
+                           :in $ [?to-id ...]
+                           :where
+                           [?to :symbol/id ?to-id]
+                           [?edge :edge/to ?to]
+                           [?edge :edge/kind ?k]
+                           [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                           [?edge :edge/from ?from]
+                           [?from :symbol/id ?from-id]
+                           [?from :symbol/file ?ff]
+                           [?ff :file/path ?from-path]]
+                         base-db ids)
+          by-target (reduce (fn [m [to-id from-id from-path]]
+                              (if (and (not (contains? tombstone-syms from-id))
+                                       (= :production (source-role/classify from-path)))
+                                (update m to-id (fnil conj #{}) from-id)
+                                m))
+                            {}
+                            base-rows)
+          missing-ov-callers (->> ids
+                                  (mapcat #(get-in overlay [:edges-by-to %]))
+                                  (filter #(contains? #{:edge.kind/calls :edge.kind/macro-invokes}
+                                                      (:edge/kind %)))
+                                  (map :edge/from)
+                                  (remove #(or (contains? (:symbols-by-id overlay) %)
+                                               (contains? tombstone-syms %)))
+                                  distinct
+                                  vec)
+          base-caller-paths (if (seq missing-ov-callers)
+                              (into {}
+                                    (d/q '[:find ?id ?path
+                                           :in $ [?id ...]
+                                           :where
+                                           [?s :symbol/id ?id]
+                                           [?s :symbol/file ?f]
+                                           [?f :file/path ?path]]
+                                         base-db missing-ov-callers))
+                              {})
+          by-target (reduce (fn [acc to-id]
+                              (reduce (fn [m edge]
+                                        (let [fid (:edge/from edge)]
+                                          (if (and (contains? #{:edge.kind/calls :edge.kind/macro-invokes}
+                                                              (:edge/kind edge))
+                                                   (not (contains? tombstone-syms fid)))
+                                            (let [fpath (or (:file (get-in overlay [:symbols-by-id fid]))
+                                                            (get base-caller-paths fid))]
+                                              (if (and fpath
+                                                       (= :production (source-role/classify fpath)))
+                                                (update m to-id (fnil conj #{}) fid)
+                                                m))
+                                            m)))
+                                      acc
+                                      (get-in overlay [:edges-by-to to-id])))
+                            by-target
+                            ids)]
+      (into {}
+            (map (fn [[to-id callers]] [to-id (count callers)]))
+            by-target))))
+
 (defn- merged-reference-summary [base-db overlay symbol-ids]
   (let [tombstoned (:tombstone-symbol-ids overlay)
         suppressed (:suppressed-reference-ids overlay)
@@ -449,6 +514,9 @@
 
   (-effects-for-symbols [_ symbol-ids]
     (merged-effects-for-symbols base-db overlay symbol-ids))
+
+  (-production-caller-counts [_ symbol-ids]
+    (merged-production-caller-counts base-db overlay symbol-ids))
 
   (-entry-points [_]
     (merged-entry-points base-db overlay))

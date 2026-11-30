@@ -7,17 +7,46 @@
             [llm-context.model.canonical-hash :as canonical-hash]
             [llm-context.model.ids :as ids]
             [llm-context.source :as source]
+            [llm-context.source-role :as source-role]
             [llm-context.store :as store])
   (:import [java.nio.charset StandardCharsets]
            [java.nio.file Files LinkOption Path]))
 
 (def ^:private relationship-labels
   {:edge.kind/calls "Calls"
+   :edge.kind/macro-invokes "Calls"
    :edge.kind/imports "Imports"
    :edge.kind/references "References"
    :edge.kind/contains "Contains"
    :edge.kind/extends "Extends"
    :edge.kind/implements "Implements"})
+
+(def ^:private container-kinds
+  #{:symbol.kind/namespace :symbol.kind/module})
+
+(defn collapse-module-doc
+  "Collapse whitespace and truncate a container docstring to 240 characters."
+  [doc]
+  (when-let [trimmed (some-> doc str/trim not-empty)]
+    (let [collapsed (str/replace trimmed #"\s+" " ")]
+      (if (> (count collapsed) 240)
+        (str (subs collapsed 0 237) "...")
+        collapsed))))
+
+(defn production-caller-qnames
+  "Keep distinct production caller qualified names from [qname file-path]
+  pairs, sorted and bounded to 8 entries."
+  [caller-rows]
+  (->> caller-rows
+       (keep (fn [[qname path]]
+               (when (and (not (str/blank? qname))
+                          (not (str/blank? path))
+                          (= :production (source-role/classify path)))
+                 qname)))
+       distinct
+       sort
+       (take 8)
+       vec))
 
 (def current-document-version 4)
 
@@ -84,13 +113,14 @@
 
 (defn- relationships-by-kind [relationships]
   (->> relationships
-       (group-by :kind)
-       (keep (fn [[kind values]]
+       (keep (fn [{:keys [kind target]}]
                (when-let [label (relationship-labels kind)]
-                 (let [targets (->> values (map :target) (remove str/blank?)
-                                    distinct sort)]
-                   (when (seq targets)
-                     (str label ": " (str/join ", " targets)))))))
+                 (when-not (str/blank? target)
+                   [label target]))))
+       (group-by first)
+       (map (fn [[label pairs]]
+              (let [targets (->> pairs (map second) distinct sort)]
+                (str label ": " (str/join ", " targets)))))
        sort))
 
 (defn- aggregate-lines [aggregates]
@@ -110,21 +140,31 @@
                (str ", ... " (- member-count (count shown)) " omitted")))]))
    aggregates))
 
-(defn- document-header [symbol file relationships aggregates]
-  (->> (concat
-        [(label-value "Language" (language-name (:file/language file)))
-         (label-value "Kind" (some-> (:symbol/kind symbol) name
-                                     (str/replace #"^symbol.kind/" "")))
-         (label-value "Name" (:symbol/name symbol))
-         (label-value "Qualified name" (:symbol/qualified-name symbol))
-         (label-value "File" (:file/path file))
-         (label-value "Signature" (:symbol/signature symbol))
-         (label-value "Documentation" (:symbol/doc symbol))
-         (label-value "Literals" (:symbol/literals symbol))]
-        (relationships-by-kind relationships)
-        (aggregate-lines aggregates))
-       (remove nil?)
-       (str/join "\n")))
+(defn- document-header
+  ([symbol file relationships aggregates]
+   (document-header symbol file relationships aggregates nil))
+  ([symbol file relationships aggregates {:keys [module-doc called-by effects]}]
+   (->> (concat
+         [(label-value "Language" (language-name (:file/language file)))
+          (label-value "Kind" (some-> (:symbol/kind symbol) name
+                                      (str/replace #"^symbol.kind/" "")))
+          (label-value "Name" (:symbol/name symbol))
+          (label-value "Qualified name" (:symbol/qualified-name symbol))
+          (label-value "File" (:file/path file))
+          (label-value "Signature" (:symbol/signature symbol))
+          (label-value "Documentation" (:symbol/doc symbol))
+          (label-value "Module documentation"
+                       (when-not (contains? container-kinds (:symbol/kind symbol))
+                         module-doc))
+          (label-value "Literals" (:symbol/literals symbol))]
+         (relationships-by-kind relationships)
+         [(label-value "Called by"
+                       (when (seq called-by) (str/join ", " called-by)))
+          (label-value "Effects"
+                       (when (seq effects) (str/join ", " effects)))]
+         (aggregate-lines aggregates))
+        (remove nil?)
+        (str/join "\n"))))
 
 (defn- split-long-piece [piece limit]
   (loop [remaining piece
@@ -230,18 +270,20 @@
 (defn build
   "Build one versioned semantic document from canonical graph data."
   ([lateon symbol file source relationships]
-   (build lateon symbol file source relationships []))
+   (build lateon symbol file source relationships [] {}))
   ([lateon symbol file source relationships aggregates]
-  (when-not (= current-document-version (:document-version lateon))
-    (throw
-     (ex-info "Configured semantic document version is incompatible with this runtime"
-              {:configured-version (:document-version lateon)
-               :required-version current-document-version})))
-  (let [body (extract-range source symbol)
-        header (document-header symbol file relationships aggregates)
-        chunks (render-chunks header body lateon)
-        hash (document-hash lateon chunks)
-        total (count chunks)]
+   (build lateon symbol file source relationships aggregates {}))
+  ([lateon symbol file source relationships aggregates enrichment]
+   (when-not (= current-document-version (:document-version lateon))
+     (throw
+      (ex-info "Configured semantic document version is incompatible with this runtime"
+               {:configured-version (:document-version lateon)
+                :required-version current-document-version})))
+   (let [body (extract-range source symbol)
+         header (document-header symbol file relationships aggregates enrichment)
+         chunks (render-chunks header body lateon)
+         hash (document-hash lateon chunks)
+         total (count chunks)]
     {:symbol-id (:symbol/id symbol)
      :file-id (:file/id file)
      :file-path (:file/path file)
@@ -380,22 +422,75 @@
 (defn- relationships-for-symbols [db symbol-ids]
   (if-not (seq symbol-ids)
     {}
-    (->> (d/q '[:find ?symbol-id ?kind ?target
+    (->> (d/q '[:find ?symbol-id ?kind ?target ?to-qname
                 :in $ [?symbol-id ...]
                 :where
                 [?symbol :symbol/id ?symbol-id]
                 [?edge :edge/from ?symbol]
                 [?edge :edge/kind ?kind]
-                [?edge :edge/target-text ?target]]
+                [?edge :edge/target-text ?target]
+                [?edge :edge/to ?to]
+                [(get-else $ ?to :symbol/qualified-name "") ?to-qname]]
               db (vec symbol-ids))
-         (reduce (fn [result [symbol-id kind target]]
+         (reduce (fn [result [symbol-id kind target to-qname]]
                    (update result symbol-id (fnil conj [])
-                           {:kind kind :target target}))
+                           {:kind kind
+                            :target (if (seq to-qname) to-qname target)}))
                  {})
          (into {}
                (map (fn [[symbol-id relationships]]
                       [symbol-id
                        (vec (sort-by (juxt :kind :target) relationships))]))))))
+
+(defn- module-doc-for-file [db file-eid]
+  (let [rows (d/q '[:find ?sid ?doc
+                    :in $ ?file
+                    :where
+                    [?s :symbol/file ?file]
+                    [?s :symbol/kind ?k]
+                    [(contains? #{:symbol.kind/namespace :symbol.kind/module} ?k)]
+                    [?s :symbol/id ?sid]
+                    [?s :symbol/doc ?doc]]
+                  db file-eid)]
+    (some->> rows
+             (sort-by first)
+             (keep (comp collapse-module-doc second))
+             first)))
+
+(defn- called-by-for-symbols [db symbol-ids]
+  (if-not (seq symbol-ids)
+    {}
+    (->> (d/q '[:find ?to-id ?from-qname ?from-path
+                :in $ [?to-id ...]
+                :where
+                [?to :symbol/id ?to-id]
+                [?edge :edge/to ?to]
+                [?edge :edge/kind ?k]
+                [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                [?edge :edge/from ?from]
+                [?from :symbol/qualified-name ?from-qname]
+                [?from :symbol/file ?ff]
+                [?ff :file/path ?from-path]]
+              db (vec symbol-ids))
+         (group-by first)
+         (into {}
+               (map (fn [[to-id rows]]
+                      [to-id
+                       (production-caller-qnames
+                        (map (fn [[_ q p]] [q p]) rows))]))))))
+
+(defn- effects-for-symbols [db symbol-ids]
+  (if-not (seq symbol-ids)
+    {}
+    (->> (graph-read/effects-for-symbols db symbol-ids)
+         (group-by :symbol-id)
+         (into {}
+               (map (fn [[sid effs]]
+                      [sid (->> effs
+                                (keep #(some-> (:kind %) name))
+                                distinct
+                                sort
+                                vec)]))))))
 
 (defn- project-file ^Path [project relative]
   (let [root ^Path (:root project)
@@ -434,25 +529,31 @@
         (decode-validated-bytes file-id file (Files/readAllBytes path))))))
 
 (defn- build-selected [db lateon file source-state symbols]
-  (let [relationships
-        (relationships-for-symbols db (mapv :symbol/id symbols))
-        aggregates
-        (graph-read/aggregates-for-symbols db (mapv :symbol/id symbols))
+  (let [symbol-ids (mapv :symbol/id symbols)
+        relationships (relationships-for-symbols db symbol-ids)
+        aggregates (graph-read/aggregates-for-symbols db symbol-ids)
+        module-doc (module-doc-for-file db (:db/id file))
+        called-by (called-by-for-symbols db symbol-ids)
+        effects (effects-for-symbols db symbol-ids)
         results
         (mapv
          (fn [symbol]
-           (try
-              {:document
-              (build lateon symbol file (:source-text source-state)
-                     (get relationships (:symbol/id symbol) [])
-                     (get aggregates (:symbol/id symbol) []))}
-             (catch clojure.lang.ExceptionInfo error
-               {:diagnostic
-                {:level :warning
-                 :kind :semantic-range-invalid
-                 :file (:file/path file)
-                 :symbol-id (:symbol/id symbol)
-                 :message (.getMessage error)}})))
+           (let [sid (:symbol/id symbol)]
+             (try
+               {:document
+                (build lateon symbol file (:source-text source-state)
+                       (get relationships sid [])
+                       (get aggregates sid [])
+                       {:module-doc module-doc
+                        :called-by (get called-by sid)
+                        :effects (get effects sid)})}
+               (catch clojure.lang.ExceptionInfo error
+                 {:diagnostic
+                  {:level :warning
+                   :kind :semantic-range-invalid
+                   :file (:file/path file)
+                   :symbol-id sid
+                   :message (.getMessage error)}}))))
          symbols)]
     (-> source-state
         (dissoc :source-text)

@@ -2,6 +2,8 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [llm-context.config :as config]
+            [llm-context.global.overlay :as overlay]
+            [llm-context.global.overlay-semantic :as overlay-semantic]
             [llm-context.model.ids :as ids]
             [llm-context.project :as project]
             [llm-context.semantic.document :as document]
@@ -285,7 +287,7 @@
   (let [small (document-build-operation-counts 10)
         large (document-build-operation-counts 200)]
     (is (= small large))
-    (is (= 5 (:query large)))
+    (is (= 8 (:query large)))
     (is (= 1 (:pull large)))
     (is (= 1 (:pull-many large)))
     (is (zero? (:transact large)))))
@@ -315,3 +317,132 @@
         (is (= 1 (count (:documents result))))
         (is (str/includes? (get-in result [:documents 0 :chunks 0 :text])
                            "\uFFFD"))))))
+
+(deftest enriched-document-headers-and-overlay-base-hash-parity
+  (let [root (Files/createTempDirectory
+              "llm-context-enriched-doc-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        long-doc (str "Transport\n  layer   " (apply str (repeat 260 "x")))
+        target-src "(ns app.core)\n(defn target-fn [] (helper) (wrap))\n(defn helper [] 1)\n(defmacro wrap [] 2)\n"
+        prod-src "(ns app.caller)\n(defn caller-1 [] :ok)\n"
+        test-src "(ns app.caller-test)\n(defn test-caller [] :ok)\n"
+        target-file (file "src/app/core.clj" target-src :language/clojure)
+        prod-file (file "src/app/caller.clj" prod-src :language/clojure)
+        test-file (file "test/app/caller_test.clj" test-src :language/clojure)
+        _ (doseq [[rel txt] [[(:file/path target-file) target-src]
+                             [(:file/path prod-file) prod-src]
+                             [(:file/path test-file) test-src]]
+                  :let [p (.resolve root ^String rel)]]
+            (Files/createDirectories (.getParent p)
+                                     (make-array java.nio.file.attribute.FileAttribute 0))
+            (spit (str p) txt))
+        ns-sym (assoc (symbol-entity target-file "symbol:ns" "app.core" 1 1 1 14)
+                      :symbol/qualified-name "app.core"
+                      :symbol/kind :symbol.kind/namespace
+                      :symbol/scope :scope/namespace
+                      :symbol/role :role/namespace
+                      :symbol/doc long-doc
+                      :symbol/indexable? true)
+        target-sym (symbol-entity target-file "symbol:target" "target-fn" 2 1 2 39)
+        helper-sym (assoc (symbol-entity target-file "symbol:helper" "helper" 3 1 3 18)
+                          :symbol/qualified-name "app.core/helper")
+        macro-sym (assoc (symbol-entity target-file "symbol:wrap" "wrap" 4 1 4 21)
+                         :symbol/qualified-name "app.core/wrap"
+                         :symbol/kind :symbol.kind/macro
+                         :symbol/role :role/macro)
+        prod-callers (mapv (fn [i]
+                             (assoc (symbol-entity prod-file (format "symbol:p%02d" i)
+                                                   (format "caller-%02d" i) 2 1 2 22)
+                                    :symbol/qualified-name (format "app.caller/caller-%02d" i)))
+                           (range 10))
+        test-caller (assoc (symbol-entity test-file "symbol:t0" "test-caller" 2 1 2 25)
+                           :symbol/qualified-name "app.caller-test/test-caller")
+        target-edges [{:entity/type :entity.type/edge
+                       :edge/id "edge:out-1"
+                       :edge/kind :edge.kind/calls
+                       :edge/from "symbol:target"
+                       :edge/to "symbol:helper"
+                       :edge/target-text "helper"
+                       :edge/resolution :resolution/exact
+                       :edge/confidence 1.0
+                       :edge/evidence :test}
+                      {:entity/type :entity.type/edge
+                       :edge/id "edge:out-2"
+                       :edge/kind :edge.kind/macro-invokes
+                       :edge/from "symbol:target"
+                       :edge/to "symbol:wrap"
+                       :edge/target-text "wrap"
+                       :edge/resolution :resolution/exact
+                       :edge/confidence 1.0
+                       :edge/evidence :test}]
+        target-effects [{:entity/type :entity.type/effect
+                         :effect/id "effect:1"
+                         :effect/kind :effect.kind/network
+                         :effect/symbol "symbol:target"
+                         :effect/detail "http"
+                         :effect/confidence 1.0
+                         :source/start-line 2}
+                        {:entity/type :entity.type/effect
+                         :effect/id "effect:2"
+                         :effect/kind :effect.kind/logging
+                         :effect/symbol "symbol:target"
+                         :effect/detail "log"
+                         :effect/confidence 1.0
+                         :source/start-line 2}]
+        prod-edges (mapv (fn [i]
+                           {:entity/type :entity.type/edge
+                            :edge/id (format "edge:in-%02d" i)
+                            :edge/kind (if (odd? i) :edge.kind/macro-invokes :edge.kind/calls)
+                            :edge/from (format "symbol:p%02d" i)
+                            :edge/to "symbol:target"
+                            :edge/target-text "app.core/target-fn"
+                            :edge/resolution :resolution/exact
+                            :edge/confidence 1.0
+                            :edge/evidence :test})
+                         (range 10))
+        test-edge {:entity/type :entity.type/edge
+                   :edge/id "edge:in-test"
+                   :edge/kind :edge.kind/calls
+                   :edge/from "symbol:t0"
+                   :edge/to "symbol:target"
+                   :edge/target-text "app.core/target-fn"
+                   :edge/resolution :resolution/exact
+                   :edge/confidence 1.0
+                   :edge/evidence :test}
+        settings (config/defaults)]
+    (store/with-store [graph project settings]
+      (store/replace-file! graph target-file
+                           (concat [ns-sym target-sym helper-sym macro-sym]
+                                   target-edges target-effects))
+      (store/replace-file! graph prod-file (concat prod-callers prod-edges))
+      (store/replace-file! graph test-file [test-caller test-edge])
+      (let [built (document/build-file graph project lateon (:file/id target-file))
+            by-sid (into {} (map (juxt :symbol-id identity)) (:documents built))
+            target-text (get-in by-sid ["symbol:target" :chunks 0 :text])
+            ns-text (get-in by-sid ["symbol:ns" :chunks 0 :text])
+            overlay-data {:version overlay/overlay-version
+                          :tombstone-paths #{(:file/path target-file)}
+                          :tombstone-file-ids #{(:file/id target-file)}
+                          :tombstone-symbol-ids #{"symbol:ns" "symbol:target" "symbol:helper" "symbol:wrap"}
+                          :removed-symbol-ids #{}
+                          :suppressed-reference-ids #{}
+                          :tombstoned-base-counts {}
+                          :files {(:file/path target-file) target-file}
+                          :entities (vec (concat [ns-sym target-sym helper-sym macro-sym]
+                                                 target-edges target-effects))}
+            ov (#'overlay/index-overlay (store/database graph) overlay-data root)
+            ov-docs (overlay-semantic/build-overlay-documents graph ov settings)
+            ov-by-sid (into {} (map (juxt :symbol-id identity)) ov-docs)]
+        (is (str/includes? target-text "Module documentation: Transport layer "))
+        (is (str/includes? target-text "..."))
+        (is (not (str/includes? ns-text "Module documentation:")))
+        (is (str/includes? target-text "Calls: app.core/helper, app.core/wrap"))
+        (is (str/includes? target-text
+                           (str "Called by: "
+                                (str/join ", " (map #(format "app.caller/caller-%02d" %) (range 8))))))
+        (is (not (str/includes? target-text "caller-08")))
+        (is (not (str/includes? target-text "test-caller")))
+        (is (str/includes? target-text "Effects: logging, network"))
+        (is (= (into {} (map (fn [[k v]] [k (:document-hash v)])) by-sid)
+               (into {} (map (fn [[k v]] [k (:document-hash v)])) ov-by-sid)))))))

@@ -671,9 +671,12 @@
                 lexical-ids (if (= :lateon-only mode) [] (vec (keep :id lexical-results)))
                 all-ids (distinct (concat lexical-ids semantic-ids))
                 all-syms (graph-read/symbols-by-ids db all-ids)
+                caller-counts (when (= :hybrid mode)
+                                (graph-read/production-caller-counts db all-ids))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)
-                                                  {:semantic-score-by-id sem-score-by-id}))
+                                                  {:semantic-score-by-id sem-score-by-id
+                                                   :caller-counts caller-counts}))
                 raw-count (+ (count raw-base) (count ov-cands))
                 accepted-count (count all-semantic)
                 rejected-count (max 0 (- (count raw-base) (count fresh-base)))

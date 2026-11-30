@@ -4,7 +4,8 @@
   Functions in this namespace accept an immutable Datalevin database value.
   Selection, joins, aggregation, and graph-neighborhood discovery stay in
   Datalevin; callers receive only bounded domain records."
-  (:require [datalevin.core :as d]))
+  (:require [datalevin.core :as d]
+            [llm-context.source-role :as source-role]))
 
 (defprotocol OverlayReadable
   "Optional read backend implemented by merged base+overlay database views."
@@ -26,6 +27,7 @@
   (-topics-by-ids [db ids])
   (-reference-summary [db symbol-ids])
   (-effects-for-symbols [db symbol-ids])
+  (-production-caller-counts [db symbol-ids])
   (-entry-points [db])
   (-summary-entry-points [db])
   (-summary-effects [db])
@@ -116,6 +118,7 @@
     :symbol/analyzer
     :symbol/scope
     :symbol/role
+    :symbol/private?
     :symbol/signature
     :symbol/doc
     :symbol/literals
@@ -143,7 +146,10 @@
         (assoc :doc (:symbol/doc entity))
 
         (:symbol/literals entity)
-        (assoc :literals (:symbol/literals entity))))))
+        (assoc :literals (:symbol/literals entity))
+
+        (true? (:symbol/private? entity))
+        (assoc :private? true)))))
 
 (defn symbol-by-id [db id]
   (if (satisfies? OverlayReadable db)
@@ -472,6 +478,34 @@
                    :confidence confidence :file file :line line}))
            (sort-by (juxt :symbol-id :line :kind))
            vec))))
+
+(defn production-caller-counts
+  "Return {symbol-id distinct-production-caller-count} for exact calls and
+  macro invocations originating from production source files."
+  [db symbol-ids]
+  (if (satisfies? OverlayReadable db)
+    (-production-caller-counts db symbol-ids)
+    (if-not (seq symbol-ids)
+      {}
+      (->> (d/q '[:find ?to-id ?from-id ?from-path
+                  :in $ [?to-id ...]
+                  :where
+                  [?to :symbol/id ?to-id]
+                  [?edge :edge/to ?to]
+                  [?edge :edge/kind ?k]
+                  [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                  [?edge :edge/from ?from]
+                  [?from :symbol/id ?from-id]
+                  [?from :symbol/file ?ff]
+                  [?ff :file/path ?from-path]]
+                db (vec (distinct symbol-ids)))
+           (keep (fn [[to-id from-id from-path]]
+                   (when (= :production (source-role/classify from-path))
+                     [to-id from-id])))
+           (group-by first)
+           (into {}
+                 (map (fn [[to-id pairs]]
+                        [to-id (count (distinct (map second pairs)))])))))))
 
 (defn entry-points [db]
   (if (satisfies? OverlayReadable db)
