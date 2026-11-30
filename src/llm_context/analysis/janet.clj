@@ -22,12 +22,15 @@
 (def import-forms #{"import" "use"})
 (def scope-forms #{"do"})
 (def function-forms #{"fn"})
-(def sequential-binding-forms #{"let" "letn" "with-vars"})
-(def single-binding-forms #{"for"})
+(def sequential-binding-forms #{"let" "letn" "with-vars" "with-dyns" "when-let"})
+(def single-binding-forms #{"for" "forv"})
 (def quoted-forms #{"quote" "quasiquote"})
 
 (defn- walk [node]
   (tree-seq #(seq (:children %)) :children node))
+
+(defn- non-comment-children [node]
+  (remove #(= "comment" (:type %)) (:children node)))
 
 (defn- text
   [source-bytes node]
@@ -35,6 +38,18 @@
         end (min (alength source-bytes) (:end-byte node))]
     (String. source-bytes start (max 0 (- end start))
              StandardCharsets/UTF_8)))
+
+(defn- strip-backtick-delimiters [s]
+  (when (and (string? s) (>= (count s) 2))
+    (let [n (count s)
+          k (loop [i 0]
+              (if (and (< i n) (= \` (.charAt ^String s i)))
+                (recur (inc i))
+                i))]
+      (if (and (pos? k) (>= n (* 2 k))
+               (= (subs s 0 k) (subs s (- n k))))
+        (subs s k (- n k))
+        s))))
 
 (defn- literal
   "Extract a Janet atom directly from the concrete syntax node. String
@@ -50,6 +65,15 @@
                            (= \" (last value)))
                     (subs value 1 (dec (count value)))
                     value)
+        "buf_lit" (if (and (>= (count value) 3)
+                           (str/starts-with? value "@\"")
+                           (= \" (last value)))
+                    (subs value 2 (dec (count value)))
+                    value)
+        "long_str_lit" (strip-backtick-delimiters value)
+        "long_buf_lit" (if (str/starts-with? value "@")
+                         (strip-backtick-delimiters (subs value 1))
+                         value)
         nil))))
 
 (defn- child [node index]
@@ -57,7 +81,7 @@
 
 (defn- form-name [source-bytes node]
   (when (= "par_tup_lit" (:type node))
-    (literal source-bytes (child node 0))))
+    (literal source-bytes (first (non-comment-children node)))))
 
 (defn- range-data [node]
   (assoc
@@ -140,8 +164,20 @@
         (str/replace "\\r" "\r")
         (str/replace "\\t" "\t"))))
 
+(defn- docstring-node-text [source-bytes node]
+  (case (:type node)
+    "str_lit" (some-> (literal source-bytes node) unescape-janet-string str/trim not-empty)
+    "long_str_lit" (some-> (literal source-bytes node) str/trim not-empty)
+    nil))
+
+(defn- literal-node-value [source-bytes node]
+  (case (:type node)
+    ("str_lit" "buf_lit") (some-> (literal source-bytes node) unescape-janet-string)
+    ("long_str_lit" "long_buf_lit" "kwd_lit") (literal source-bytes node)
+    nil))
+
 (defn- definition-metadata [source-bytes node kind]
-  (let [children (remove #(= "comment" (:type %)) (drop 2 (:children node)))]
+  (let [children (drop 2 (non-comment-children node))]
     (if (contains? #{:symbol.kind/function :symbol.kind/macro} kind)
       (let [arg-node (fn-signature-node source-bytes node)
             pre-arg (if arg-node
@@ -150,17 +186,13 @@
             post-arg (if arg-node
                        (next (drop-while #(not (identical? arg-node %)) children))
                        children)
-            meta-doc (some #(when (= "str_lit" (:type %))
-                              (some-> (literal source-bytes %) unescape-janet-string str/trim not-empty))
-                           pre-arg)
+            meta-doc (some #(docstring-node-text source-bytes %) pre-arg)
             first-body (first post-arg)
-            body-doc (when (and (>= (count post-arg) 2)
-                                (= "str_lit" (:type first-body)))
-                       (some-> (literal source-bytes first-body) unescape-janet-string str/trim not-empty))
+            body-doc (when (>= (count post-arg) 2)
+                       (docstring-node-text source-bytes first-body))
             doc (or meta-doc body-doc)
             body-for-lits (if body-doc (rest post-arg) post-arg)
-            raw-lits (keep #(when (= "str_lit" (:type %))
-                              (some-> (literal source-bytes %) unescape-janet-string))
+            raw-lits (keep #(literal-node-value source-bytes %)
                            (mapcat walk body-for-lits))
             sig (when arg-node
                   (-> (text source-bytes arg-node) (str/replace #"\s+" " ") str/trim not-empty))]
@@ -168,13 +200,10 @@
          :doc doc
          :literals (literals/join-distinctive-literals raw-lits)})
       (let [meta-nodes (butlast children)
-            doc (some #(when (= "str_lit" (:type %))
-                         (some-> (literal source-bytes %) unescape-janet-string str/trim not-empty))
-                      meta-nodes)
+            doc (some #(docstring-node-text source-bytes %) meta-nodes)
             val-node (last children)
             raw-lits (when val-node
-                       (keep #(when (= "str_lit" (:type %))
-                                (some-> (literal source-bytes %) unescape-janet-string))
+                       (keep #(literal-node-value source-bytes %)
                              (walk val-node)))]
         {:signature nil
          :doc doc
@@ -327,7 +356,7 @@
 
     (= "sym_lit" (:type node))
     (let [name (literal source-bytes node)]
-      (if (contains? #{"&" "&opt" "&keys"} name) [] [node]))
+      (if (contains? #{"&" "&opt" "&keys" "&named"} name) [] [node]))
 
     (contains? #{"struct_lit" "tbl_lit"} (:type node))
     (->> (:children node)
@@ -438,7 +467,8 @@
                   (if (= :symbol.kind/macro (:symbol/kind symbol))
                     :macro :value)
                   :symbol symbol}))
-        nil)
+        (swap! (peek frames) assoc ::external-wildcard-import
+               {:category :external-wildcard}))
       (bind! frames [prefix]
              (if module
                {:category :project-alias :module module}
@@ -518,6 +548,10 @@
                (reference kind owner target :external
                           :janet-external-module node target)
 
+               (lookup-binding frames ::external-wildcard-import)
+               (reference kind owner target :external
+                          :janet-external-wildcard-import node target)
+
                :else
                (reference kind owner target :unresolved
                           :janet-lexical-module-resolution node
@@ -525,18 +559,52 @@
 
 (defn- analyze-binding-vector!
   [context binding-node frames owner]
-  (doseq [[pattern value] (partition-all 2 (:children binding-node))]
+  (doseq [[pattern value] (partition-all 2 (non-comment-children binding-node))]
     (when value
       (analyze-node! context value frames owner))
     (bind! frames (binding-symbols (:source-bytes context) pattern)
            {:category :lexical :kind :value})))
 
+(defn- analyze-quasiquoted!
+  [context node frames owner depth]
+  (case (:type node)
+    ("quote_lit" "comment") nil
+
+    ("unquote_lit" "splice_lit")
+    (let [kids (non-comment-children node)]
+      (if (= 1 depth)
+        (analyze-sequence! context kids frames owner)
+        (doseq [c kids]
+          (analyze-quasiquoted! context c frames owner (dec depth)))))
+
+    "qq_lit"
+    (doseq [c (non-comment-children node)]
+      (analyze-quasiquoted! context c frames owner (inc depth)))
+
+    (doseq [c (non-comment-children node)]
+      (analyze-quasiquoted! context c frames owner depth))))
+
+(def ^:private short-fn-param-names
+  ["$" "$0" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "$args"])
+
 (defn- analyze-node!
   [context node frames owner]
   (let [source-bytes (:source-bytes context)
         form (form-name source-bytes node)
-        children (:children node)]
+        forms (vec (non-comment-children node))
+        form-at #(nth forms % nil)]
     (cond
+      (= "quote_lit" (:type node))
+      nil
+
+      (= "qq_lit" (:type node))
+      (analyze-quasiquoted! context node frames owner 1)
+
+      (= "short_fn_lit" (:type node))
+      (let [scope-frames (conj frames (atom {}))]
+        (bind! scope-frames short-fn-param-names {:category :lexical :kind :parameter})
+        (analyze-sequence! context forms scope-frames owner))
+
       (contains? quoted-forms form)
       nil
 
@@ -547,45 +615,97 @@
       (analyze-definition! context node frames owner nil)
 
       (contains? function-forms form)
-      (let [named? (and (= "sym_lit" (:type (child node 1)))
-                        (= "sqr_tup_lit" (:type (child node 2))))
-            arguments (child node (if named? 2 1))
+      (let [named? (and (= "sym_lit" (:type (form-at 1)))
+                        (= "sqr_tup_lit" (:type (form-at 2))))
+            arguments (form-at (if named? 2 1))
             function-name (when named?
-                            (literal source-bytes (child node 1)))]
+                            (literal source-bytes (form-at 1)))]
         (analyze-function! context node frames owner arguments
-                           (drop (if named? 3 2) children)
+                           (drop (if named? 3 2) forms)
                            function-name))
 
       (contains? scope-forms form)
-      (analyze-sequence! context (rest children)
+      (analyze-sequence! context (rest forms)
                          (conj frames (atom {})) owner)
 
       (= "if" form)
       (do
-        (when-let [condition (child node 1)]
+        (when-let [condition (form-at 1)]
           (analyze-node! context condition frames owner))
-        (doseq [branch (drop 2 children)]
+        (doseq [branch (drop 2 forms)]
           (analyze-node! context branch
                          (conj frames (atom {})) owner)))
 
+      (= "if-let" form)
+      (let [then-frame (conj frames (atom {}))
+            bindings (form-at 1)
+            then-branch (form-at 2)
+            else-branches (drop 3 forms)]
+        (when (= "sqr_tup_lit" (:type bindings))
+          (analyze-binding-vector! context bindings then-frame owner))
+        (when then-branch
+          (analyze-node! context then-branch then-frame owner))
+        (doseq [branch else-branches]
+          (analyze-node! context branch (conj frames (atom {})) owner)))
+
       (= "while" form)
       (do
-        (when-let [condition (child node 1)]
+        (when-let [condition (form-at 1)]
           (analyze-node! context condition frames owner))
-        (analyze-sequence! context (drop 2 children)
+        (analyze-sequence! context (drop 2 forms)
                            (conj frames (atom {})) owner))
 
       (contains? sequential-binding-forms form)
       (let [scope-frames (conj frames (atom {}))
-            bindings (child node 1)]
+            bindings (form-at 1)]
         (when (= "sqr_tup_lit" (:type bindings))
           (analyze-binding-vector! context bindings scope-frames owner))
-        (analyze-sequence! context (drop 2 children) scope-frames owner))
+        (analyze-sequence! context (drop 2 forms) scope-frames owner))
+
+      (= "with-syms" form)
+      (let [scope-frames (conj frames (atom {}))]
+        (when-let [syms-node (form-at 1)]
+          (bind! scope-frames (binding-symbols source-bytes syms-node)
+                 {:category :lexical :kind :value}))
+        (analyze-sequence! context (drop 2 forms) scope-frames owner))
+
+      (= "try" form)
+      (do
+        (when-let [body (form-at 1)]
+          (analyze-node! context body (conj frames (atom {})) owner))
+        (doseq [clause (drop 2 forms)]
+          (let [clause-forms (non-comment-children clause)
+                head (first clause-forms)]
+            (if (and (= "par_tup_lit" (:type clause))
+                     (= "sqr_tup_lit" (:type head)))
+              (let [catch-frames (conj frames (atom {}))]
+                (bind! catch-frames (binding-symbols source-bytes head)
+                       {:category :lexical :kind :value})
+                (analyze-sequence! context (rest clause-forms) catch-frames owner))
+              (analyze-node! context clause (conj frames (atom {})) owner)))))
+
+      (= "match" form)
+      (do
+        (when-let [expr (form-at 1)]
+          (analyze-node! context expr frames owner))
+        (doseq [pair (partition-all 2 (drop 2 forms))]
+          (if (= 2 (count pair))
+            (let [[pat body] pair
+                  match-frames (conj frames (atom {}))
+                  pat-kids (when (= "par_tup_lit" (:type pat))
+                             (vec (non-comment-children pat)))
+                  pat-node (if (seq pat-kids) (first pat-kids) pat)]
+              (bind! match-frames (binding-symbols source-bytes pat-node)
+                     {:category :lexical :kind :value})
+              (when (seq (rest pat-kids))
+                (analyze-sequence! context (rest pat-kids) match-frames owner))
+              (analyze-node! context body match-frames owner))
+            (analyze-node! context (first pair) frames owner))))
 
       (contains? #{"each" "eachk" "eachp"} form)
-      (let [binding-node (child node 1)
-            value-node (child node 2)
-            body (drop 3 children)
+      (let [binding-node (form-at 1)
+            value-node (form-at 2)
+            body (drop 3 forms)
             scope-frames (conj frames (atom {}))]
         (when value-node
           (analyze-node! context value-node frames owner))
@@ -595,9 +715,9 @@
 
       (= "loop" form)
       (let [scope-frames (conj frames (atom {}))
-            bindings (child node 1)]
+            bindings (form-at 1)]
         (when (= "sqr_tup_lit" (:type bindings))
-          (loop [remaining (:children bindings)]
+          (loop [remaining (non-comment-children bindings)]
             (when (seq remaining)
               (let [pattern-or-modifier (first remaining)]
                 (if (= "kwd_lit" (:type pattern-or-modifier))
@@ -618,42 +738,50 @@
                            (binding-symbols source-bytes pattern-or-modifier)
                            {:category :lexical :kind :value})
                     (recur (drop 3 remaining))))))))
-        (analyze-sequence! context (drop 2 children) scope-frames owner))
+        (analyze-sequence! context (drop 2 forms) scope-frames owner))
 
       (= "with" form)
       (let [scope-frames (conj frames (atom {}))
-            binding-form (child node 1)
-            [pattern constructor destructor] (:children binding-form)]
+            binding-form (form-at 1)
+            [pattern constructor destructor] (non-comment-children binding-form)]
         (when constructor
           (analyze-node! context constructor frames owner))
         (when destructor
           (analyze-node! context destructor frames owner))
         (bind! scope-frames (binding-symbols source-bytes pattern)
                {:category :lexical :kind :value})
-        (analyze-sequence! context (drop 2 children) scope-frames owner))
+        (analyze-sequence! context (drop 2 forms) scope-frames owner))
 
       (contains? single-binding-forms form)
       (let [scope-frames (conj frames (atom {}))]
-        (analyze-sequence! context (take 2 (drop 2 children)) frames owner)
+        (analyze-sequence! context (take 2 (drop 2 forms)) frames owner)
         (bind! scope-frames
-               (binding-symbols source-bytes (child node 1))
+               (binding-symbols source-bytes (form-at 1))
                {:category :lexical :kind :value})
-        (analyze-sequence! context (drop 4 children) scope-frames owner))
+        (analyze-sequence! context (drop 4 forms) scope-frames owner))
 
       (= "par_tup_lit" (:type node))
-      (do
-        (when (and (seq form)
-                   (not (contains? (:special-forms @catalog) form))
-                   (not (contains? (:binding-forms @catalog) form))
-                   (not (contains? (:definition-forms @catalog) form))
-                   (not (contains? import-forms form)))
+      (let [head (first forms)]
+        (cond
+          (= "kwd_lit" (:type head))
+          (swap! (:facts context) conj
+                 (reference :edge.kind/calls owner (literal source-bytes head) :dynamic
+                            :janet-keyword-dispatch node nil))
+
+          (and (seq form)
+               (not (contains? (:special-forms @catalog) form))
+               (not (contains? (:binding-forms @catalog) form))
+               (not (contains? (:definition-forms @catalog) form))
+               (not (contains? import-forms form)))
           (emit-call! context node frames owner form))
         (analyze-sequence! context
-                           (if form (rest children) children)
+                           (if (or form (= "kwd_lit" (:type head)))
+                             (rest forms)
+                             forms)
                            frames owner))
 
       :else
-      (analyze-sequence! context children frames owner))))
+      (analyze-sequence! context forms frames owner))))
 
 (defn- parse-input [parser-provider input]
   (let [{:keys [root]}

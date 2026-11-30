@@ -113,3 +113,65 @@
     (is (= "DATE_COMMAND_RULES" (:symbol/literals fn-entity)))
     (is (str/includes? (schema/symbol-search-text fn-entity) "DATE_COMMAND_RULES"))
     (is (str/includes? (get-in doc [:chunks 0 :text]) "Literals: DATE_COMMAND_RULES"))))
+
+(deftest extract-literals-keywords-filtering-and-priority
+  (let [filler (str/join " " (map #(format "\"compound-item-%02d\"" %) (range 70)))
+        src (str "(defn handle-flow [m]\n"
+                 "  \"Docstring :doc/ignored SKIP_DOC.\"\n"
+                 "  ; :comment/ignored \"SKIP_COMMENT\"\n"
+                 "  (let [rx #\":regex/ignored \\\"SKIP_REGEX\\\"\"\n"
+                 "        ch \\\" kw-ch \\:]\n"
+                 "    {:generic [:id :type :else :name :ok :error]\n"
+                 "     :compound :happy-path-mode\n"
+                 "     :items [" filler "]\n"
+                 "     :target :file-flow/target\n"
+                 "     :sym :entity.type/symbol\n"
+                 "     :key (get m \"UPPER_SNAKE_KEY\")}))")
+        extracted (literals/extract-literals src "Docstring :doc/ignored SKIP_DOC.")
+        tokens (set (str/split extracted #" "))]
+    (is (string? extracted))
+    (is (<= (count tokens) 64))
+    (is (contains? tokens "UPPER_SNAKE_KEY"))
+    (is (contains? tokens ":file-flow/target"))
+    (is (contains? tokens ":entity.type/symbol"))
+    (is (not (contains? tokens ":id")))
+    (is (not (contains? tokens ":type")))
+    (is (not (contains? tokens ":else")))
+    (is (not (contains? tokens ":doc/ignored")))
+    (is (not (contains? tokens "SKIP_DOC")))
+    (is (not (contains? tokens ":comment/ignored")))
+    (is (not (contains? tokens "SKIP_COMMENT")))
+    (is (not (contains? tokens ":regex/ignored")))
+    (is (not (contains? tokens "SKIP_REGEX")))))
+
+(deftest janet-extracts-long-strings-buffers-and-distinctive-keywords
+  (let [root (Files/createTempDirectory
+              "llm-context-janet-lits-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        path (.resolve root "lits.janet")
+        content (str "(def sql-query ``CPYF_TARGET_QUERY``)\n\n"
+                     "(def buf-val @\"BUFFER_MODE_KEY\")\n\n"
+                     "(def long-buf @``LONG_BUFFER_RULES``)\n\n"
+                     "(defn dispatch-rule [opts]\n"
+                     "  (if (= (get opts :happy-path-mode) :date-command-rules)\n"
+                     "    :ok\n"
+                     "    :id))\n")
+        _ (spit (str path) content)
+        file {:path path :relative-path "lits.janet" :language :language/janet
+              :content content
+              :size (count (.getBytes content java.nio.charset.StandardCharsets/UTF_8))
+              :modified-at 1}
+        result (janet/analyze (project/context (str root)) [file])
+        symbols (->> (:outputs result)
+                     (mapcat :entities)
+                     (filter #(= :entity.type/symbol (:entity/type %)))
+                     (into {} (map (juxt :symbol/name identity))))]
+    (is (= "CPYF_TARGET_QUERY" (get-in symbols ["sql-query" :symbol/literals])))
+    (is (= "BUFFER_MODE_KEY" (get-in symbols ["buf-val" :symbol/literals])))
+    (is (= "LONG_BUFFER_RULES" (get-in symbols ["long-buf" :symbol/literals])))
+    (let [lits (get-in symbols ["dispatch-rule" :symbol/literals])
+          toks (set (str/split (or lits "") #" "))]
+      (is (contains? toks ":happy-path-mode"))
+      (is (contains? toks ":date-command-rules"))
+      (is (not (contains? toks ":ok")))
+      (is (not (contains? toks ":id"))))))

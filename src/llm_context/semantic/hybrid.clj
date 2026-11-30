@@ -13,7 +13,7 @@
 
 ;; Smaller k keeps top-ranked single-channel hits ahead of noisy tail hits
 ;; that appear near rank 30+ in both FTS and LateOn.
-(def rrf-k 12.0)
+(def rrf-k 8.0)
 
 (def collapse-platforms lexical/collapse-platforms)
 
@@ -122,6 +122,10 @@
         lex-set (set lex-keys)
         sem-set (set sem-keys)
         trimmed (str/trim (or term ""))
+        term-count (count (lexical/query-terms term))
+        semantic-weight (if (and (seq lex-keys) (seq sem-keys) (> term-count 2))
+                          1.25
+                          1.0)
         all-keys (distinct (concat lex-keys sem-keys))]
     (->> all-keys
          (keep
@@ -139,17 +143,18 @@
                                      (keep :platform)
                                      distinct
                                      vec)
+                      enriched (lexical/merge-platform-metadata symbol syms-for-k)
                       exact? (boolean (some #(lexical/exact-identifier-match? term %)
                                             syms-for-k))
                       lit? (boolean (some #(lexical/exact-literal-match? term %)
                                           syms-for-k))
                       tier (cond exact? 0 lit? 1 :else 2)
                       raw-rrf (+ (get lex-scores k 0.0)
-                                 (get sem-scores k 0.0))
+                                 (* semantic-weight (get sem-scores k 0.0)))
                       score (if (or exact? lit?)
                               (double raw-rrf)
-                              (container-damping term false symbol raw-rrf))]
-                  (cond-> (assoc symbol
+                              (container-damping term false enriched raw-rrf))]
+                  (cond-> (assoc enriched
                                  :matched-by (matched-sources k lex-set sem-set)
                                  :score score
                                  ::tier tier)

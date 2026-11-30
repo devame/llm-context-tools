@@ -10,6 +10,7 @@
             [llm-context.global.git :as git]
             [llm-context.global.lifecycle :as lifecycle]
             [llm-context.global.maintenance :as maintenance]
+            [llm-context.global.overlay-semantic :as overlay-semantic]
             [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
             [llm-context.global.server :as server]
@@ -940,3 +941,35 @@
               (is (str/includes? (:value ctx-resp) "supported-modes"))))) )
       (finally
         (delete-tree! tmp)))))
+
+(deftest overlay-max-sim-score-and-parallel-scoring-match-reference
+  (let [make-emb (fn [tokens dim seed]
+                   (let [arr (float-array (* tokens dim))]
+                     (dotimes [i (alength arr)]
+                       (aset-float arr i (float (/ (- (mod (+ seed (* i 17)) 41) 20) 19.0))))
+                     {:tokens tokens :dimension dim :values arr}))
+        ref-max-sim (fn [{qt :tokens qd :dimension ^floats qv :values}
+                         {dt :tokens dd :dimension ^floats dv :values}]
+                      (reduce + 0.0
+                              (for [qi (range qt)]
+                                (apply max
+                                       (for [di (range dt)]
+                                         (reduce + 0.0
+                                                 (for [k (range qd)]
+                                                   (* (double (aget qv (+ (* qi qd) k)))
+                                                      (double (aget dv (+ (* di dd) k)))))))))))
+        q-odd (make-emb 3 127 7)
+        d-odd (make-emb 5 127 13)
+        expected-odd (ref-max-sim q-odd d-odd)
+        actual-odd (overlay-semantic/max-sim-score q-odd d-odd)
+        q-par (make-emb 4 128 3)
+        entries (mapv (fn [idx]
+                        {:chunk-key idx
+                         :embedding (make-emb 6 128 (+ 11 (* idx 5)))})
+                      (range 70))
+        ^doubles parallel-scores (#'overlay-semantic/score-overlay-entries q-par entries)]
+    (is (< (Math/abs (- (double actual-odd) (double expected-odd))) 1.0e-5))
+    (is (= 70 (alength parallel-scores)))
+    (dotimes [idx 70]
+      (let [expected (overlay-semantic/max-sim-score q-par (:embedding (nth entries idx)))]
+        (is (< (Math/abs (- (aget parallel-scores idx) (double expected))) 1.0e-9))))))

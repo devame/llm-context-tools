@@ -158,39 +158,29 @@
   ([db term]
    (if (satisfies? OverlayReadable db)
      (-exact-symbols db term)
-     (let [eids
-           (d/q '[:find [?symbol ...]
-                  :in $ ?term
-                  :where
-                  (or [?symbol :symbol/id ?term]
-                      [?symbol :symbol/name ?term]
-                      [?symbol :symbol/qualified-name ?term])]
-                db term)]
-       (->> (if (seq eids) (d/pull-many db symbol-pull eids) [])
-            (map symbol-record)
-            (sort-by (juxt :qualified-name :id))
-            vec))))
+     (exact-symbols db term nil)))
   ([db term limit]
    (if (satisfies? OverlayReadable db)
      (-exact-symbols db term limit)
-     (let [rows
-           (d/q
-            (conj
-             '[:find ?qualified ?id ?symbol
-               :in $ ?term
-               :where
-               (or [?symbol :symbol/id ?term]
-                   [?symbol :symbol/name ?term]
-                   [?symbol :symbol/qualified-name ?term])
-               [?symbol :symbol/id ?id]
-               [?symbol :symbol/qualified-name ?qualified]
-               :order-by [?qualified :asc ?id :asc]
-               :limit]
-             (long limit))
-            db term)
-           eids (mapv #(nth % 2) rows)]
-       (mapv symbol-record
-             (if (seq eids) (d/pull-many db symbol-pull eids) []))))))
+     (let [eids (->> (concat
+                      (d/q '[:find [?symbol ...]
+                             :in $ ?term
+                             :where [?symbol :symbol/id ?term]]
+                           db term)
+                      (d/q '[:find [?symbol ...]
+                             :in $ ?term
+                             :where [?symbol :symbol/name ?term]]
+                           db term)
+                      (d/q '[:find [?symbol ...]
+                             :in $ ?term
+                             :where [?symbol :symbol/qualified-name ?term]]
+                           db term))
+                     distinct
+                     vec)
+           sorted (->> (if (seq eids) (d/pull-many db symbol-pull eids) [])
+                       (map symbol-record)
+                       (sort-by (juxt :qualified-name :id)))]
+       (vec (if limit (take limit sorted) sorted))))))
 
 (defn symbols-by-ids [db ids]
   (if (satisfies? OverlayReadable db)

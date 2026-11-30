@@ -602,3 +602,73 @@
         (is (= "eval/dispatch-eval-statement" (:qualified-name (first lit-hits))))
         (is (= "eval/ovrdbf-apply" (:qualified-name (first idf-hits))))
         (is (= ["eval/dispatch-eval-statement"] (mapv :name rare-callers)))))))
+
+(deftest cljc-callers-expand-across-platforms-and-unresolved-filters
+  (let [root (Files/createTempDirectory "llm-context-cljc-callers-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        cljc-file {:entity/type :entity.type/file :file/id "file:src/shared.cljc"
+                   :file/path "src/shared.cljc" :file/language :language/clojure-common
+                   :file/content-hash (ids/content-hash "shared-cljc")
+                   :file/size 300 :file/modified-at 1}
+        cljs-file {:entity/type :entity.type/file :file/id "file:src/ui.cljs"
+                   :file/path "src/ui.cljs" :file/language :language/clojurescript
+                   :file/content-hash (ids/content-hash "ui-cljs")
+                   :file/size 200 :file/modified-at 1}
+        sym (fn [id file platform qname line]
+              {:entity/type :entity.type/symbol :symbol/id id
+               :symbol/name (last (.split qname "/"))
+               :symbol/qualified-name qname
+               :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+               :symbol/platform platform :symbol/analyzer :test
+               :symbol/scope :scope/top-level :symbol/role :role/definition
+               :symbol/indexable? true
+               :source/start-line line :source/start-column 1
+               :source/end-line (+ line 2) :source/end-column 1})
+        target-clj (sym "symbol:target-clj" cljc-file :clj "shared/query-facts" 1)
+        target-cljs (sym "symbol:target-cljs" cljc-file :cljs "shared/query-facts" 1)
+        shared-caller-clj (sym "symbol:sc-clj" cljc-file :clj "shared/helper" 5)
+        shared-caller-cljs (sym "symbol:sc-cljs" cljc-file :cljs "shared/helper" 5)
+        ui-caller (sym "symbol:ui-caller" cljs-file :cljs "ui/render" 1)
+        edge1 {:entity/type :entity.type/edge :edge/id "edge:1"
+               :edge/kind :edge.kind/calls :edge/from "symbol:sc-clj"
+               :edge/to "symbol:target-clj" :edge/target-text "query-facts"
+               :edge/resolution :resolution/exact :edge/confidence 1.0
+               :edge/evidence :direct-call}
+        edge2 {:entity/type :entity.type/edge :edge/id "edge:2"
+               :edge/kind :edge.kind/calls :edge/from "symbol:sc-cljs"
+               :edge/to "symbol:target-cljs" :edge/target-text "query-facts"
+               :edge/resolution :resolution/exact :edge/confidence 1.0
+               :edge/evidence :direct-call}
+        edge3 {:entity/type :entity.type/edge :edge/id "edge:3"
+               :edge/kind :edge.kind/calls :edge/from "symbol:ui-caller"
+               :edge/to "symbol:target-cljs" :edge/target-text "query-facts"
+               :edge/resolution :resolution/exact :edge/confidence 1.0
+               :edge/evidence :direct-call}
+        unref-cljs {:entity/type :entity.type/reference :reference/id "reference:u1"
+                    :reference/symbol "symbol:target-cljs"
+                    :reference/kind :edge.kind/calls
+                    :reference/target-text "missing-cljs"
+                    :reference/classification :unresolved
+                    :reference/evidence :test-reference
+                    :source/start-line 2 :source/start-column 3}
+        unref-clj {:entity/type :entity.type/reference :reference/id "reference:u2"
+                   :reference/symbol "symbol:target-clj"
+                   :reference/kind :edge.kind/calls
+                   :reference/target-text "missing-clj"
+                   :reference/classification :unresolved
+                   :reference/evidence :test-reference
+                   :source/start-line 3 :source/start-column 3}]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph cljc-file
+                           [target-clj target-cljs shared-caller-clj shared-caller-cljs
+                            edge1 edge2 unref-cljs unref-clj])
+      (store/replace-file! graph cljs-file [ui-caller edge3])
+      (let [callers (query/callers graph "symbol:target-clj")]
+        (is (= #{"shared/helper" "ui/render"} (set (map :name callers))))
+        (is (= 2 (count callers))))
+      (is (= ["missing-cljs"]
+             (mapv :target (query/unresolved graph {:file "src/shared.cljc"
+                                                    :platform :cljs
+                                                    :kind :edge.kind/calls}))))
+      (is (= [] (query/unresolved graph {:file "nonexistent_file.janet"}))))))

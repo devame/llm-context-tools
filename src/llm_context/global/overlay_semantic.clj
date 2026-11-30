@@ -13,7 +13,9 @@
             [llm-context.store :as store])
   (:import [java.nio ByteBuffer ByteOrder]
            [java.nio.file Files LinkOption Paths]
-           [java.util Base64]))
+           [java.util Base64]
+           [java.util.function IntConsumer]
+           [java.util.stream IntStream]))
 
 (def embeddings-version 2)
 (def ^:private delta-encode-batch-size 8)
@@ -37,34 +39,51 @@
       (-> (ByteBuffer/wrap bytes) (.order ByteOrder/LITTLE_ENDIAN) .asFloatBuffer (.get arr))
       {:tokens (long tokens) :dimension (long dimension) :values arr})))
 
-(defn- dot-product [left left-off right right-off dim]
-  (let [^floats left left
-        ^floats right right
-        left-off (long left-off)
-        right-off (long right-off)
-        dim (long dim)]
-    (loop [i 0 acc 0.0]
-      (if (= i dim)
-        acc
-        (recur (inc i) (+ acc (* (double (aget left (+ left-off i)))
-                                 (double (aget right (+ right-off i))))))))))
-
 (defn max-sim-score
   "Compute ColBERT MaxSim score between query and document token embeddings."
   [{q-tokens :tokens q-dim :dimension ^floats q-vals :values}
    {d-tokens :tokens d-dim :dimension ^floats d-vals :values}]
-  (when (and (pos? q-tokens) (pos? d-tokens) (= q-dim d-dim))
-    (let [dim (long q-dim)]
-      (loop [qi 0 total 0.0]
-        (if (= qi q-tokens)
+  (when (and q-tokens d-tokens
+             (pos? (long q-tokens)) (pos? (long d-tokens))
+             (= (long q-dim) (long d-dim))
+             q-vals d-vals)
+    (let [qt (int q-tokens)
+          dt (int d-tokens)
+          dim (int q-dim)
+          dim4 (int (bit-and dim -4))]
+      (loop [qi (int 0)
+             total 0.0]
+        (if (= qi qt)
           total
-          (let [q-off (* qi dim)
-                best (loop [di 0 mx Double/NEGATIVE_INFINITY]
-                       (if (= di d-tokens)
+          (let [q-off (int (* qi dim))
+                best (loop [di (int 0)
+                            mx Double/NEGATIVE_INFINITY]
+                       (if (= di dt)
                          mx
-                         (let [s (dot-product q-vals q-off d-vals (* di dim) dim)]
-                           (recur (inc di) (max mx s)))))]
-            (recur (inc qi) (+ total best))))))))
+                         (let [d-off (int (* di dim))
+                               s (loop [i (int 0)
+                                        a0 0.0 a1 0.0 a2 0.0 a3 0.0]
+                                   (if (< i dim4)
+                                     (let [q0 (int (+ q-off i))
+                                           d0 (int (+ d-off i))]
+                                       (recur (unchecked-add-int i (int 4))
+                                              (+ a0 (* (double (aget q-vals q0))
+                                                       (double (aget d-vals d0))))
+                                              (+ a1 (* (double (aget q-vals (unchecked-add-int q0 (int 1))))
+                                                       (double (aget d-vals (unchecked-add-int d0 (int 1))))))
+                                              (+ a2 (* (double (aget q-vals (unchecked-add-int q0 (int 2))))
+                                                       (double (aget d-vals (unchecked-add-int d0 (int 2))))))
+                                              (+ a3 (* (double (aget q-vals (unchecked-add-int q0 (int 3))))
+                                                       (double (aget d-vals (unchecked-add-int d0 (int 3))))))))
+                                     (loop [j i
+                                            rem (+ (+ a0 a1) (+ a2 a3))]
+                                       (if (< j dim)
+                                         (recur (unchecked-inc-int j)
+                                                (+ rem (* (double (aget q-vals (int (+ q-off j))))
+                                                          (double (aget d-vals (int (+ d-off j)))))))
+                                         rem))))]
+                           (recur (unchecked-inc-int di) (max mx s)))))]
+            (recur (unchecked-inc-int qi) (+ total best))))))))
 
 (defn build-overlay-documents
   "Build versioned LateOn chunks for all indexable symbols in overlay."
@@ -301,18 +320,43 @@
   [pool base-graph overlay settings]
   (when (and pool overlay (seq (:raw-symbols overlay)) (reconcile/enabled? settings))
     (let [lateon (get-in settings [:semantic :lateon-code])
-          delta (semantic-delta base-graph overlay settings)
-          delta-chunks (:delta-chunks delta)]
-      (when (seq delta-chunks)
-        (let [{:keys [missing]} (resolve-delta-embeddings pool overlay lateon delta-chunks)]
-          (when (seq missing)
-            (semantic-pool/submit-overlay-encode!
-             pool
-             (overlay-job-key overlay lateon)
-             #(encode-batches-into-cache!
-               pool overlay lateon delta-chunks
-               {:batch-timeout-ms async-batch-timeout-ms
-                :running-atom (:running pool)}))))))))
+          warm-key [(:model-revision lateon)
+                    (long (or (:document-version lateon) 4))]
+          warmed-atom (:semantic-warmed-key overlay)]
+      (when-not (and warmed-atom (= @warmed-atom warm-key))
+        (let [delta (semantic-delta base-graph overlay settings)
+              delta-chunks (:delta-chunks delta)]
+          (if (empty? delta-chunks)
+            (when warmed-atom (reset! warmed-atom warm-key))
+            (let [{:keys [missing]} (resolve-delta-embeddings pool overlay lateon delta-chunks)]
+              (if (empty? missing)
+                (when warmed-atom (reset! warmed-atom warm-key))
+                (semantic-pool/submit-overlay-encode!
+                 pool
+                 (overlay-job-key overlay lateon)
+                 #(encode-batches-into-cache!
+                   pool overlay lateon delta-chunks
+                   {:batch-timeout-ms async-batch-timeout-ms
+                    :running-atom (:running pool)}))))))))))
+
+(defn- score-overlay-entries
+  [q-emb entries]
+  (let [n (count entries)
+        ^doubles scores (double-array n)]
+    (if (> n 64)
+      (-> (IntStream/range 0 n)
+          (.parallel)
+          (.forEach
+           (reify IntConsumer
+             (accept [_ idx]
+               (let [{:keys [embedding]} (nth entries idx)
+                     s (max-sim-score q-emb embedding)]
+                 (aset scores idx (if (some? s) (double s) Double/NaN)))))))
+      (dotimes [idx n]
+        (let [{:keys [embedding]} (nth entries idx)
+              s (max-sim-score q-emb embedding)]
+          (aset scores idx (if (some? s) (double s) Double/NaN)))))
+    scores))
 
 (defn search-overlay-semantic
   "Score changed/new overlay delta chunks against query via exact ColBERT MaxSim.
@@ -342,10 +386,12 @@
           :reused-base-symbols (:reused-count delta)
           :delta-chunks-total 0
           :delta-chunks-encoded 0}
-         (let [{:keys [ready missing]} (resolve-delta-embeddings pool overlay lateon delta-chunks)
-               job-key (overlay-job-key overlay lateon)]
-           (when (seq missing)
-             (if (<= (count missing) sync-delta-chunk-threshold)
+         (let [{initial-ready :ready initial-missing :missing}
+               (resolve-delta-embeddings pool overlay lateon delta-chunks)
+               job-key (overlay-job-key overlay lateon)
+               had-missing? (boolean (seq initial-missing))]
+           (when had-missing?
+             (if (<= (count initial-missing) sync-delta-chunk-threshold)
                (let [sync-deadline (+ (System/currentTimeMillis)
                                       (max 250 (- effective-timeout 250)))]
                  (encode-batches-into-cache!
@@ -364,9 +410,14 @@
                        (Thread/sleep 25)
                        (recur)))))))
            (let [{final-ready :ready final-missing :missing}
-                 (resolve-delta-embeddings pool overlay lateon delta-chunks)
-                 _ (when (seq final-missing)
-                     (maybe-warm-async! pool base-graph overlay settings))
+                 (if had-missing?
+                   (resolve-delta-embeddings pool overlay lateon delta-chunks)
+                   {:ready initial-ready :missing initial-missing})
+                 _ (if (seq final-missing)
+                     (maybe-warm-async! pool base-graph overlay settings)
+                     (when-let [warmed-atom (:semantic-warmed-key overlay)]
+                       (reset! warmed-atom [(:model-revision lateon)
+                                            (long (or (:document-version lateon) 4))])))
                  freshness (if (empty? final-missing) :complete :syncing)]
              (if (empty? final-ready)
                {:candidates []
@@ -384,22 +435,26 @@
                      candidates
                      (if-not q-emb
                        []
-                       (->> (vals final-ready)
-                            (keep (fn [{:keys [chunk embedding]}]
-                                    (when-let [score (max-sim-score q-emb embedding)]
-                                      {:document-id (:id chunk)
-                                       :score (double score)
-                                       :overlay? true
-                                       :metadata {:llm_symbol_id (:symbol-id chunk)
-                                                  :llm_file_id (:file-id chunk)
-                                                  :llm_document_hash (:document-hash chunk)
-                                                  :llm_model_revision (:model-revision chunk)
-                                                  :llm_document_version (:document-version chunk)
-                                                  :llm_chunk_index (:chunk-index chunk)}})))
-                            (sort-by (juxt (comp - :score)
-                                           #(get-in % [:metadata :llm_symbol_id])))
-                            (take (or top-k (:candidate-count lateon) 50))
-                            vec))]
+                       (let [entries (vec (vals final-ready))
+                             ^doubles scores (score-overlay-entries q-emb entries)]
+                         (->> entries
+                              (keep-indexed
+                               (fn [idx {:keys [chunk]}]
+                                 (let [score (aget scores idx)]
+                                   (when-not (Double/isNaN score)
+                                     {:document-id (:id chunk)
+                                      :score score
+                                      :overlay? true
+                                      :metadata {:llm_symbol_id (:symbol-id chunk)
+                                                 :llm_file_id (:file-id chunk)
+                                                 :llm_document_hash (:document-hash chunk)
+                                                 :llm_model_revision (:model-revision chunk)
+                                                 :llm_document_version (:document-version chunk)
+                                                 :llm_chunk_index (:chunk-index chunk)}}))))
+                              (sort-by (juxt (comp - :score)
+                                             #(get-in % [:metadata :llm_symbol_id])))
+                              (take (or top-k (:candidate-count lateon) 50))
+                              vec)))]
                  {:candidates candidates
                   :overlay-semantic-freshness freshness
                   :reused-base-symbols (:reused-count delta)

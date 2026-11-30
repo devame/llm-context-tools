@@ -67,10 +67,10 @@
       (graph-read/file-symbols base-db file-path))))
 
 (defn- merged-exact-symbols [base-db overlay term limit]
-  (let [ov-matches (filter #(or (= term (:id %))
-                                (= term (:name %))
-                                (= term (:qualified-name %)))
-                           (vals (:symbols-by-id overlay)))
+  (let [ov-matches (->> (concat (when-let [by-id (get (:symbols-by-id overlay) term)] [by-id])
+                                (get (:symbols-by-name overlay) term)
+                                (get (:symbols-by-qname overlay) term))
+                        distinct)
         base-matches (->> (if limit
                             (graph-read/exact-symbols base-db term (* 2 (long limit)))
                             (graph-read/exact-symbols base-db term))

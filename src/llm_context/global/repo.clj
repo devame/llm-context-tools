@@ -451,11 +451,11 @@
          _ (record-workspace! repo-entry workspace-root)
          data-dir (:data-dir registry)
          repo-id (:repo-id repo-info)
-         base-ref (get-in settings [:global :base-ref] :auto)
-         target-sha (git/resolve-target-base-sha workspace-root base-ref)]
+         base-ref (get-in settings [:global :base-ref] :auto)]
      (cond
        (or force-full? promote-base?)
-       (let [built (build-base-snapshot!
+       (let [target-sha (git/resolve-target-base-sha workspace-root base-ref)
+             built (build-base-snapshot!
                     registry repo-entry workspace-root target-sha settings
                     {:force-rebuild? (boolean force-full?)
                      :progress-fn progress-fn})]
@@ -480,7 +480,8 @@
              {:repo-entry repo-entry
               :repo-info repo-info
               :base-handle handle})
-           (let [built (build-base-snapshot!
+           (let [target-sha (git/resolve-target-base-sha workspace-root base-ref)
+                 built (build-base-snapshot!
                         registry repo-entry workspace-root target-sha settings
                         {:force-rebuild? false
                          :progress-fn progress-fn})]
