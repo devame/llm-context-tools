@@ -163,7 +163,7 @@
      (let [limit (long (or limit 128))
            tombstone-files (:tombstone-file-ids overlay)
            ov-ids (set (keys (:symbols-by-id overlay)))
-           base-hits (->> (query/symbols base-graph term (* 2 limit))
+           base-hits (->> (query/symbols base-graph term (min 160 (+ limit 40)))
                           (remove #(or (contains? tombstone-files (:file-id %))
                                        (contains? ov-ids (:id %)))))
            ov-hits (overlay-symbols overlay term (* 2 limit))

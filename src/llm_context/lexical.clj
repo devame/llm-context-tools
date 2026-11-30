@@ -20,7 +20,7 @@
 (def ^:private code-stem-overrides
   {"parse" "pars" "parses" "pars" "parsed" "pars" "parsing" "pars"
    "parser" "pars" "parsers" "pars"
-   "eval" "evaluat" "evaluate" "evaluat" "evaluates" "evaluat" "evaluated" "evaluat"
+   "evaluate" "evaluat" "evaluates" "evaluat" "evaluated" "evaluat"
    "evaluating" "evaluat" "evaluator" "evaluat" "evaluators" "evaluat"
    "evaluation" "evaluat" "evaluations" "evaluat"
    "override" "overrid" "overrides" "overrid" "overridden" "overrid"
