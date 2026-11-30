@@ -30,15 +30,17 @@
 (defn- overlay-lexical-score
   "IDF-weighted (or unweighted fallback) term coverage of `text`, plus a bonus
   when the normalized query appears verbatim. Nil when nothing matches."
-  [text tokens norm-needle weights stems]
-  (let [lower (lexical/normalize-identifier text)]
-    (when (seq lower)
-      (let [covered (if (and (seq weights) stems)
-                      (lexical/weighted-coverage tokens weights stems)
-                      (lexical/coverage tokens [text]))
-            sub? (and (seq norm-needle) (str/includes? lower norm-needle))]
-        (when (or (pos? covered) sub?)
-          (+ (if sub? 2.0 0.0) covered))))))
+  ([text tokens norm-needle]
+   (overlay-lexical-score text tokens norm-needle nil nil))
+  ([text tokens norm-needle weights stems]
+   (let [lower (lexical/normalize-identifier text)]
+     (when (seq lower)
+       (let [covered (if (and (seq weights) stems)
+                       (lexical/weighted-coverage tokens weights stems)
+                       (lexical/coverage tokens [text]))
+             sub? (and (seq norm-needle) (str/includes? lower norm-needle))]
+         (when (or (pos? covered) sub?)
+           (+ (if sub? 2.0 0.0) covered)))))))
 
 (defn- overlay-symbols
   "Lexical symbol search over overlay symbols (exact, literals, normalized
