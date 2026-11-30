@@ -9,6 +9,7 @@
             [llm-context.model.schema :as schema]
             [llm-context.semantic.document :as semantic-document]
             [llm-context.semantic.reconcile :as reconcile]
+            [llm-context.semantic.state :as semantic-state]
             [llm-context.source :as source]
             [llm-context.store :as store])
   (:import [java.nio ByteBuffer ByteOrder]
@@ -247,11 +248,18 @@
   (let [lateon (get-in settings [:semantic :lateon-code])
         rev (:model-revision lateon)
         ver (long (or (:document-version lateon) 4))
+        base-wm-key (when base-graph
+                      (let [wm (semantic-state/watermark base-graph reconcile/provider)]
+                        [(:semantic.watermark/state wm)
+                         (:semantic.watermark/graph-revision wm)
+                         (:semantic.watermark/last-success-at wm)
+                         (:semantic.watermark/index-generation wm)]))
         cache-atom (:semantic-delta-cache overlay)
         cached (when cache-atom @cache-atom)]
     (if (and cached
              (= rev (:model-revision cached))
-             (= ver (:document-version cached)))
+             (= ver (:document-version cached))
+             (= base-wm-key (:base-watermark-key cached)))
       cached
       (let [docs (build-overlay-documents base-graph overlay settings)
             tombstones (:tombstone-symbol-ids overlay)
@@ -285,6 +293,7 @@
                              (or tombstones #{}))
             result {:model-revision rev
                     :document-version ver
+                    :base-watermark-key base-wm-key
                     :reusable-base-hashes reusable
                     :stale-base-symbol-ids stale-syms
                     :delta-docs delta-docs

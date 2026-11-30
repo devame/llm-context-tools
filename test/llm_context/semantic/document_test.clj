@@ -7,6 +7,8 @@
             [llm-context.model.ids :as ids]
             [llm-context.project :as project]
             [llm-context.semantic.document :as document]
+            [llm-context.semantic.reconcile :as reconcile]
+            [llm-context.semantic.state :as semantic-state]
             [llm-context.store :as store]
             [llm-context.store-test :as fixture]
             [llm-context.test-support.db :as db-support])
@@ -446,3 +448,65 @@
         (is (str/includes? target-text "Effects: logging, network"))
         (is (= (into {} (map (fn [[k v]] [k (:document-hash v)])) by-sid)
                (into {} (map (fn [[k v]] [k (:document-hash v)])) ov-by-sid)))))))
+
+(deftest semantic-delta-cache-invalidates-when-base-watermark-advances
+  (let [root (Files/createTempDirectory
+              "llm-context-delta-wm-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        src "(ns app.core)\n(defn keep-fn [] 1)\n(defn edit-fn [] 2)\n"
+        f (file "src/app/core.clj" src :language/clojure)
+        p (.resolve root ^String (:file/path f))
+        _ (Files/createDirectories (.getParent p)
+                                   (make-array java.nio.file.attribute.FileAttribute 0))
+        _ (spit (str p) src)
+        ns-sym (assoc (symbol-entity f "symbol:ns" "app.core" 1 1 1 14)
+                      :symbol/qualified-name "app.core"
+                      :symbol/kind :symbol.kind/namespace
+                      :symbol/scope :scope/namespace
+                      :symbol/role :role/namespace)
+        keep-sym (assoc (symbol-entity f "symbol:keep" "keep-fn" 2 1 2 20)
+                        :symbol/qualified-name "app.core/keep-fn")
+        edit-sym (assoc (symbol-entity f "symbol:edit" "edit-fn" 3 1 3 20)
+                        :symbol/qualified-name "app.core/edit-fn")
+        settings (config/defaults)]
+    (store/with-store [graph project settings]
+      (store/replace-file! graph f [ns-sym keep-sym edit-sym])
+      (let [built (document/build-file graph project lateon (:file/id f))
+            by-sid (into {} (map (juxt :symbol-id identity)) (:documents built))
+            keep-doc (get by-sid "symbol:keep")
+            overlay-data {:version overlay/overlay-version
+                          :tombstone-paths #{(:file/path f)}
+                          :tombstone-file-ids #{(:file/id f)}
+                          :tombstone-symbol-ids #{"symbol:ns" "symbol:keep" "symbol:edit"}
+                          :removed-symbol-ids #{}
+                          :suppressed-reference-ids #{}
+                          :tombstoned-base-counts {}
+                          :files {(:file/path f) f}
+                          :entities [ns-sym keep-sym edit-sym]}
+            ov (#'overlay/index-overlay (store/database graph) overlay-data root)
+            before (overlay-semantic/semantic-delta graph ov settings)]
+        (is (= 0 (:reused-count before)))
+        (is (= 3 (:delta-doc-count before)))
+        (semantic-state/put-indexed!
+         graph
+         {:provider reconcile/provider
+          :symbol-id "symbol:keep"
+          :file-id (:file/id f)
+          :document-hash (:document-hash keep-doc)
+          :model-revision (:model-revision keep-doc)
+          :document-version (:document-version keep-doc)
+          :chunk-count (count (:chunks keep-doc))
+          :updated-at 123456})
+        (semantic-state/record-watermark!
+         graph
+         {:provider reconcile/provider
+          :state :ready
+          :last-success-at 123456
+          :graph-revision (document/graph-revision (store/database graph))
+          :index-generation 1})
+        (let [after (overlay-semantic/semantic-delta graph ov settings)
+              cached (overlay-semantic/semantic-delta graph ov settings)]
+          (is (= 1 (:reused-count after)))
+          (is (= 2 (:delta-doc-count after)))
+          (is (identical? after cached)))))))
