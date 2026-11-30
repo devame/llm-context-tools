@@ -266,33 +266,54 @@
 
 (defn safely-rerank
   "Apply an optional provider. Every failure preserves the original ordering
-  and remains visible in provenance."
-  [provider query candidates]
-  (if-not provider
-    {:results (vec candidates)
-     :provider :none :status :unavailable :reason :not-configured
-     :candidate-count 0 :cache-hits 0 :cache-misses 0
-     :latency-ms 0 :reordered? false}
-    (let [started (System/nanoTime)]
-      (try
-        (let [result (rerank provider query candidates)]
-        (if (valid-result? candidates result)
-          result
-          {:results (vec candidates)
-           :provider (or (:provider result) :unknown)
-           :status :failed :reason :identity-mismatch
-           :candidate-count 0 :cache-hits 0 :cache-misses 0
-           :latency-ms (:latency-ms result 0) :reordered? false}))
-        (catch Throwable error
-          (let [data (ex-data error)]
-            {:results (vec candidates)
-             :provider :mixedbread-32m
-             :status (if (or (= :candidate-reranker/timed-out (:type data))
-                             (:timeout? data))
-                       :timed-out :failed)
-             :reason (or (:type data) :provider-error)
-             :detail (.getMessage error)
-             :candidate-count 0 :cache-hits 0 :cache-misses 0
-             :latency-ms
-             (long (/ (- (System/nanoTime) started) 1000000))
-             :reordered? false}))))))
+  and remains visible in provenance. Optional `opts` supports per-workspace
+  overrides (`:enabled`, `:mode`, `:candidate-count`, `:query-timeout-ms`)."
+  ([provider query candidates]
+   (safely-rerank provider query candidates nil))
+  ([provider query candidates opts]
+   (cond
+     (false? (:enabled opts))
+     {:results (vec candidates)
+      :provider :none :status :disabled :reason :disabled-by-config
+      :candidate-count 0 :cache-hits 0 :cache-misses 0
+      :latency-ms 0 :reordered? false}
+
+     (nil? provider)
+     {:results (vec candidates)
+      :provider :none :status :unavailable :reason :not-configured
+      :candidate-count 0 :cache-hits 0 :cache-misses 0
+      :latency-ms 0 :reordered? false}
+
+     :else
+     (let [started (System/nanoTime)
+           overrides (when (map? opts)
+                       (into {} (filter (comp some? val))
+                             (select-keys opts [:mode :candidate-count
+                                                :query-timeout-ms])))
+           effective-provider (if (and (instance? NextPlaidCandidateReranker
+                                                  provider)
+                                       (seq overrides))
+                                (update provider :settings merge overrides)
+                                provider)]
+       (try
+         (let [result (rerank effective-provider query candidates)]
+           (if (valid-result? candidates result)
+             result
+             {:results (vec candidates)
+              :provider (or (:provider result) :unknown)
+              :status :failed :reason :identity-mismatch
+              :candidate-count 0 :cache-hits 0 :cache-misses 0
+              :latency-ms (:latency-ms result 0) :reordered? false}))
+         (catch Throwable error
+           (let [data (ex-data error)]
+             {:results (vec candidates)
+              :provider :mixedbread-32m
+              :status (if (or (= :candidate-reranker/timed-out (:type data))
+                              (:timeout? data))
+                        :timed-out :failed)
+              :reason (or (:type data) :provider-error)
+              :detail (.getMessage error)
+              :candidate-count 0 :cache-hits 0 :cache-misses 0
+              :latency-ms
+              (long (/ (- (System/nanoTime) started) 1000000))
+              :reordered? false})))))))

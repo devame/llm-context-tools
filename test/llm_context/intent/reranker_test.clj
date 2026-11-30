@@ -161,3 +161,37 @@
       (is (clojure.string/includes? rich-doc "effects: network, logging"))
       (is (not (clojure.string/includes? bare-doc "literals:")))
       (is (not (clojure.string/includes? bare-doc "calls:"))))))
+
+(deftest workspace-options-override-shared-provider-mode-and-enabled
+  (let [encode-calls (atom 0)
+        encode-fn (fn [texts {:keys [input-type]}]
+                    (swap! encode-calls inc)
+                    (if (= :query input-type)
+                      [(embedding 1.0 0.0)]
+                      (mapv #(if (re-find #"qualified-name: app/b" %)
+                               (embedding 1.0 0.0)
+                               (embedding 0.0 1.0))
+                            texts)))
+        provider (reranker/create-with-encoder
+                  encode-fn model-settings (assoc reranker-settings
+                                                  :mode :shadow))
+        candidates [{:id "a" :qualified-name "app/a"}
+                    {:id "b" :qualified-name "app/b"}]
+        disabled (reranker/safely-rerank
+                  provider "question" candidates {:enabled false})
+        enforced (reranker/safely-rerank
+                  provider "question" candidates {:mode :enforce})
+        with-nil (reranker/safely-rerank
+                  provider "question" candidates {:mode nil})]
+    (is (= :disabled (:status disabled)))
+    (is (= :disabled-by-config (:reason disabled)))
+    (is (false? (:reordered? disabled)))
+    (is (= ["a" "b"] (mapv :id (:results disabled))))
+    (is (= :applied (:status enforced)))
+    (is (= :enforce (:mode enforced)))
+    (is (true? (:reordered? enforced)))
+    (is (= ["b" "a"] (mapv :id (:results enforced))))
+    (is (= :shadowed (:status with-nil)))
+    (is (= :shadow (:mode with-nil)))
+    (is (false? (:reordered? with-nil)))
+    (is (= 3 @encode-calls))))

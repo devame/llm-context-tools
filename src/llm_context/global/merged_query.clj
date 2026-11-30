@@ -726,7 +726,9 @@
                                       (get-in config [:context :source-role-overrides]))
         {:keys [requested resolved reason]} (:resolution preferred)
         reranked (if intent-rerank?
-                   (learned-reranker/safely-rerank candidate-reranker term (:results preferred))
+                   (learned-reranker/safely-rerank
+                    candidate-reranker term (:results preferred)
+                    (get-in config [:context :candidate-reranker]))
                    {:results (:results preferred) :provider :none :status :not-requested
                     :candidate-count 0 :cache-hits 0 :cache-misses 0 :latency-ms 0 :reordered? false})
         minimum-margin (get-in config [:context :query-router :minimum-margin])
