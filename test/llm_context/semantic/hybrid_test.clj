@@ -734,3 +734,79 @@
            (.indexOf prose-ids "symbol:accidental")))
     (is (< (.indexOf (mapv :id high-cov-first) "symbol:high-cov-lex")
            (.indexOf (mapv :id high-cov-first) "symbol:semantic-target")))))
+
+(deftest production-centrality-and-private-prior-apply-only-in-hybrid-tier2
+  (let [symbols {"symbol:hub" {:id "symbol:hub"
+                               :name "helper-alpha"
+                               :qualified-name "app.core/helper-alpha"
+                               :file "src/app/core.cljs"
+                               :doc "Core helper routine."
+                               :kind :symbol.kind/function
+                               :platform :cljs}
+                 "symbol:priv" {:id "symbol:priv"
+                                :name "helper-beta"
+                                :qualified-name "app.core/helper-beta"
+                                :file "src/app/core.cljs"
+                                :doc "Core helper routine."
+                                :private? true
+                                :kind :symbol.kind/function
+                                :platform :cljs}
+                 "symbol:leaf" {:id "symbol:leaf"
+                                :name "helper-gamma"
+                                :qualified-name "app.core/helper-gamma"
+                                :file "src/app/core.cljs"
+                                :doc "Core helper routine."
+                                :kind :symbol.kind/function
+                                :platform :cljs}
+                 "symbol:lit-hub" {:id "symbol:lit-hub"
+                                   :name "lit-alpha"
+                                   :qualified-name "app.core/lit-alpha"
+                                   :file "src/app/core.cljs"
+                                   :literals ":special-key"
+                                   :kind :symbol.kind/function
+                                   :platform :cljs}
+                 "symbol:lit-leaf" {:id "symbol:lit-leaf"
+                                    :name "lit-beta"
+                                    :qualified-name "app.core/lit-beta"
+                                    :file "src/app/core.cljs"
+                                    :literals ":special-key"
+                                    :kind :symbol.kind/function
+                                    :platform :cljs}}
+        caller-counts {"symbol:hub" 8 "symbol:leaf" 0 "symbol:priv" 0
+                       "symbol:lit-hub" 10 "symbol:lit-leaf" 0}
+        sem-scores {"symbol:hub" 12.0 "symbol:leaf" 12.0 "symbol:priv" 12.0}
+        tied-hub-vs-leaf (hybrid/fuse-ranked-ids
+                          symbols "core routine"
+                          ["symbol:leaf" "symbol:hub"]
+                          ["symbol:hub" "symbol:leaf"]
+                          {:semantic-score-by-id sem-scores
+                           :caller-counts caller-counts})
+        tied-leaf-vs-priv (hybrid/fuse-ranked-ids
+                           symbols "core routine"
+                           ["symbol:priv" "symbol:leaf"]
+                           ["symbol:leaf" "symbol:priv"]
+                           {:semantic-score-by-id sem-scores
+                            :caller-counts caller-counts})
+        lateon-only (hybrid/fuse-ranked-ids
+                     symbols "core routine"
+                     []
+                     ["symbol:priv" "symbol:leaf" "symbol:hub"])
+        tier1-literal (hybrid/fuse-ranked-ids
+                       symbols ":special-key"
+                       ["symbol:lit-leaf" "symbol:lit-hub"]
+                       ["symbol:lit-leaf" "symbol:lit-hub"]
+                       {:semantic-score-by-id {"symbol:lit-hub" 15.0 "symbol:lit-leaf" 10.0}
+                        :caller-counts caller-counts})
+        tier1-no-callers (hybrid/fuse-ranked-ids
+                          symbols ":special-key"
+                          ["symbol:lit-leaf" "symbol:lit-hub"]
+                          ["symbol:lit-leaf" "symbol:lit-hub"]
+                          {:semantic-score-by-id {"symbol:lit-hub" 15.0 "symbol:lit-leaf" 10.0}})]
+    (is (= ["symbol:hub" "symbol:leaf"] (mapv :id tied-hub-vs-leaf)))
+    (is (= ["symbol:leaf" "symbol:priv"] (mapv :id tied-leaf-vs-priv)))
+    (is (= [(/ 1.0 (+ hybrid/rrf-k 1.0))
+            (/ 1.0 (+ hybrid/rrf-k 2.0))
+            (/ 1.0 (+ hybrid/rrf-k 3.0))]
+           (mapv :score lateon-only)))
+    (is (= ["symbol:lit-leaf" "symbol:lit-hub"] (mapv :id tier1-literal)))
+    (is (= tier1-literal tier1-no-callers))))

@@ -805,26 +805,89 @@
                           :source/end-column (:source/end-column reference)}))
                   (effects/analyze (:language file)))
               entities (let [content-bytes (.getBytes ^String (:content file)
-                                                      java.nio.charset.StandardCharsets/UTF_8)]
-                         (mapv (fn [entity]
-                                 (let [entity (with-byte-range source-index entity)]
-                                   (if (and (= :entity.type/symbol (:entity/type entity))
-                                            (not (contains? #{:symbol.kind/namespace :symbol.kind/module}
-                                                            (:symbol/kind entity)))
-                                            (some? (:source/start-byte entity))
-                                            (some? (:source/end-byte entity))
-                                            (<= 0 (:source/start-byte entity) (:source/end-byte entity)
-                                                (alength content-bytes)))
-                                     (let [body (String. content-bytes
-                                                         (int (:source/start-byte entity))
-                                                         (int (- (:source/end-byte entity)
-                                                                 (:source/start-byte entity)))
-                                                         java.nio.charset.StandardCharsets/UTF_8)]
-                                       (if-let [lits (literals/extract-literals body (:symbol/doc entity))]
-                                         (assoc entity :symbol/literals lits)
-                                         entity))
-                                     entity)))
-                               (concat entities framework-facts external-effects)))]
+                                                      java.nio.charset.StandardCharsets/UTF_8)
+                             enriched (mapv (fn [entity]
+                                              (let [entity (with-byte-range source-index entity)]
+                                                (if (and (= :entity.type/symbol (:entity/type entity))
+                                                         (not (contains? #{:symbol.kind/namespace :symbol.kind/module}
+                                                                         (:symbol/kind entity)))
+                                                         (some? (:source/start-byte entity))
+                                                         (some? (:source/end-byte entity))
+                                                         (<= 0 (:source/start-byte entity) (:source/end-byte entity)
+                                                             (alength content-bytes)))
+                                                  (let [body (String. content-bytes
+                                                                      (int (:source/start-byte entity))
+                                                                      (int (- (:source/end-byte entity)
+                                                                              (:source/start-byte entity)))
+                                                                      java.nio.charset.StandardCharsets/UTF_8)]
+                                                    (if-let [lits (literals/extract-literals body (:symbol/doc entity))]
+                                                      (assoc entity :symbol/literals lits)
+                                                      entity))
+                                                  entity)))
+                                            (concat entities framework-facts external-effects))]
+                         (if (and (not malformed?)
+                                  (= :language/clojure-common (:language file)))
+                           (let [outgoing-by-sym
+                                 (reduce (fn [m e]
+                                           (if (= :entity.type/edge (:entity/type e))
+                                             (update m (:edge/from e) (fnil conj [])
+                                                     [(:edge/kind e) (:edge/target-text e)])
+                                             m))
+                                         {}
+                                         enriched)
+                                 outgoing-key-by-sym
+                                 (into {}
+                                       (map (fn [[sid xs]]
+                                              [sid (->> xs distinct (sort-by (juxt (comp str first) second)) vec)]))
+                                       outgoing-by-sym)
+                                 effects-by-sym
+                                 (reduce (fn [m e]
+                                           (if (= :entity.type/effect (:entity/type e))
+                                             (update m (:effect/symbol e) (fnil conj #{}) (:effect/kind e))
+                                             m))
+                                         {}
+                                         enriched)
+                                 effect-key-by-sym
+                                 (into {}
+                                       (map (fn [[sid ks]] [sid (vec (sort-by str ks))]))
+                                       effects-by-sym)
+                                 suppressed
+                                 (->> enriched
+                                      (filter #(and (= :entity.type/symbol (:entity/type %))
+                                                    (true? (:symbol/indexable? %))))
+                                      (group-by (fn [s]
+                                                  (let [sid (:symbol/id s)]
+                                                    [(:symbol/qualified-name s)
+                                                     (:symbol/kind s)
+                                                     (:source/start-byte s)
+                                                     (:source/end-byte s)
+                                                     (:source/start-line s)
+                                                     (:source/end-line s)
+                                                     (:symbol/signature s)
+                                                     (:symbol/doc s)
+                                                     (:symbol/literals s)
+                                                     (get outgoing-key-by-sym sid)
+                                                     (get effect-key-by-sym sid)])))
+                                      vals
+                                      (filter (fn [group]
+                                                (and (> (count group) 1)
+                                                     (> (count (distinct (map :symbol/platform group))) 1))))
+                                      (mapcat (fn [group]
+                                                (let [ordered (sort-by
+                                                               (juxt #(if (= :clj (:symbol/platform %)) 0 1)
+                                                                     #(some-> (:symbol/platform %) name)
+                                                                     :symbol/id)
+                                                               group)]
+                                                  (map :symbol/id (rest ordered)))))
+                                      set)]
+                             (if (seq suppressed)
+                               (mapv (fn [e]
+                                       (if (contains? suppressed (:symbol/id e))
+                                         (assoc e :symbol/indexable? false)
+                                         e))
+                                     enriched)
+                               enriched))
+                           enriched))]
          {:file (get file-entities path)
           ;; clj-kondo can emit partial rows after reader failures. Those rows
           ;; must never be mistaken for a complete semantic snapshot.

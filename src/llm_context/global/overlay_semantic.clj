@@ -85,36 +85,153 @@
                            (recur (unchecked-inc-int di) (max mx s)))))]
             (recur (unchecked-inc-int qi) (+ total best))))))))
 
+(def ^:private call-edge-kinds
+  #{:edge.kind/calls :edge.kind/macro-invokes})
+
+(defn- base-symbol-qnames [base-db ids]
+  (if (and base-db (seq ids))
+    (into {}
+          (d/q '[:find ?id ?qname
+                 :in $ [?id ...]
+                 :where
+                 [?s :symbol/id ?id]
+                 [?s :symbol/qualified-name ?qname]]
+               base-db (vec (distinct ids))))
+    {}))
+
+(defn- base-caller-infos [base-db ids]
+  (if (and base-db (seq ids))
+    (into {}
+          (map (fn [[id qname path]] [id [qname path]]))
+          (d/q '[:find ?id ?qname ?path
+                 :in $ [?id ...]
+                 :where
+                 [?s :symbol/id ?id]
+                 [?s :symbol/qualified-name ?qname]
+                 [?s :symbol/file ?f]
+                 [?f :file/path ?path]]
+               base-db (vec (distinct ids))))
+    {}))
+
+(defn- base-incoming-caller-rows [base-db target-ids tombstone-syms]
+  (if (and base-db (seq target-ids))
+    (->> (d/q '[:find ?to-id ?from-id ?from-qname ?from-path
+                :in $ [?to-id ...]
+                :where
+                [?to :symbol/id ?to-id]
+                [?edge :edge/to ?to]
+                [?edge :edge/kind ?k]
+                [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                [?edge :edge/from ?from]
+                [?from :symbol/id ?from-id]
+                [?from :symbol/qualified-name ?from-qname]
+                [?from :symbol/file ?ff]
+                [?ff :file/path ?from-path]]
+              base-db (vec (distinct target-ids)))
+         (remove (fn [[_ from-id]] (contains? tombstone-syms from-id)))
+         (group-by first)
+         (into {}
+               (map (fn [[to-id rows]]
+                      [to-id (mapv (fn [[_ _ q p]] [q p]) rows)]))))
+    {}))
+
 (defn build-overlay-documents
   "Build versioned LateOn chunks for all indexable symbols in overlay."
-  [overlay settings]
-  (let [lateon (get-in settings [:semantic :lateon-code])
-        ws-root (paths/canonical-path (:workspace-root overlay))
-        symbols-by-file (group-by :symbol/file (:raw-symbols overlay))
-        rels-by-symbol (reduce (fn [m e]
-                                 (update m (:edge/from e) (fnil conj [])
-                                         {:kind (:edge/kind e)
-                                          :target (:edge/target-text e)}))
-                               {}
-                               (:edges overlay))]
-    (vec
-     (mapcat
-      (fn [file]
-        (let [path (.normalize (.resolve ws-root ^String (:file/path file)))]
-          (when (Files/isRegularFile path (make-array LinkOption 0))
-            (let [src (:content (source/read-utf8 path))
-                  syms (filter #(semantic-document/indexable-symbol?
-                                 schema/graph-format-version %)
-                               (get symbols-by-file (:file/id file)))]
-              (keep (fn [sym]
-                      (try
-                        (semantic-document/build
-                         lateon sym file src
-                         (get rels-by-symbol (:symbol/id sym) [])
-                         (get-in overlay [:aggregates-by-owner (:symbol/id sym)] []))
-                        (catch Throwable _ nil)))
-                    syms)))))
-      (vals (:files-by-path overlay))))))
+  ([overlay settings]
+   (build-overlay-documents nil overlay settings))
+  ([base-graph overlay settings]
+   (let [lateon (get-in settings [:semantic :lateon-code])
+         ws-root (paths/canonical-path (:workspace-root overlay))
+         base-db (when base-graph (store/database base-graph))
+         tombstone-syms (or (:tombstone-symbol-ids overlay) #{})
+         ov-syms-by-id (:symbols-by-id overlay)
+         symbols-by-file (group-by :symbol/file (:raw-symbols overlay))
+         missing-target-ids (->> (:edges overlay)
+                                 (map :edge/to)
+                                 (filter #(and (string? %)
+                                               (not (contains? ov-syms-by-id %))
+                                               (not (str/starts-with? % "topic:"))))
+                                 distinct)
+         base-qnames (base-symbol-qnames base-db missing-target-ids)
+         rels-by-symbol
+         (reduce (fn [m e]
+                   (let [tid (:edge/to e)
+                         target (or (:qualified-name (get ov-syms-by-id tid))
+                                    (get base-qnames tid)
+                                    (:edge/target-text e))]
+                     (update m (:edge/from e) (fnil conj [])
+                             {:kind (:edge/kind e)
+                              :target target})))
+                 {}
+                 (:edges overlay))
+         indexable-by-file
+         (into {}
+               (map (fn [file]
+                      [(:file/id file)
+                       (filterv #(semantic-document/indexable-symbol?
+                                  schema/graph-format-version %)
+                                (get symbols-by-file (:file/id file)))]))
+               (vals (:files-by-path overlay)))
+         all-indexable-sids (vec (distinct (mapcat #(map :symbol/id %) (vals indexable-by-file))))
+         missing-caller-ids (->> all-indexable-sids
+                                 (mapcat #(get-in overlay [:edges-by-to %]))
+                                 (filter #(contains? call-edge-kinds (:edge/kind %)))
+                                 (map :edge/from)
+                                 (remove #(or (contains? ov-syms-by-id %)
+                                              (contains? tombstone-syms %)))
+                                 distinct)
+         base-callers (base-caller-infos base-db missing-caller-ids)
+         base-incoming (base-incoming-caller-rows base-db all-indexable-sids tombstone-syms)
+         called-by-map
+         (into {}
+               (map (fn [sid]
+                      (let [ov-rows (->> (get-in overlay [:edges-by-to sid])
+                                         (filter #(contains? call-edge-kinds (:edge/kind %)))
+                                         (keep (fn [e]
+                                                 (let [fid (:edge/from e)]
+                                                   (or (when-let [s (get ov-syms-by-id fid)]
+                                                         [(:qualified-name s) (:file s)])
+                                                       (when-not (contains? tombstone-syms fid)
+                                                         (get base-callers fid)))))))
+                            rows (concat ov-rows (get base-incoming sid))]
+                        [sid (semantic-document/production-caller-qnames rows)])))
+               all-indexable-sids)
+         effects-by-sym
+         (into {}
+               (map (fn [[sid effs]]
+                      [sid (->> effs
+                                (keep #(some-> (:effect/kind %) name))
+                                distinct
+                                sort
+                                vec)]))
+               (:effects-by-symbol overlay))]
+     (vec
+      (mapcat
+       (fn [file]
+         (let [path (.normalize (.resolve ws-root ^String (:file/path file)))]
+           (when (Files/isRegularFile path (make-array LinkOption 0))
+             (let [src (:content (source/read-utf8 path))
+                   fid (:file/id file)
+                   module-doc (->> (get symbols-by-file fid)
+                                   (filter #(contains? #{:symbol.kind/namespace :symbol.kind/module}
+                                                       (:symbol/kind %)))
+                                   (sort-by :symbol/id)
+                                   (keep (comp semantic-document/collapse-module-doc :symbol/doc))
+                                   first)
+                   syms (get indexable-by-file fid)]
+               (keep (fn [sym]
+                       (try
+                         (let [sid (:symbol/id sym)]
+                           (semantic-document/build
+                            lateon sym file src
+                            (get rels-by-symbol sid [])
+                            (get-in overlay [:aggregates-by-owner sid] [])
+                            {:module-doc module-doc
+                             :called-by (get called-by-map sid)
+                             :effects (get effects-by-sym sid)}))
+                         (catch Throwable _ nil)))
+                     syms)))))
+       (vals (:files-by-path overlay)))))))
 
 (defn- embedding-cache-key [lateon chunk]
   [(:model-revision lateon)
@@ -136,7 +253,7 @@
              (= rev (:model-revision cached))
              (= ver (:document-version cached)))
       cached
-      (let [docs (build-overlay-documents overlay settings)
+      (let [docs (build-overlay-documents base-graph overlay settings)
             tombstones (:tombstone-symbol-ids overlay)
             base-indexed (if (and base-graph (seq tombstones))
                            (into {}

@@ -34,6 +34,14 @@
         [:documentation (:doc candidate)]
         [:source-path (:file candidate)]
         [:source-role (:source-role candidate)]
+        [:literals (:literals candidate)]
+        [:calls (when (seq (:calls candidate))
+                  (str/join ", " (:calls candidate)))]
+        [:called-by (when (seq (:called-by candidate))
+                      (str/join ", " (:called-by candidate)))]
+        [:effects (when (seq (:effects candidate))
+                    (str/join ", " (map #(if (keyword? %) (name %) (str %))
+                                        (:effects candidate))))]
         [:aggregate-evidence (aggregate-document (:aggregates candidate))]]
        (keep (fn [[label value]]
                (when-not (str/blank? (str value))
@@ -65,17 +73,6 @@
                       {:type :candidate-reranker/timed-out})))
     remaining))
 
-(defn- dot-product
-  [^floats left left-offset ^floats right right-offset dimension]
-  (loop [component 0
-         total 0.0]
-    (if (= component dimension)
-      total
-      (recur (inc component)
-             (+ total
-                (* (double (aget left (+ left-offset component)))
-                   (double (aget right (+ right-offset component)))))))))
-
 (defn- max-sim
   [{query-tokens :tokens query-dimension :dimension query-values :values}
    {document-tokens :tokens document-dimension :dimension
@@ -88,26 +85,45 @@
   (when (or (zero? query-tokens) (zero? document-tokens))
     (throw (ex-info "Cannot score an empty token embedding"
                     {:type :candidate-reranker/empty-embedding})))
-  (let [^floats query-values query-values
-        ^floats document-values document-values
-        dimension (long query-dimension)]
-    (loop [query-token 0
+  (let [^floats q-vals query-values
+        ^floats d-vals document-values
+        qt (int query-tokens)
+        dt (int document-tokens)
+        dim (int query-dimension)
+        dim4 (int (bit-and dim -4))]
+    (loop [qi (int 0)
            total 0.0]
-      (if (= query-token query-tokens)
+      (if (= qi qt)
         (/ total (double query-tokens))
-        (let [query-offset (* query-token dimension)
-              best
-              (loop [document-token 0
-                     maximum Double/NEGATIVE_INFINITY]
-                (if (= document-token document-tokens)
-                  maximum
-                  (let [document-offset (* document-token dimension)
-                        similarity (dot-product
-                                    query-values query-offset
-                                    document-values document-offset dimension)]
-                    (recur (inc document-token)
-                           (max maximum similarity)))))]
-          (recur (inc query-token) (+ total best)))))))
+        (let [q-off (int (* qi dim))
+              best (loop [di (int 0)
+                          mx Double/NEGATIVE_INFINITY]
+                     (if (= di dt)
+                       mx
+                       (let [d-off (int (* di dim))
+                             s (loop [i (int 0)
+                                      a0 0.0 a1 0.0 a2 0.0 a3 0.0]
+                                 (if (< i dim4)
+                                   (let [q0 (int (+ q-off i))
+                                         d0 (int (+ d-off i))]
+                                     (recur (unchecked-add-int i (int 4))
+                                            (+ a0 (* (double (aget q-vals q0))
+                                                     (double (aget d-vals d0))))
+                                            (+ a1 (* (double (aget q-vals (unchecked-add-int q0 (int 1))))
+                                                     (double (aget d-vals (unchecked-add-int d0 (int 1))))))
+                                            (+ a2 (* (double (aget q-vals (unchecked-add-int q0 (int 2))))
+                                                     (double (aget d-vals (unchecked-add-int d0 (int 2))))))
+                                            (+ a3 (* (double (aget q-vals (unchecked-add-int q0 (int 3))))
+                                                     (double (aget d-vals (unchecked-add-int d0 (int 3))))))))
+                                   (loop [j i
+                                          rem (+ (+ a0 a1) (+ a2 a3))]
+                                     (if (< j dim)
+                                       (recur (unchecked-inc-int j)
+                                              (+ rem (* (double (aget q-vals (int (+ q-off j))))
+                                                        (double (aget d-vals (int (+ d-off j)))))))
+                                       rem))))]
+                         (recur (unchecked-inc-int di) (max mx s)))))]
+          (recur (unchecked-inc-int qi) (+ total best)))))))
 
 (defn- encode-documents
   [encode-fn cache candidates deadline]

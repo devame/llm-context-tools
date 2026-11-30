@@ -108,3 +108,56 @@
         result (reranker/safely-rerank timed-out "question" [{:id "a"}])]
     (is (= :timed-out (:status result)))
     (is (= ["a"] (mapv :id (:results result))))))
+
+(deftest unrolled-primitive-max-sim-and-enriched-candidate-documents
+  (let [q-5 {:tokens 2 :dimension 5
+             :values (float-array [1.0 0.0 0.5 0.0 0.25
+                                   0.0 1.0 0.0 0.5 -0.25])}
+        d-5 {:tokens 2 :dimension 5
+             :values (float-array [0.5 0.0 0.5 0.0 0.5
+                                   0.0 0.5 1.0 0.5 0.0])}
+        ;; qi=0 max dot = max(0.5+0.25+0.125=0.875, 0.5) = 0.875
+        ;; qi=1 max dot = max(-0.125, 0.5+0.25=0.75) = 0.75
+        ;; avg = (/ (+ 0.875 0.75) 2.0) = 0.8125
+        expected-5 0.8125
+        q-7 {:tokens 1 :dimension 7
+             :values (float-array [1.0 2.0 3.0 4.0 5.0 6.0 7.0])}
+        d-7 {:tokens 1 :dimension 7
+             :values (float-array [0.5 0.5 0.5 0.5 0.5 0.5 0.5])}
+        q-8 {:tokens 1 :dimension 8
+             :values (float-array [1 2 3 4 5 6 7 8])}
+        d-8 {:tokens 1 :dimension 8
+             :values (float-array [1 1 1 1 1 1 1 1])}
+        captured-docs (atom [])
+        provider (reranker/create-with-encoder
+                  (fn [texts {:keys [input-type]}]
+                    (if (= :query input-type)
+                      [q-5]
+                      (do (swap! captured-docs into texts)
+                          (mapv (constantly d-5) texts))))
+                  model-settings reranker-settings)
+        res (reranker/rerank provider "q"
+                             [{:id "rich"
+                               :qualified-name "app.core/rich"
+                               :name "rich"
+                               :kind :symbol.kind/function
+                               :literals ":k1 :k2"
+                               :calls ["app.util/a" "app.util/b"]
+                               :called-by ["app.main/start"]
+                               :effects [:effect.kind/network :effect.kind/logging]}
+                              {:id "bare" :qualified-name "app.core/bare"}])]
+    (is (< (Math/abs (- expected-5 (:learned-score (first (:results res))))) 1e-6))
+    (is (< (Math/abs (- 14.0 (#'reranker/max-sim q-7 d-7))) 1e-6))
+    (is (< (Math/abs (- 36.0 (#'reranker/max-sim q-8 d-8))) 1e-6))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"dimensions differ"
+                          (#'reranker/max-sim q-5 d-7)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"empty token embedding"
+                          (#'reranker/max-sim {:tokens 0 :dimension 5 :values (float-array 0)} d-5)))
+    (let [rich-doc (first @captured-docs)
+          bare-doc (second @captured-docs)]
+      (is (clojure.string/includes? rich-doc "literals: :k1 :k2"))
+      (is (clojure.string/includes? rich-doc "calls: app.util/a, app.util/b"))
+      (is (clojure.string/includes? rich-doc "called-by: app.main/start"))
+      (is (clojure.string/includes? rich-doc "effects: network, logging"))
+      (is (not (clojure.string/includes? bare-doc "literals:")))
+      (is (not (clojure.string/includes? bare-doc "calls:"))))))

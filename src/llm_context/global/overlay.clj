@@ -260,7 +260,8 @@
              :line (:source/start-line entity)}
       (:symbol/signature entity) (assoc :signature (:symbol/signature entity))
       (:symbol/doc entity) (assoc :doc (:symbol/doc entity))
-      (:symbol/literals entity) (assoc :literals (:symbol/literals entity)))))
+      (:symbol/literals entity) (assoc :literals (:symbol/literals entity))
+      (true? (:symbol/private? entity)) (assoc :private? true))))
 
 (defn- topic->record [entity]
   {:id (:topic/id entity)

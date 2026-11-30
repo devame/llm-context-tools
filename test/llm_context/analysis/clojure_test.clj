@@ -660,3 +660,26 @@
              (:symbol/doc alias-sym))))
     (is (some #(= "atom:widget-state" (:topic/key %)) topics))
     (is (some #(= ":ready" (:topic/key %)) topics))))
+
+(deftest cljc-identical-symbols-deduplicate-indexability-while-keeping-graph-facts
+  (let [root (Files/createTempDirectory
+              "llm-context-cljc-dedup-"
+              (make-array java.nio.file.attribute.FileAttribute 0))
+        source (str "(ns sample.shared)\n"
+                    "(defn same-body [x] (inc x))\n"
+                    "#?(:clj (defn divergent-body [x] (+ x 1))\n"
+                    "   :cljs (defn divergent-body [x] (+ x 2)))\n")
+        files [(input root "src/sample/shared.cljc" :language/clojure-common source)]
+        entities (->> files
+                      (clj-kondo/analyze! (project/context (str root)))
+                      (clojure-analysis/materialize files)
+                      (mapcat :entities))
+        same-syms (filter #(= "sample.shared/same-body" (:symbol/qualified-name %)) entities)
+        div-syms (filter #(= "sample.shared/divergent-body" (:symbol/qualified-name %)) entities)
+        by-plat (fn [xs] (into {} (map (juxt :symbol/platform identity)) xs))]
+    (is (= 2 (count same-syms)))
+    (is (= #{:clj :cljs} (set (map :symbol/platform same-syms))))
+    (is (true? (:symbol/indexable? (get (by-plat same-syms) :clj))))
+    (is (false? (:symbol/indexable? (get (by-plat same-syms) :cljs))))
+    (is (= 2 (count div-syms)))
+    (is (every? :symbol/indexable? div-syms))))
