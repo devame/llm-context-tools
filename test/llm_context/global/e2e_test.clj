@@ -1,5 +1,7 @@
 (ns llm-context.global.e2e-test
-  (:require [clojure.set :as set]
+  (:require [clojure.data.json :as json]
+            [clojure.edn :as edn]
+            [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [datalevin.core :as d]
@@ -19,8 +21,10 @@
             [llm-context.semantic.index :as semantic-index]
             [llm-context.semantic.state :as semantic-state]
             [llm-context.store :as store])
-  (:import [java.io Closeable File]
+  (:import [java.io BufferedReader Closeable File InputStreamReader OutputStreamWriter]
            [java.lang ProcessHandle]
+           [java.net StandardProtocolFamily UnixDomainSocketAddress]
+           [java.nio.channels Channels SocketChannel]
            [java.nio.file Files FileVisitOption LinkOption Path Paths]
            [java.nio.file.attribute FileAttribute FileTime]))
 
@@ -305,7 +309,7 @@
                      (mapv :name (get-in a-outline [:value :symbols]))))
               (is (= ["src/app/audit.clj"] (mapv :file (:value a-files))))
               (is (some #(= "app.math/sum-values" (:name %)) (:value a-callees)))
-              (is (= #{"app.core/compute-report" "app.audit/audit-sum" "app.math"}
+              (is (= #{"app.core/compute-report" "app.audit/audit-sum"}
                      (set (map :name (:value a-callers)))))
               (is (seq (get-in a-ctx [:value :focus-resolution :selected]))))
 
@@ -326,7 +330,7 @@
               (is (= ["app.core" "generate-ledger-report"]
                      (mapv :name (get-in b-outline [:value :symbols]))))
               (is (empty? (:value b-files-fmt)))
-              (is (= #{"app.core/generate-ledger-report" "app.math"}
+              (is (= #{"app.core/generate-ledger-report"}
                      (set (map :name (:value b-callers)))))
               (is (not (str/includes? (:value b-export) "audit-sum")))
               (is (not (str/includes? (pr-str b-callers) (str ws-a)))))
@@ -874,5 +878,50 @@
                 (is (= [50 54] top-ks))
                 ;; fn-00 (modified) and fn-19 (deleted) rejected in base
                 (is (= 2 (:rejected-stale-candidate-count ret))))))))
+      (finally
+        (delete-tree! tmp)))))
+
+(defn- send-cli-fast-unix! [rt token cwd args]
+  (let [desc (edn/read-string (slurp (str (paths/descriptor-path (Paths/get (str rt) (make-array String 0))))))
+        sock (or (:socket-path desc) (:socket desc))]
+    (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
+      (.connect ch (UnixDomainSocketAddress/of (str sock)))
+      (let [writer (OutputStreamWriter. (Channels/newOutputStream ch) "UTF-8")
+            reader (BufferedReader. (InputStreamReader. (Channels/newInputStream ch) "UTF-8"))]
+        (.write writer (str (pr-str {:op :cli-fast
+                                     :protocol-version 2
+                                     :token (or token (:token desc))
+                                     :cwd (str cwd)
+                                     :args (vec args)})
+                            "\n"))
+        (.flush writer)
+        (json/read-str (.readLine reader) :key-fn keyword)))))
+
+(deftest cli-fast-unix-socket-executes-readonly-and-falls-back-on-writes
+  (let [tmp (temp-dir "llm-context-e2e-cli-fast-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo") "c1")
+            ws (get clones "c1")]
+        (with-test-daemon rt dd {}
+          (fn [_]
+            (let [stats-resp (send-cli-fast-unix! rt nil ws ["query" "stats"])
+                  stats-edn (edn/read-string (:stdout stats-resp))]
+              (is (= 0 (:exit-code stats-resp)))
+              (is (= "" (:stderr stats-resp)))
+              (is (pos? (:entities stats-edn))))
+            (let [rel-resp (send-cli-fast-unix! rt nil tmp ["-C" "repo/c1" "query" "find-symbol" "compute-report"])]
+              (is (= 0 (:exit-code rel-resp)))
+              (is (str/includes? (:stdout rel-resp) "app.core/compute-report")))
+            (let [svc-resp (send-cli-fast-unix! rt nil tmp ["service" "status"])]
+              (is (= 0 (:exit-code svc-resp)))
+              (is (str/includes? (:stdout svc-resp) ":pid")))
+            (is (= {:fallback true}
+                   (send-cli-fast-unix! rt nil ws ["analyze" "--full"])))
+            (is (= {:fallback true}
+                   (send-cli-fast-unix! rt nil ws ["--local" "query" "stats"])))
+            (is (= {:fallback true}
+                   (send-cli-fast-unix! rt nil ws ["export" "--output" "graph.edn"]))))))
       (finally
         (delete-tree! tmp)))))

@@ -119,7 +119,8 @@
          (label-value "Qualified name" (:symbol/qualified-name symbol))
          (label-value "File" (:file/path file))
          (label-value "Signature" (:symbol/signature symbol))
-         (label-value "Documentation" (:symbol/doc symbol))]
+         (label-value "Documentation" (:symbol/doc symbol))
+         (label-value "Literals" (:symbol/literals symbol))]
         (relationships-by-kind relationships)
         (aggregate-lines aggregates))
        (remove nil?)

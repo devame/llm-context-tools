@@ -615,3 +615,66 @@
         (is (pos? (long (or (get-in tight [:aggregates 0 :omitted-members]) 0))))
         (is (re-find #"other members" tight-md))
         (is (re-find #"Focus resolution:" tight-md))))))
+
+(deftest multi-seed-traversal-preserves-search-rank-and-compaction-keeps-other-matches
+  (let [root (Files/createTempDirectory "llm-context-seed-order-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:src/multi.clj"
+              :file/path "src/multi.clj" :file/language :language/clojure
+              :file/content-hash (ids/content-hash "multi")
+              :file/size 100 :file/modified-at 1}
+        z-best {:entity/type :entity.type/symbol :symbol/id "symbol:z-best"
+                :symbol/name "zeta-primary" :symbol/qualified-name "z.core/zeta-primary"
+                :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                :symbol/platform :clj :symbol/analyzer :test
+                :symbol/scope :scope/top-level :symbol/role :role/definition
+                :symbol/indexable? true
+                :source/start-line 1 :source/start-column 1
+                :source/end-line 3 :source/end-column 1}
+        a-second {:entity/type :entity.type/symbol :symbol/id "symbol:a-second"
+                  :symbol/name "alpha-secondary" :symbol/qualified-name "a.helper/alpha-secondary"
+                  :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                  :symbol/platform :clj :symbol/analyzer :test
+                  :symbol/scope :scope/top-level :symbol/role :role/definition
+                  :symbol/indexable? true
+                  :source/start-line 5 :source/start-column 1
+                  :source/end-line 7 :source/end-column 1}
+        alt {:entity/type :entity.type/symbol :symbol/id "symbol:alt"
+             :symbol/name "other-match" :symbol/qualified-name "b.other/other-match"
+             :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+             :symbol/platform :clj :symbol/analyzer :test
+             :symbol/scope :scope/top-level :symbol/role :role/definition
+             :symbol/indexable? true
+             :source/start-line 9 :source/start-column 1
+             :source/end-line 11 :source/end-column 1}
+        search-results
+        [{:id "symbol:z-best" :name "zeta-primary" :qualified-name "z.core/zeta-primary"
+          :file "src/multi.clj" :matched-by #{:lateon} :score 0.08
+          :scope :scope/top-level :role :role/definition
+          :relevance-qualified? true :structurally-qualified? true
+          :structural-reasons [:canonical-definition]}
+         {:id "symbol:a-second" :name "alpha-secondary" :qualified-name "a.helper/alpha-secondary"
+          :file "src/multi.clj" :matched-by #{:fts} :score 0.05
+          :scope :scope/top-level :role :role/definition
+          :relevance-qualified? true :structurally-qualified? true
+          :structural-reasons [:canonical-definition]}
+         {:id "symbol:alt" :name "other-match" :qualified-name "b.other/other-match"
+          :file "src/multi.clj" :matched-by #{:fts} :score 0.02
+          :scope :scope/top-level :role :role/definition
+          :relevance-qualified? true :structurally-qualified? false}]
+        resolution (context/resolve-intent-focus
+                    "primary handler"
+                    {:results search-results
+                     :retrieval {:query-plan {:shape :set :seed-mode :multi :max-seeds 2}}})]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file [z-best a-second alt])
+      (let [packet (context/build-from-seeds
+                    graph {:focus "primary handler" :depth 1 :max-tokens 8000}
+                    resolution)
+            md (context/markdown packet)]
+        (is (= ["z.core/zeta-primary" "a.helper/alpha-secondary"]
+               (mapv :qualified-name (:symbols packet))))
+        (is (= ["symbol:alt"] (mapv :id (get-in packet [:focus-resolution :alternatives]))))
+        (is (re-find #"## Other matches" md))
+        (is (re-find #"b\.other/other-match" md))))))

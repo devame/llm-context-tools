@@ -5,13 +5,27 @@
             [llm-context.config :as config]
             [llm-context.global.client :as global-client]
             [llm-context.health :as health]
+            [llm-context.lexical :as lexical]
             [llm-context.model-packages :as model-packages]
             [llm-context.project :as project]
             [llm-context.runtime.setup :as runtime-setup]
             [llm-context.semantic.runtime :as semantic-runtime]
             [llm-context.service.client :as service-client]
             [llm-context.service.progress :as analysis-progress]
-            [llm-context.version :as version]))
+            [llm-context.version :as version])
+  (:import [java.io StringWriter]
+           [java.nio.file Paths]))
+
+(def ^:dynamic *default-cwd* ".")
+(def ^:dynamic *in-process-global-request* nil)
+
+(defn- resolve-project-path [path]
+  (let [p (Paths/get (or path ".") (make-array String 0))]
+    (if (.isAbsolute p)
+      (str (.normalize p))
+      (str (.normalize (.resolve (.toAbsolutePath (Paths/get (or *default-cwd* ".")
+                                                           (make-array String 0)))
+                                 p))))))
 
 (defn- resolve-fn [symbol]
   (requiring-resolve symbol))
@@ -73,7 +87,10 @@
 (defn- global-response
   ([cli-context request] (global-response cli-context request {}))
   ([cli-context request extra-opts]
-   (global-client/request! cli-context request (global-request-opts cli-context extra-opts))))
+   (let [opts (global-request-opts cli-context extra-opts)]
+     (if-let [req-fn *in-process-global-request*]
+       (req-fn cli-context request opts)
+       (global-client/request! cli-context request opts)))))
 
 (defn- global-value
   ([cli-context request] (response-value (global-response cli-context request)))
@@ -934,7 +951,8 @@
   [subcommand value limit]
   (cond
     (= "search" subcommand)
-    (let [results (vec (:results value))
+    (let [results (lexical/collapse-platforms (vec (:results value)))
+          value (assoc value :results results)
           total (count results)]
       {:value (if limit (assoc value :results (vec (take limit results))) value)
        :total-count total})
@@ -959,7 +977,8 @@
     {:value value :total-count (count (:results value))}
 
     (sequential? value)
-    (let [items (vec value)
+    (let [items (cond-> (vec value)
+                  (= "find-symbol" subcommand) lexical/collapse-platforms)
           total (count items)]
       {:value (if limit (vec (take limit items)) items)
        :total-count total})
@@ -977,7 +996,10 @@
       (doseq [[idx item] (map-indexed vector items)]
         (let [label (or (:qualified-name item) (:name item) (:id item))
               loc (str (:file item "?") (when (:line item) (str ":" (:line item))))
-              tag (compact-tag (:kind item) (:platform item))
+              tag (compact-tag (:kind item)
+                               (if-let [ps (seq (:platforms item))]
+                                 (str/join "+" (map clojure.core/name ps))
+                                 (:platform item)))
               channels (when (and with-search-meta? (seq (:matched-by item)))
                          (str/join "+" (sort (map clojure.core/name (:matched-by item)))))
               role (when with-search-meta? (some-> (:source-role item) clojure.core/name))
@@ -2044,9 +2066,12 @@
                     (throw (ex-info (str "Unknown service status option: " unknown)
                                     {:exit-code 2})))
                 all? (boolean (some #{"--all"} (next args)))
-                response (global-client/request!
-                          nil {:op :service-status :all? all?}
-                          {:ensure-running? false})]
+                response (if-let [req-fn *in-process-global-request*]
+                           (req-fn nil {:op :service-status :all? all?}
+                                   {:ensure-running? false})
+                           (global-client/request!
+                            nil {:op :service-status :all? all?}
+                            {:ensure-running? false}))]
             (cond
               (nil? response) (do (println "not running") 0)
               (:ok response) (do (pprint/pprint (:value response)) 0)
@@ -2117,7 +2142,7 @@
   (try
     (let [{:keys [project command args] :as options} (parse-args args)
           needs-project? (not (#{"help" "version" "models"} command))
-          context (when needs-project? (project/context project))
+          context (when needs-project? (project/context (resolve-project-path project)))
           context (assoc context :options options)]
       (print-durable-health-banner! context command)
       (execute context command args))
@@ -2125,3 +2150,25 @@
       (binding [*out* *err*]
         (print-error! error))
       (or (:exit-code (ex-data error)) 1))))
+
+(defn run-captured-in-process
+  "Run a CLI invocation in-process with isolated stdout/stderr, default cwd,
+  and direct daemon request dispatch, returning {:exit-code :stdout :stderr}."
+  [args {:keys [cwd global-request-fn]}]
+  (let [out-w (StringWriter.)
+        err-w (StringWriter.)
+        exit-code (binding [*out* out-w
+                            *err* err-w
+                            *default-cwd* (or cwd ".")
+                            *in-process-global-request* global-request-fn]
+                    (try
+                      (run (vec args))
+                      (catch Throwable t
+                        (binding [*out* *err*]
+                          (println (or (.getMessage t) (str t))))
+                        1)))]
+    (.flush out-w)
+    (.flush err-w)
+    {:exit-code (long (or exit-code 0))
+     :stdout (str out-w)
+     :stderr (str err-w)}))

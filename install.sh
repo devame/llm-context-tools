@@ -735,7 +735,142 @@ LLM_CONTEXT_INSTALL_DIR="$SCRIPT_DIR"
 LLM_CONTEXT_MODEL_REGISTRY="$SCRIPT_DIR/models.edn"
 export LLM_CONTEXT_INSTALL_DIR
 export LLM_CONTEXT_MODEL_REGISTRY
-exec java --enable-native-access=ALL-UNNAMED -jar "$SCRIPT_DIR/llm-context.jar" "$@"
+JAR_PATH="$SCRIPT_DIR/llm-context.jar"
+if [ "${LLM_CONTEXT_NO_FAST_PATH:-0}" != "1" ] && [ "${LLM_CONTEXT_MODE:-}" != "local" ] && [ "${LLM_CONTEXT_DISABLE_SIDECARS:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import json, os, re, socket, sys
+
+jar_path = sys.argv[1]
+args = sys.argv[2:]
+
+def fallback():
+    os.execvp("java", ["java", "--enable-native-access=ALL-UNNAMED", "-jar", jar_path, *args])
+
+if os.environ.get("LLM_CONTEXT_MODE", "").strip().lower() == "local":
+    fallback()
+
+i = 0
+local_flag = False
+help_flag = False
+cmd = None
+cmd_args = []
+n = len(args)
+while i < n:
+    a = args[i]
+    if a in ("-C", "--project"):
+        if i + 1 >= n:
+            fallback()
+        i += 2
+    elif a == "--local":
+        local_flag = True
+        i += 1
+    elif a in ("--global", "--no-autostart", "-q", "--quiet"):
+        i += 1
+    elif a == "--repo-id":
+        if i + 1 >= n:
+            fallback()
+        i += 2
+    elif a in ("-h", "--help"):
+        help_flag = True
+        i += 1
+    elif cmd is None:
+        cmd = a
+        i += 1
+    else:
+        cmd_args.append(a)
+        i += 1
+
+if local_flag:
+    fallback()
+
+eff_cmd = "help" if (help_flag or cmd is None) else cmd
+subcmd = cmd_args[0] if cmd_args else None
+
+if eff_cmd in ("help", "version", "query", "context", "stats", "entry-points", "side-effects"):
+    pass
+elif eff_cmd in ("export", "summary"):
+    if any(x in ("--output", "-o") or x.startswith("--output=") for x in cmd_args):
+        fallback()
+elif eff_cmd == "semantic" and subcmd in ("status", "failures", "dirty"):
+    pass
+elif eff_cmd == "service" and subcmd == "status":
+    pass
+else:
+    fallback()
+
+rt_env = (os.environ.get("LLM_CONTEXT_RUNTIME_DIR") or "").strip()
+xdg_rt = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+if rt_env:
+    runtime_dir = os.path.abspath(rt_env)
+elif xdg_rt:
+    runtime_dir = os.path.join(os.path.abspath(xdg_rt), "llm-context")
+else:
+    runtime_dir = os.path.join(os.path.expanduser("~"), ".local", "state", "llm-context")
+
+desc_path = os.path.join(runtime_dir, "service.edn")
+try:
+    with open(desc_path, "r", encoding="utf-8") as f:
+        text = f.read()
+    if not re.search(r":transport\s+:unix\b", text):
+        fallback()
+    m_pv = re.search(r":protocol-version\s+(\d+)", text)
+    m_sa = re.search(r":started-at\s+(\d+)", text)
+    m_pid = re.search(r":pid\s+(\d+)", text)
+    m_tok = re.search(r":token\s+\"([^\"\\]*(?:\\.[^\"\\]*)*)\"", text)
+    m_sock = re.search(r"(?::socket-path|:socket)\s+\"([^\"\\]*(?:\\.[^\"\\]*)*)\"", text)
+    if not (m_pv and m_sa and m_pid and m_tok and m_sock):
+        fallback()
+    if int(m_pv.group(1)) != 2:
+        fallback()
+    if int(os.path.getmtime(jar_path) * 1000) > int(m_sa.group(1)):
+        fallback()
+    data_env = (os.environ.get("LLM_CONTEXT_DATA_DIR") or "").strip()
+    if data_env:
+        m_dd = re.search(r":data-dir\s+\"([^\"\\]*(?:\\.[^\"\\]*)*)\"", text)
+        if not m_dd or os.path.abspath(json.loads("\"" + m_dd.group(1) + "\"")) != os.path.abspath(data_env):
+            fallback()
+    os.kill(int(m_pid.group(1)), 0)
+    token = json.loads("\"" + m_tok.group(1) + "\"")
+    sock_path = json.loads("\"" + m_sock.group(1) + "\"")
+    payload = (
+        "{:op :cli-fast :protocol-version 2 :token " + json.dumps(token) +
+        " :cwd " + json.dumps(os.getcwd()) +
+        " :args [" + " ".join(json.dumps(x) for x in args) + "]}\n"
+    ).encode("utf-8")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30.0)
+    s.connect(sock_path)
+    s.sendall(payload)
+    buf = bytearray()
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            buf.extend(chunk[:nl])
+            break
+        buf.extend(chunk)
+    s.close()
+    resp = json.loads(buf.decode("utf-8"))
+except Exception:
+    fallback()
+
+if resp.get("fallback") or "exit-code" not in resp:
+    fallback()
+
+out = resp.get("stdout")
+err = resp.get("stderr")
+if out:
+    sys.stdout.write(out)
+    sys.stdout.flush()
+if err:
+    sys.stderr.write(err)
+    sys.stderr.flush()
+sys.exit(int(resp["exit-code"]))
+' "$JAR_PATH" "$@"
+fi
+exec java --enable-native-access=ALL-UNNAMED -jar "$JAR_PATH" "$@"
 LAUNCHER
 chmod 755 "$INSTALL_DIR/.llm-context.new"
 mv -f "$INSTALL_DIR/.llm-context.new" "$INSTALL_DIR/llm-context"

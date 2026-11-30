@@ -118,6 +118,7 @@
     :symbol/role
     :symbol/signature
     :symbol/doc
+    :symbol/literals
     :source/start-line
     {:symbol/file [:file/id :file/path]}])
 
@@ -139,7 +140,10 @@
         (assoc :signature (:symbol/signature entity))
 
         (:symbol/doc entity)
-        (assoc :doc (:symbol/doc entity))))))
+        (assoc :doc (:symbol/doc entity))
+
+        (:symbol/literals entity)
+        (assoc :literals (:symbol/literals entity))))))
 
 (defn symbol-by-id [db id]
   (if (satisfies? OverlayReadable db)

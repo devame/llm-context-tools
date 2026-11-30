@@ -4,6 +4,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [llm-context.analysis.effects :as effects]
+            [llm-context.analysis.literals :as literals]
             [llm-context.dependencies :as dependencies]
             [llm-context.model.ids :as ids]
             [llm-context.parser.jtreesitter :as jtreesitter]
@@ -124,25 +125,84 @@
     :macro :symbol.kind/macro
     :symbol.kind/variable))
 
+(defn- fn-signature-node [source-bytes node]
+  (when (contains? #{:function :macro}
+                   (get-in @catalog [:definition-forms (form-name source-bytes node)]))
+    (first (filter #(= "sqr_tup_lit" (:type %))
+                   (drop 2 (:children node))))))
+
+(defn- unescape-janet-string [s]
+  (when (string? s)
+    (-> s
+        (str/replace "\\\\" "\\")
+        (str/replace "\\\"" "\"")
+        (str/replace "\\n" "\n")
+        (str/replace "\\r" "\r")
+        (str/replace "\\t" "\t"))))
+
+(defn- definition-metadata [source-bytes node kind]
+  (let [children (remove #(= "comment" (:type %)) (drop 2 (:children node)))]
+    (if (contains? #{:symbol.kind/function :symbol.kind/macro} kind)
+      (let [arg-node (fn-signature-node source-bytes node)
+            pre-arg (if arg-node
+                      (take-while #(not (identical? arg-node %)) children)
+                      nil)
+            post-arg (if arg-node
+                       (next (drop-while #(not (identical? arg-node %)) children))
+                       children)
+            meta-doc (some #(when (= "str_lit" (:type %))
+                              (some-> (literal source-bytes %) unescape-janet-string str/trim not-empty))
+                           pre-arg)
+            first-body (first post-arg)
+            body-doc (when (and (>= (count post-arg) 2)
+                                (= "str_lit" (:type first-body)))
+                       (some-> (literal source-bytes first-body) unescape-janet-string str/trim not-empty))
+            doc (or meta-doc body-doc)
+            body-for-lits (if body-doc (rest post-arg) post-arg)
+            raw-lits (keep #(when (= "str_lit" (:type %))
+                              (some-> (literal source-bytes %) unescape-janet-string))
+                           (mapcat walk body-for-lits))
+            sig (when arg-node
+                  (-> (text source-bytes arg-node) (str/replace #"\s+" " ") str/trim not-empty))]
+        {:signature sig
+         :doc doc
+         :literals (literals/join-distinctive-literals raw-lits)})
+      (let [meta-nodes (butlast children)
+            doc (some #(when (= "str_lit" (:type %))
+                         (some-> (literal source-bytes %) unescape-janet-string str/trim not-empty))
+                      meta-nodes)
+            val-node (last children)
+            raw-lits (when val-node
+                       (keep #(when (= "str_lit" (:type %))
+                                (some-> (literal source-bytes %) unescape-janet-string))
+                             (walk val-node)))]
+        {:signature nil
+         :doc doc
+         :literals (literals/join-distinctive-literals raw-lits)}))))
+
 (defn- definition-symbol
   [file module source-bytes node name-node]
   (let [form (form-name source-bytes node)
         name (literal source-bytes name-node)
         kind (symbol-kind form)
-        qname (str module "/" name)]
+        qname (str module "/" name)
+        {:keys [signature doc literals]} (definition-metadata source-bytes node kind)]
     (merge
-     {:entity/type :entity.type/symbol
-      :symbol/id (ids/symbol-id
-                  {:platform :janet :file-id (:file/id file)
-                   :kind kind :qualified-name qname})
-      :symbol/name name
-      :symbol/qualified-name qname
-      :symbol/kind kind
-      :symbol/file (:file/id file)
-      :symbol/platform :janet
-      :symbol/analyzer :janet-semantic
-      :symbol/private? (private-definition? source-bytes node)
-      :symbol/macro? (= :symbol.kind/macro kind)}
+     (cond-> {:entity/type :entity.type/symbol
+              :symbol/id (ids/symbol-id
+                          {:platform :janet :file-id (:file/id file)
+                           :kind kind :qualified-name qname})
+              :symbol/name name
+              :symbol/qualified-name qname
+              :symbol/kind kind
+              :symbol/file (:file/id file)
+              :symbol/platform :janet
+              :symbol/analyzer :janet-semantic
+              :symbol/private? (private-definition? source-bytes node)
+              :symbol/macro? (= :symbol.kind/macro kind)}
+       signature (assoc :symbol/arglists signature :symbol/signature signature)
+       doc (assoc :symbol/doc doc)
+       literals (assoc :symbol/literals literals))
      (range-data node))))
 
 (defn- exact-edge [kind from to target evidence node]
@@ -300,12 +360,7 @@
     (swap! (peek frames) assoc name (assoc binding :name name))))
 
 (defn- definition-arguments [source-bytes node]
-  (when (contains? #{:function :macro}
-                   (get-in @catalog
-                           [:definition-forms
-                            (form-name source-bytes node)]))
-    (first (filter #(= "sqr_tup_lit" (:type %))
-                   (drop 2 (:children node))))))
+  (fn-signature-node source-bytes node))
 
 (defn- definition-body [source-bytes node]
   (let [arguments (definition-arguments source-bytes node)]

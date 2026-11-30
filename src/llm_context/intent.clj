@@ -201,16 +201,19 @@
   (str/join
    " "
    (concat
-    (keep candidate [:name :qualified-name :file :signature :doc])
+    (keep candidate [:name :qualified-name :file :signature :doc :literals])
     (mapcat (fn [{:keys [name kind completeness members]}]
               (concat [name (some-> kind clojure.core/name)
                        (some-> completeness clojure.core/name)]
                       (map :key members) (map :value members)))
             (:aggregates candidate)))))
 
-(defn- aggregate-evidence [plan candidate]
+(defn- aggregate-evidence
+  [plan candidate rank direct]
   (when (= :set (:advisory-shape plan))
-    (if (some complete-aggregate? (:aggregates candidate))
+    (if (and (some complete-aggregate? (:aggregates candidate))
+             (<= rank 10)
+             (seq direct))
       [[:complete-aggregate 4.0]]
       (when (seq (:aggregates candidate))
         [[:partial-aggregate 0.5]]))))
@@ -222,9 +225,9 @@
                     :role/variable :role/namespace :role/module}
                   (:role candidate))))
 
-(defn- structural-evidence [plan candidate]
+(defn- structural-evidence [plan candidate rank direct]
   (concat
-   (aggregate-evidence plan candidate)
+   (aggregate-evidence plan candidate rank direct)
    (when (canonical-definition? candidate)
      [[:canonical-definition 1.0]])))
 
@@ -232,24 +235,42 @@
   "Return structural evidence that makes a candidate a valid traversal root
   for the requested answer shape. This uses canonical graph metadata, never
   repository vocabulary or path allowlists."
-  [plan evidence]
-  (let [reasons (set (map first evidence))
-        set-request? (= :set (:advisory-shape plan))]
-    (if set-request?
-      (set/intersection reasons #{:complete-aggregate})
-      (set/intersection reasons #{:canonical-definition}))))
+  ([plan evidence]
+   (qualification-reasons plan evidence false))
+  ([plan evidence allow-canonical-fallback?]
+   (let [reasons (set (map first evidence))
+         set-request? (= :set (:advisory-shape plan))]
+     (if (and set-request? (not allow-canonical-fallback?))
+       (set/intersection reasons #{:complete-aggregate})
+       (set/intersection reasons #{:canonical-definition})))))
 
 (defn qualify
   "Annotate lexical diagnostics and structural evidence without changing
   candidate order. Semantic ordering belongs to the learned reranker."
   [query candidates plan]
-  (let [enriched
+  (let [preliminary
         (mapv
          (fn [rank candidate]
            (let [candidate-terms (terms (candidate-text candidate))
                  direct (set/intersection (:query-terms plan) candidate-terms)
-                 evidence (vec (structural-evidence plan candidate))
-                 qualification (qualification-reasons plan evidence)
+                 evidence (vec (structural-evidence plan candidate rank direct))
+                 qualification (qualification-reasons plan evidence false)]
+             {:rank rank
+              :candidate candidate
+              :direct direct
+              :evidence evidence
+              :qualification qualification}))
+         (range 1 (inc (count candidates))) candidates)
+        fallback-canonical?
+        (and (= :set (:advisory-shape plan))
+             (not-any? #(contains? (:qualification %) :complete-aggregate)
+                       preliminary))
+        enriched
+        (mapv
+         (fn [{:keys [rank candidate direct evidence qualification]}]
+           (let [qualification (if fallback-canonical?
+                                 (qualification-reasons plan evidence true)
+                                 qualification)
                  evidence-score (reduce + 0.0 (map second evidence))
                  score (+ (* 1.0 (count direct))
                           evidence-score)
@@ -272,7 +293,7 @@
                     :evidence-reasons evidence-reasons
                     :intent-reasons
                     (vec (concat relevance-reasons evidence-reasons)))))
-         (range 1 (inc (count candidates))) candidates)]
+         preliminary)]
     {:results enriched
      :provider :built-in-structural-qualification
      :status :annotated
@@ -290,26 +311,37 @@
 
 (defn select-seeds
   "Select bounded traversal roots. Multi-root plans prefer positive intent
-  evidence and distinct files/namespaces, then fill from ranked candidates."
+  evidence and distinct files/namespaces, then fill remaining slots up to
+  :max-seeds from the active candidate pool."
   [candidates plan]
-  (if (= :single (:seed-mode plan))
+  (if (or (= :single (:seed-mode plan)) (empty? candidates))
     (vec (take 1 candidates))
     (let [limit (:max-seeds plan)
           structural (filter :structurally-qualified? candidates)
+          relevant-structural (filter relevance-qualified? structural)
           relevant (filter relevance-qualified? candidates)
-          pool (cond
-                 (seq structural) structural
-                 (seq relevant) relevant
-                 :else candidates)]
-      (loop [remaining (seq pool) selected [] files #{} namespaces #{}]
-        (if (or (nil? remaining) (= limit (count selected)))
-          (vec selected)
-          (let [candidate (first remaining)
-                file (:file candidate)
-                namespace (namespace-key candidate)
-                diverse? (and (not (contains? files file))
-                              (not (contains? namespaces namespace)))]
-            (recur (next remaining)
-                   (cond-> selected diverse? (conj candidate))
-                   (cond-> files diverse? (conj file))
-                   (cond-> namespaces diverse? (conj namespace)))))))))
+          pool (vec (cond
+                      (seq relevant-structural) relevant-structural
+                      (seq structural) structural
+                      (seq relevant) relevant
+                      :else candidates))
+          {:keys [selected]}
+          (reduce (fn [{:keys [selected files namespaces] :as acc} candidate]
+                    (if (= limit (count selected))
+                      (reduced acc)
+                      (let [file (:file candidate)
+                            namespace (namespace-key candidate)]
+                        (if (and (not (contains? files file))
+                                 (not (contains? namespaces namespace)))
+                          {:selected (conj selected candidate)
+                           :files (conj files file)
+                           :namespaces (conj namespaces namespace)}
+                          acc))))
+                  {:selected [] :files #{} :namespaces #{}}
+                  pool)]
+      (if (< (count selected) limit)
+        (let [chosen (set (map :id selected))]
+          (into selected
+                (take (- limit (count selected))
+                      (remove #(contains? chosen (:id %)) pool))))
+        selected))))

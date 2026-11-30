@@ -1,6 +1,9 @@
 (ns llm-context.semantic.hybrid
   "Freshness-safe rank fusion between Datalevin FTS and LateOn candidates."
-  (:require [llm-context.graph.read :as graph-read]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
+            [llm-context.graph.read :as graph-read]
+            [llm-context.lexical :as lexical]
             [llm-context.semantic.document :as document]
             [llm-context.semantic.index :as index]
             [llm-context.semantic.mode :as retrieval-mode]
@@ -8,7 +11,11 @@
             [llm-context.semantic.state :as state]
             [llm-context.store :as store]))
 
-(def ^:private rrf-k 60.0)
+;; Smaller k keeps top-ranked single-channel hits ahead of noisy tail hits
+;; that appear near rank 30+ in both FTS and LateOn.
+(def rrf-k 12.0)
+
+(def collapse-platforms lexical/collapse-platforms)
 
 (defn- candidate-metadata [candidate]
   (let [metadata (:metadata candidate)]
@@ -72,6 +79,85 @@
   (cond-> #{}
     (contains? lexical-ids id) (conj :fts)
     (contains? semantic-ids id) (conj :lateon)))
+
+(def ^:private container-kinds
+  #{:symbol.kind/module :symbol.kind/namespace})
+
+(defn container-damping
+  "Multiply scores of coarse namespace/module containers by 0.85 when the
+  query is a non-exact multi-word lookup so leaf definitions rank first."
+  [term exact? symbol score]
+  (if (and (not exact?)
+           (> (count (lexical/query-terms term)) 1)
+           (contains? container-kinds (:kind symbol)))
+    (* 0.85 (double score))
+    (double score)))
+
+(defn canonical-platform-groups
+  "Group ordered symbol IDs by [qualified-name file] (falling back to :id),
+  preserving first-seen rank order for per-channel RRF scoring."
+  [symbols ids]
+  (reduce
+   (fn [{:keys [seen ordered-keys key->ids] :as acc} id]
+     (if-let [symbol (get symbols id)]
+       (let [k (lexical/canonical-key symbol)
+             seen? (contains? seen k)]
+         {:seen (conj seen k)
+          :ordered-keys (cond-> ordered-keys (not seen?) (conj k))
+          :key->ids (update key->ids k (fnil conj []) id)})
+       acc))
+   {:seen #{} :ordered-keys [] :key->ids {}}
+   ids))
+
+(defn fuse-ranked-ids
+  "Collapse per-channel platform duplicates before RRF fusion, compute RRF
+  scores with container damping, and sort by exact/literal tier then score."
+  [symbols term lexical-ids semantic-ids]
+  (let [lex-group (canonical-platform-groups symbols lexical-ids)
+        sem-group (canonical-platform-groups symbols semantic-ids)
+        lex-keys (:ordered-keys lex-group)
+        sem-keys (:ordered-keys sem-group)
+        lex-scores (ranked-scores lex-keys)
+        sem-scores (ranked-scores sem-keys)
+        lex-set (set lex-keys)
+        sem-set (set sem-keys)
+        trimmed (str/trim (or term ""))
+        all-keys (distinct (concat lex-keys sem-keys))]
+    (->> all-keys
+         (keep
+          (fn [k]
+            (let [ids-for-k (->> (concat (get-in lex-group [:key->ids k])
+                                         (get-in sem-group [:key->ids k]))
+                                 distinct
+                                 vec)
+                  syms-for-k (keep #(get symbols %) ids-for-k)
+                  rep-id (or (first (filter #(= trimmed %) ids-for-k))
+                             (first ids-for-k))
+                  symbol (get symbols rep-id)]
+              (when symbol
+                (let [platforms (->> syms-for-k
+                                     (keep :platform)
+                                     distinct
+                                     vec)
+                      exact? (boolean (some #(lexical/exact-identifier-match? term %)
+                                            syms-for-k))
+                      lit? (boolean (some #(lexical/exact-literal-match? term %)
+                                          syms-for-k))
+                      tier (cond exact? 0 lit? 1 :else 2)
+                      raw-rrf (+ (get lex-scores k 0.0)
+                                 (get sem-scores k 0.0))
+                      score (if (or exact? lit?)
+                              (double raw-rrf)
+                              (container-damping term false symbol raw-rrf))]
+                  (cond-> (assoc symbol
+                                 :matched-by (matched-sources k lex-set sem-set)
+                                 :score score
+                                 ::tier tier)
+                    (> (count platforms) 1) (assoc :platforms platforms)))))))
+         (sort-by (juxt ::tier
+                        (comp - :score)
+                        :qualified-name))
+         (mapv #(dissoc % ::tier)))))
 
 (defn fts-results
   "Annotate bounded Datalevin results for the FTS-only ablation."
@@ -145,7 +231,9 @@
   ([graph config term lexical-results semantic-attempt retrieval-mode-value]
    (let [retrieval-mode-value (retrieval-mode/normalize retrieval-mode-value)
          lateon (get-in config [:semantic :lateon-code])
-        lexical-ids (vec (keep :id lexical-results))
+        lexical-ids (if (= :lateon-only retrieval-mode-value)
+                      []
+                      (vec (keep :id lexical-results)))
         latency-ms (:latency-ms semantic-attempt 0)
         raw-semantic-candidates (:candidates semantic-attempt)
         raw-semantic-ids
@@ -170,29 +258,7 @@
         semantic-ids
         (mapv #(get-in % [:metadata :llm_symbol_id])
               semantic-candidates)
-        lexical-set (set lexical-ids)
-        semantic-set (set semantic-ids)
-        lexical-scores (ranked-scores lexical-ids)
-        semantic-scores (ranked-scores semantic-ids)
-        all-ids (distinct (concat lexical-ids semantic-ids))
-        results
-        (->> all-ids
-             (keep
-              (fn [id]
-                (when-let [symbol (get symbols id)]
-                  (let [exact? (or (= term id)
-                                   (= term (:name symbol))
-                                   (= term (:qualified-name symbol)))]
-                    (assoc symbol
-                           :matched-by
-                           (matched-sources id lexical-set semantic-set)
-                           :score (+ (get lexical-scores id 0.0)
-                                     (get semantic-scores id 0.0))
-                           ::exact? exact?)))))
-             (sort-by (juxt #(if (::exact? %) 0 1)
-                            (comp - :score)
-                            :qualified-name))
-             (mapv #(dissoc % ::exact?)))
+        results (fuse-ranked-ids symbols term lexical-ids semantic-ids)
         raw-count (count raw-semantic-candidates)
         accepted-count (count semantic-candidates)
         status (if (and (= :ok (:status semantic-attempt))

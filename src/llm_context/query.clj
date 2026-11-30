@@ -106,72 +106,109 @@
         (throw error)))))
 
 (defn symbols
-  "Find symbols by exact name, case-insensitive substring, or Datalevin
-  full-text relevance over identifiers, signatures, and documentation."
+  "Find symbols by exact name, separator-normalized identifier, distinctive
+  body literal, substring, or IDF-weighted Datalevin full-text relevance."
   ([graph term]
    (symbols graph term 128))
   ([graph term limit]
    (let [db (store/database graph)
-        needle (str/lower-case term)
-        candidate-limit (or limit 128)
-        exact (graph-read/exact-symbols db term candidate-limit)
-        fulltext-query
-        [':find '?id '?score
-         ':in '$ '?query
-         ':where
-         [(list 'fulltext '$ '?query
-                {:domains ["symbols"]
-                 :display :refs+scores
-                 :top (long candidate-limit)})
-          '[[?symbol ?attribute ?value ?score]]]
-         '[?symbol :symbol/id ?id]
-         ':order-by '[?score :desc ?id :asc]
-         ':limit (long candidate-limit)]
-        fulltext-rows
-        (fulltext-or-literal
-         #(store/query graph fulltext-query [(lexical/fulltext-query term)]))
-        fulltext-scores
-        (reduce (fn [scores [id score]]
-                  (update scores id (fnil max Double/NEGATIVE_INFINITY)
-                          (double score)))
-                {} fulltext-rows)
-        fulltext-ids (->> fulltext-scores
-                          (sort-by (fn [[id score]] [(- score) id]))
-                          (map first))
-        primary-ids (distinct (concat (map :id exact) fulltext-ids))
-        substring-ids
-        (when-not (seq primary-ids)
-          (->> (lexical-candidates graph term candidate-limit)
-               (keep (fn [{:keys [id name qualified-name]}]
-                       (when (or (str/includes? (str/lower-case name) needle)
-                                 (str/includes?
-                                  (str/lower-case qualified-name) needle))
-                         id)))))
-        exact-ids (set (map :id exact))
-        substring-set (set substring-ids)
-        candidate-ids (take candidate-limit
-                            (concat primary-ids substring-ids))
-        candidates (graph-read/symbols-by-ids db candidate-ids)
-        terms (lexical/query-terms term)]
-    (->> candidate-ids
-         (keep (fn [id]
-                 (when-let [symbol (get candidates id)]
+         candidate-limit (long (or limit 128))
+         fetch-limit (min 256 (* 2 candidate-limit))
+         variants (lexical/identifier-variants term)
+         exact (->> variants
+                    (mapcat #(graph-read/exact-symbols db % candidate-limit))
+                    distinct
+                    (take fetch-limit)
+                    vec)
+         fulltext-query
+         [':find '?id '?score
+          ':in '$ '?query
+          ':where
+          [(list 'fulltext '$ '?query
+                 {:domains ["symbols"]
+                  :display :refs+scores
+                  :top fetch-limit})
+           '[[?symbol ?attribute ?value ?score]]]
+          '[?symbol :symbol/id ?id]
+          ':order-by '[?score :desc ?id :asc]
+          ':limit fetch-limit]
+         fulltext-rows
+         (fulltext-or-literal
+          #(store/query graph fulltext-query [(lexical/fulltext-query term)]))
+         fulltext-scores
+         (reduce (fn [scores [id score]]
+                   (update scores id (fnil max Double/NEGATIVE_INFINITY)
+                           (double score)))
+                 {} fulltext-rows)
+         fulltext-ids (->> fulltext-scores
+                           (sort-by (fn [[id score]] [(- score) id]))
+                           (map first))
+         primary-ids (distinct (concat (map :id exact) fulltext-ids))
+         norm-needle (lexical/normalize-identifier term)
+         trimmed (str/trim (or term ""))
+         single-token? (and (not (str/blank? trimmed))
+                            (not (re-find #"\s" trimmed)))
+         substring-ids
+         (when-not (seq primary-ids)
+           (->> variants
+                (mapcat #(lexical-candidates graph % candidate-limit))
+                (keep (fn [{:keys [id name qualified-name]}]
+                        (when (or (str/includes?
+                                   (lexical/normalize-identifier name)
+                                   norm-needle)
+                                  (str/includes?
+                                   (lexical/normalize-identifier qualified-name)
+                                   norm-needle))
+                          id)))
+                distinct))
+         exact-ids (set (map :id exact))
+         candidate-ids (take fetch-limit
+                             (concat primary-ids substring-ids))
+         candidates (graph-read/symbols-by-ids db candidate-ids)
+         candidate-recs (keep #(get candidates %) candidate-ids)
+         terms (lexical/query-terms term)
+         stem-map (into {}
+                        (map (fn [sym] [(:id sym) (lexical/symbol-stems sym)]))
+                        candidate-recs)
+         weights (lexical/term-idf-weights terms (vals stem-map))
+         max-fts (reduce max 0.0
+                         (filter #(Double/isFinite (double %))
+                                 (vals fulltext-scores)))]
+     (->> candidate-recs
+          (map (fn [symbol]
+                 (let [id (:id symbol)
+                       exact? (or (contains? exact-ids id)
+                                  (lexical/exact-identifier-match? term symbol))
+                       lit? (lexical/exact-literal-match? term symbol)
+                       norm-sub? (and single-token?
+                                      (not exact?)
+                                      (or (str/includes?
+                                           (lexical/normalize-identifier (:name symbol))
+                                           norm-needle)
+                                          (str/includes?
+                                           (lexical/normalize-identifier (:qualified-name symbol))
+                                           norm-needle)))
+                       tier (cond exact? 0 lit? 1 norm-sub? 2 :else 3)
+                       wcov (lexical/weighted-coverage terms weights (get stem-map id))
+                       raw-fts (get fulltext-scores id 0.0)
+                       norm-fts (if (and (pos? max-fts)
+                                         (Double/isFinite (double raw-fts)))
+                                  (/ (double raw-fts) max-fts)
+                                  0.0)
+                       blended (+ (* 0.65 wcov) (* 0.35 norm-fts))
+                       score (if (or exact? lit?)
+                               blended
+                               (hybrid/container-damping term false symbol blended))]
                    (assoc symbol
-                          ::exact? (contains? exact-ids id)
-                          ::substring? (contains? substring-set id)
-                          ::coverage (lexical/symbol-coverage terms symbol)
-                          ::score (get fulltext-scores id
-                                       Double/NEGATIVE_INFINITY)))))
-         ;; Term coverage first: Datalevin scores tie whenever every candidate
-         ;; matches the same path token, which used to fall back to
-         ;; alphabetical order.
-         (sort-by (juxt #(if (::exact? %) 0 (if (::substring? %) 1 2))
-                       #(- (double (::coverage %)))
-                       #(if (Double/isFinite (double (::score %)))
-                          (- (double (::score %)))
-                          0.0)
-                       :qualified-name))
-         (mapv #(dissoc % ::exact? ::substring? ::coverage ::score))))))
+                          ::tier tier
+                          ::score score))))
+          (sort-by (juxt ::tier
+                         (comp - ::score)
+                         :qualified-name))
+          (mapv #(dissoc % ::tier ::score))
+          hybrid/collapse-platforms
+          (take candidate-limit)
+          vec))))
 
 (defn aggregate-symbols
   "Find canonical owner symbols through the independent aggregate full-text
@@ -688,6 +725,9 @@
                  [?edge :edge/to ?callee]
                  [?edge :edge/from ?caller]
                  [?edge :edge/resolution :resolution/exact]
+                 ;; A namespace containing the symbol is not a caller.
+                 [?edge :edge/kind ?kind]
+                 [(not= ?kind :edge.kind/contains)]
                  [?edge :edge/evidence ?evidence]
                  [?caller :symbol/id ?caller-id]
                  [?caller :symbol/qualified-name ?caller-name]

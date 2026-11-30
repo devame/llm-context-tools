@@ -523,3 +523,82 @@
       (store/replace-file! graph file (vec (cons dispatcher fillers)))
       (is (= "dispatch-eval-statement"
              (:name (first (query/symbols graph "where are statements dispatched" 50))))))))
+
+(deftest query-supports-separator-variants-literals-idf-cljc-and-excludes-contains-callers
+  (let [root (Files/createTempDirectory "llm-context-query-fixes-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:src/eval.cljc"
+              :file/path "src/eval.cljc" :file/language :language/clojure-common
+              :file/content-hash (ids/content-hash "eval-cljc")
+              :file/size 500 :file/modified-at 1}
+        ns-sym {:entity/type :entity.type/symbol :symbol/id "symbol:ns"
+                :symbol/name "eval" :symbol/qualified-name "eval"
+                :symbol/kind :symbol.kind/namespace :symbol/file (:file/id file)
+                :symbol/platform :clj :symbol/analyzer :test
+                :symbol/scope :scope/namespace :symbol/role :role/namespace
+                :symbol/indexable? false
+                :source/start-line 1 :source/start-column 1
+                :source/end-line 1 :source/end-column 10}
+        disp-clj {:entity/type :entity.type/symbol :symbol/id "symbol:disp-clj"
+                  :symbol/name "dispatch-eval-statement"
+                  :symbol/qualified-name "eval/dispatch-eval-statement"
+                  :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                  :symbol/platform :clj :symbol/analyzer :test
+                  :symbol/scope :scope/top-level :symbol/role :role/definition
+                  :symbol/indexable? true
+                  :symbol/doc "Evaluate statements."
+                  :symbol/literals "DATE_COMMAND_RULES"
+                  :source/start-line 3 :source/start-column 1
+                  :source/end-line 5 :source/end-column 1}
+        disp-cljs (assoc disp-clj
+                         :symbol/id "symbol:disp-cljs"
+                         :symbol/platform :cljs)
+        common-fn (fn [i]
+                    {:entity/type :entity.type/symbol :symbol/id (str "symbol:common-" i)
+                     :symbol/name (str "generic-helper-" i)
+                     :symbol/qualified-name (str "eval/generic-helper-" i)
+                     :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                     :symbol/platform :clj :symbol/analyzer :test
+                     :symbol/scope :scope/top-level :symbol/role :role/definition
+                     :symbol/indexable? true
+                     :symbol/doc "Handle generic helper logic."
+                     :source/start-line (+ 7 i) :source/start-column 1
+                     :source/end-line (+ 8 i) :source/end-column 1})
+        rare-fn {:entity/type :entity.type/symbol :symbol/id "symbol:rare"
+                 :symbol/name "ovrdbf-apply"
+                 :symbol/qualified-name "eval/ovrdbf-apply"
+                 :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                 :symbol/platform :clj :symbol/analyzer :test
+                 :symbol/scope :scope/top-level :symbol/role :role/definition
+                 :symbol/indexable? true
+                 :source/start-line 21 :source/start-column 1
+                 :source/end-line 23 :source/end-column 1}
+        contains-edge {:entity/type :entity.type/edge :edge/id "edge:contains"
+                       :edge/kind :edge.kind/contains
+                       :edge/from "symbol:ns" :edge/to "symbol:rare"
+                       :edge/target-text "ovrdbf-apply"
+                       :edge/resolution :resolution/exact :edge/confidence 1.0
+                       :edge/evidence :containment}
+        call-edge {:entity/type :entity.type/edge :edge/id "edge:calls"
+                   :edge/kind :edge.kind/calls
+                   :edge/from "symbol:disp-clj" :edge/to "symbol:rare"
+                   :edge/target-text "ovrdbf-apply"
+                   :edge/resolution :resolution/exact :edge/confidence 1.0
+                   :edge/evidence :direct-call}]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file
+                           (into [ns-sym disp-clj disp-cljs rare-fn
+                                  contains-edge call-edge]
+                                 (map common-fn (range 4))))
+      (let [snake-hits (query/symbols graph "dispatch_eval_statement")
+            snake-find (query/find-symbol graph "dispatch_eval_statement")
+            lit-hits (query/symbols graph "DATE_COMMAND_RULES")
+            idf-hits (query/symbols graph "ovrdbf generic")
+            rare-callers (query/callers graph "symbol:rare")]
+        (is (= ["eval/dispatch-eval-statement"] (mapv :qualified-name snake-hits)))
+        (is (= [:clj :cljs] (:platforms (first snake-hits))))
+        (is (= 1 (count snake-find)))
+        (is (= "eval/dispatch-eval-statement" (:qualified-name (first lit-hits))))
+        (is (= "eval/ovrdbf-apply" (:qualified-name (first idf-hits))))
+        (is (= ["eval/dispatch-eval-statement"] (mapv :name rare-callers)))))))
