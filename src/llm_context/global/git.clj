@@ -384,21 +384,36 @@
 
 (defn extract-tree-to-temp!
   "Extract the git tree at sha into a temporary directory via git archive --format=zip.
+  Writes the archive to a temp zip file before reading it so ZipInputStream
+  stopping at the central directory never causes SIGPIPE on large repositories.
   Returns the temporary Path. Caller is responsible for deleting it."
   [workspace-root sha]
   (let [root-str (str (paths/canonical-path workspace-root))
         temp-dir (Files/createTempDirectory
                   "llm-context-base-tree-"
                   (make-array java.nio.file.attribute.FileAttribute 0))
+        temp-zip (Files/createTempFile
+                  "llm-context-base-archive-" ".zip"
+                  (make-array java.nio.file.attribute.FileAttribute 0))
         builder (doto (ProcessBuilder. ^java.util.List
-                                       ["git" "-C" root-str "archive" "--format=zip" (str sha)])
+                                       ["git" "-C" root-str "archive" "--format=zip"
+                                        "--output" (str temp-zip) (str sha)])
                   (.redirectErrorStream false))
         _ (.put (.environment builder) "GIT_TERMINAL_PROMPT" "0")
         process (.start builder)
         stderr-future (future (String. (.readAllBytes (.getErrorStream process))
                                        StandardCharsets/UTF_8))]
     (try
-      (with-open [zis (ZipInputStream. (.getInputStream process))]
+      (let [finished? (.waitFor process git-timeout-seconds TimeUnit/SECONDS)
+            _ (when-not finished? (.destroyForcibly process))
+            exit (when finished? (.exitValue process))
+            err @stderr-future]
+        (when-not (and finished? (zero? exit))
+          (throw (ex-info (str "git archive failed for " sha " (exit " exit "): " err)
+                          {:exit-code 1 :sha sha :git-exit exit}))))
+      (with-open [zis (ZipInputStream.
+                       (Files/newInputStream
+                        temp-zip (make-array java.nio.file.OpenOption 0)))]
         (let [buf (byte-array 8192)]
           (loop []
             (when-let [^ZipEntry entry (.getNextEntry zis)]
@@ -419,12 +434,6 @@
                             (recur))))))))
               (.closeEntry zis)
               (recur)))))
-      (let [finished? (.waitFor process git-timeout-seconds TimeUnit/SECONDS)
-            exit (when finished? (.exitValue process))
-            err @stderr-future]
-        (when-not (and finished? (zero? exit))
-          (throw (ex-info (str "git archive failed for " sha ": " err)
-                          {:exit-code 1 :sha sha}))))
       temp-dir
       (catch Throwable error
         (.destroyForcibly process)
@@ -433,7 +442,11 @@
             (doseq [^Path p (sort-by #(.getNameCount ^Path %) > (iterator-seq (.iterator entries)))]
               (Files/deleteIfExists p)))
           (catch Throwable _))
-        (throw error)))))
+        (throw error))
+      (finally
+        (try
+          (Files/deleteIfExists temp-zip)
+          (catch Throwable _))))))
 
 (defn show-file-bytes
   "Read raw file bytes at a git commit via git show."

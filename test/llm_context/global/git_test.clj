@@ -162,3 +162,28 @@
               (is (not= (:fingerprint d1) (:fingerprint d2)))))))
       (finally
         (delete-tree! tmp)))))
+
+(deftest extract-tree-handles-large-zip-central-directory
+  (let [tmp (temp-dir "llm-context-git-archive-")
+        repo (.resolve tmp "large-repo")
+        src (.resolve repo "src")
+        extracted (atom nil)]
+    (try
+      (Files/createDirectories src (make-array java.nio.file.attribute.FileAttribute 0))
+      (init-repo! repo)
+      (doseq [i (range 1200)]
+        (spit (str (.resolve src (format "f%04d.clj" i)))
+              (format "(ns f%04d)\n(defn v [] %d)\n" i i)))
+      (git! repo "add" ".")
+      (git! repo "commit" "-m" "1200 files")
+      (let [sha (git/head-sha repo)
+            out (git/extract-tree-to-temp! repo sha)]
+        (reset! extracted out)
+        (is (= "(ns f0000)\n(defn v [] 0)\n"
+               (slurp (str (.resolve out "src/f0000.clj")))))
+        (is (= "(ns f1199)\n(defn v [] 1199)\n"
+               (slurp (str (.resolve out "src/f1199.clj"))))))
+      (finally
+        (when-let [out @extracted]
+          (delete-tree! out))
+        (delete-tree! tmp)))))
