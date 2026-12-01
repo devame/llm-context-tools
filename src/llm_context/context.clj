@@ -482,6 +482,7 @@
         ref-summaries-by-sym (when (<= compact-level 2) (:ref-summaries-by-sym metadata))
         empty-pkt (-> (packet-for-entries focus focus-resolution max-tokens
                                           traversal [] db compact-level metadata)
+                      (dissoc :truncated?)
                       (update :budget dissoc :estimated-tokens))
         base-chars (long (count (pr-str empty-pkt)))
         node-cache (HashMap.)

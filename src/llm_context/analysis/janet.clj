@@ -100,13 +100,13 @@
       without-extension)))
 
 (defn- file-entity
-  [{:keys [relative-path language content modified-at]}]
+  [{:keys [relative-path language content modified-at]} ^bytes source-bytes]
   {:entity/type :entity.type/file
    :file/id (ids/file-id relative-path)
    :file/path relative-path
    :file/language language
    :file/content-hash (ids/content-hash content)
-   :file/size (alength (.getBytes ^String content StandardCharsets/UTF_8))
+   :file/size (alength source-bytes)
    :file/modified-at modified-at})
 
 (def ^:private jpm-dsl-forms
@@ -911,12 +911,14 @@
 (defn- parse-input [parser-provider input]
   (let [{:keys [root]}
         (parser/parse-source parser-provider :language/janet (:content input))
-        file (file-entity input)
-        module-name (module-name (:relative-path input))
         source-bytes (.getBytes ^String (:content input)
                                 StandardCharsets/UTF_8)
-        parse-error? (boolean
-                      (some #(or (:error? %) (:missing? %)) (walk root)))
+        file (file-entity input source-bytes)
+        module-name (module-name (:relative-path input))
+        parse-error? (if (contains? root :has-error?)
+                       (boolean (:has-error? root))
+                       (boolean
+                        (some #(or (:error? %) (:missing? %)) (walk root))))
         banner-doc (when-not parse-error?
                      (leading-banner-doc source-bytes root))
         pre-def-docs (when-not parse-error?
@@ -1042,7 +1044,9 @@
   ordered lexical environment used to classify references."
   [project files]
   (with-open [parser-provider (jtreesitter/open project)]
-    (let [parsed (mapv #(parse-input parser-provider %) files)
+    (let [parsed (if (> (count files) 8)
+                   (vec (pmap #(parse-input parser-provider %) files))
+                   (mapv #(parse-input parser-provider %) files))
           valid (remove :parse-error? parsed)
           modules (into {} (map (juxt :module-name :module)) valid)
           exports (into {}

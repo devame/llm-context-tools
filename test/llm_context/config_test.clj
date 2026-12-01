@@ -12,7 +12,7 @@
   (let [loaded (config/load-config (temp-project))]
     (is (= ["."] (get-in loaded [:analysis :include])))
     (is (= ".llm-context/db" (get-in loaded [:store :path])))
-    (is (= 4000 (get-in loaded [:store :max-transaction-weight])))
+    (is (= 16000 (get-in loaded [:store :max-transaction-weight])))
     (is (= 10737418240
            (get-in loaded [:store :minimum-free-space-bytes])))
     (is (nil? (get-in loaded [:store :free-space-probe-path])))

@@ -301,11 +301,16 @@
          source-range-data)]
     (into [aggregate] member-entities)))
 
-(defn- eligible-symbols [entities name]
-  (filter #(and (= :entity.type/symbol (:entity/type %))
-                (contains? #{:symbol.kind/variable :symbol.kind/constant}
-                           (:symbol/kind %))
-                (= name (:symbol/name %)))
+(def ^:private eligible-aggregate-kinds
+  #{:symbol.kind/variable :symbol.kind/constant})
+
+(defn- index-eligible-symbols [entities]
+  (reduce (fn [m entity]
+            (if (and (= :entity.type/symbol (:entity/type entity))
+                     (contains? eligible-aggregate-kinds (:symbol/kind entity)))
+              (update m (:symbol/name entity) (fnil conj []) entity)
+              m))
+          {}
           entities))
 
 (defn enrich-output
@@ -317,33 +322,38 @@
                        :language/clojure-common}
                      (:language file-source))
     output
-    (try
-      (let [content (:content file-source)
-            source-index (source/index content)
-            file (assoc (:file output) ::source-index source-index)
-            facts
-            (mapcat
-             (fn [form]
-               (when (definition-form? form)
-                 (when-let [collection (literal-collection
-                                        (definition-value form))]
-                   (mapcat #(aggregate-entities file % form collection)
-                           (eligible-symbols (:entities output)
-                                             (str (second form)))))))
-             (top-level-forms content (:language file-source)))]
-        (update output :entities into facts))
-      (catch Throwable error
-        (update output :diagnostics conj
-                {:level :info
-                 :kind :aggregate-analysis-skipped
-                 :file (:relative-path file-source)
-                 :message (.getMessage error)})))))
+    (let [eligible-by-name (index-eligible-symbols (:entities output))]
+      (if (empty? eligible-by-name)
+        output
+        (try
+          (let [content (:content file-source)
+                source-index (source/index content)
+                file (assoc (:file output) ::source-index source-index)
+                facts
+                (mapcat
+                 (fn [form]
+                   (when (definition-form? form)
+                     (when-let [owners (get eligible-by-name (str (second form)))]
+                       (when-let [collection (literal-collection
+                                              (definition-value form))]
+                         (mapcat #(aggregate-entities file % form collection)
+                                 owners)))))
+                 (top-level-forms content (:language file-source)))]
+            (update output :entities into facts))
+          (catch Throwable error
+            (update output :diagnostics conj
+                    {:level :info
+                     :kind :aggregate-analysis-skipped
+                     :file (:relative-path file-source)
+                     :message (.getMessage error)})))))))
 
 (defn enrich-outputs [files outputs]
-  (let [files-by-path (into {} (map (juxt :relative-path identity)) files)]
-    (mapv (fn [output]
-            (if-let [file-source
-                     (get files-by-path (get-in output [:file :file/path]))]
-              (enrich-output file-source output)
-              output))
-          outputs)))
+  (let [files-by-path (into {} (map (juxt :relative-path identity)) files)
+        enrich-one (fn [output]
+                     (if-let [file-source
+                              (get files-by-path (get-in output [:file :file/path]))]
+                       (enrich-output file-source output)
+                       output))]
+    (if (> (count outputs) 8)
+      (vec (pmap enrich-one outputs))
+      (mapv enrich-one outputs))))

@@ -6,7 +6,9 @@
   (:import [io.github.treesitter.jtreesitter Language Node Parser]
            [java.io Closeable]
            [java.lang.foreign Arena SymbolLookup]
-           [java.nio.file CopyOption Files LinkOption Path StandardCopyOption]))
+           [java.nio.file CopyOption Files LinkOption Path StandardCopyOption]
+           [java.util HashMap Map]
+           [java.util.concurrent ConcurrentLinkedQueue]))
 
 (def language-definitions
   {:language/janet {:library "tree-sitter-janet"
@@ -68,30 +70,31 @@
           lookup (SymbolLookup/libraryLookup path arena)]
       (Language/load lookup symbol))))
 
-(defn- point-map [point prefix]
-  {(keyword "source" (str prefix "-line")) (inc (.row point))
-   (keyword "source" (str prefix "-column")) (inc (.column point))})
-
 (declare node->map)
 
-(defn- child->map [^Node parent index ^Node child]
-  (cond-> (node->map child)
-    (some? (.getFieldNameForNamedChild parent index))
-    (assoc :field (.getFieldNameForNamedChild parent index))))
-
 (defn- node->map [^Node node]
-  (let [children (.getNamedChildren node)]
-    (merge {:type (.getType node)
-            :start-byte (.getStartByte node)
-            :end-byte (.getEndByte node)
-            :error? (.isError node)
-            :missing? (.isMissing node)
-            :children (mapv #(child->map node % (.get children %))
-                            (range (.size children)))}
-           (point-map (.getStartPoint node) "start")
-           (point-map (.getEndPoint node) "end"))))
+  (let [children (.getNamedChildren node)
+        start-pt (.getStartPoint node)
+        end-pt (.getEndPoint node)
+        n (.size children)
+        mapped-children (loop [i 0 acc (transient [])]
+                          (if (< i n)
+                            (recur (inc i) (conj! acc (node->map (.get children i))))
+                            (persistent! acc)))]
+    {:type (.getType node)
+     :start-byte (.getStartByte node)
+     :end-byte (.getEndByte node)
+     :error? (.isError node)
+     :missing? (.isMissing node)
+     :children mapped-children
+     :source/start-line (inc (.row start-pt))
+     :source/start-column (inc (.column start-pt))
+     :source/end-line (inc (.row end-pt))
+     :source/end-column (inc (.column end-pt))}))
 
-(defrecord JTreeSitterProvider [^Arena arena native-directory languages]
+(defrecord JTreeSitterProvider [^Arena arena native-directory languages
+                                ^ThreadLocal parsers-tl
+                                ^ConcurrentLinkedQueue all-parsers]
   provider/ParserProvider
   (supported-languages [_] (available-languages))
   (parse-source [_ language source]
@@ -101,15 +104,27 @@
                                      %
                                      (assoc % language
                                             (load-language arena native-directory language))))
-                           language))]
-      (with-open [parser (Parser. grammar)
-                  tree (.orElseThrow (.parse parser source))]
-        {:language language
-         :source source
-         :root (node->map (.getRootNode tree))})))
+                           language))
+          ^Map tl-map (.get parsers-tl)
+          ^Parser parser (or (.get tl-map language)
+                             (let [p (Parser. grammar)]
+                               (.put tl-map language p)
+                               (.add all-parsers p)
+                               p))]
+      (with-open [tree (.orElseThrow (.parse parser source))]
+        (let [^Node root-node (.getRootNode tree)]
+          {:language language
+           :source source
+           :root (assoc (node->map root-node)
+                        :has-error? (.hasError root-node))}))))
 
   Closeable
-  (close [_] (.close arena)))
+  (close [_]
+    (loop []
+      (when-let [^Parser p (.poll all-parsers)]
+        (try (.close p) (catch Throwable _))
+        (recur)))
+    (.close arena)))
 
 (defn open
   "Open the JVM Tree-sitter provider and extract packaged native libraries into
@@ -118,4 +133,8 @@
   [project]
   (let [directory (.resolve ^Path (:state-dir project) "native")]
     (load-core! directory)
-    (->JTreeSitterProvider (Arena/ofShared) directory (atom {}))))
+    (->JTreeSitterProvider (Arena/ofShared) directory (atom {})
+                           (ThreadLocal/withInitial
+                            (reify java.util.function.Supplier
+                              (get [_] (HashMap.))))
+                           (ConcurrentLinkedQueue.))))

@@ -350,36 +350,40 @@
   [file symbols references]
   (let [symbols-by-id (into {} (map (juxt :symbol/id identity)) symbols)
         relevant?
-        (some (fn [reference]
-                (when-let [owner (get symbols-by-id
-                                      (:reference/symbol reference))]
-                  (and (= :cljs (:symbol/platform owner))
-                       (contains? topic-apis
-                                  (:reference/qualified-target reference)))))
-              references)
-        forms (if relevant? (form-index (:content file)) {:calls {}})
-        atom-owner-ids
-        (into #{}
-              (keep #(when (contains? atom-constructor-apis
-                                      (:reference/qualified-target %))
-                       (:reference/symbol %)))
-              references)
-        atom-names
-        (into #{}
-              (mapcat (fn [symbol]
-                        [(clojure.core/symbol (:symbol/name symbol))
-                         (clojure.core/symbol
-                          (:symbol/qualified-name symbol))]))
-              (keep symbols-by-id atom-owner-ids))
-        context {:symbols-by-id symbols-by-id
-                 :forms forms
-                 :atom-names atom-names
-                 :handler-roots
-                 (handler-db-roots forms symbols-by-id references)}]
-    (with-meta
-      (->> references
-           (mapcat #(facts-for-reference context %))
-           (remove nil?)
-           vec)
-      (when-let [diagnostic (:diagnostic forms)]
-        {:diagnostic diagnostic}))))
+        (boolean
+         (some (fn [reference]
+                 (let [target (:reference/qualified-target reference)]
+                   (when (or (contains? framework-apis target)
+                             (contains? atom-constructor-apis target))
+                     (when-let [owner (get symbols-by-id
+                                           (:reference/symbol reference))]
+                       (= :cljs (:symbol/platform owner))))))
+               references))]
+    (if-not relevant?
+      []
+      (let [forms (form-index (:content file))
+            atom-owner-ids
+            (into #{}
+                  (keep #(when (contains? atom-constructor-apis
+                                          (:reference/qualified-target %))
+                           (:reference/symbol %)))
+                  references)
+            atom-names
+            (into #{}
+                  (mapcat (fn [symbol]
+                            [(clojure.core/symbol (:symbol/name symbol))
+                             (clojure.core/symbol
+                              (:symbol/qualified-name symbol))]))
+                  (keep symbols-by-id atom-owner-ids))
+            context {:symbols-by-id symbols-by-id
+                     :forms forms
+                     :atom-names atom-names
+                     :handler-roots
+                     (handler-db-roots forms symbols-by-id references)}]
+        (with-meta
+          (->> references
+               (mapcat #(facts-for-reference context %))
+               (remove nil?)
+               vec)
+          (when-let [diagnostic (:diagnostic forms)]
+            {:diagnostic diagnostic}))))))

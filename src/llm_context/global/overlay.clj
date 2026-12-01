@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [datalevin.core :as d]
             [llm-context.analysis.canonical :as canonical]
+            [llm-context.analysis.clj-kondo :as clj-kondo]
             [llm-context.analysis.project-analyzer :as project-analyzer]
             [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
@@ -31,27 +32,39 @@
      :size size
      :modified-at (.toMillis (Files/getLastModifiedTime full (make-array LinkOption 0)))}))
 
-(defn- read-surviving-janet-inputs [base-db source-reader tombstone-paths]
-  (when source-reader
-    (->> (d/q '[:find ?path
-                :where
-                [?f :file/language :language/janet]
-                [?f :file/path ?path]]
-              base-db)
-         (map first)
-         (remove tombstone-paths)
-         (keep (fn [rel]
-                 (when-let [bytes (source-reader rel)]
-                   (let [{:keys [content]} (source/decode-utf8 bytes)]
-                     {:path (java.nio.file.Paths/get rel (make-array String 0))
-                      :relative-path rel
-                      :language :language/janet
-                      :content content
-                      :size (alength ^bytes bytes)
-                      :modified-at 0})))))))
+(defn- read-surviving-janet-inputs
+  [base-db {:keys [source-reader source-batch-reader]} tombstone-paths]
+  (when (or source-batch-reader source-reader)
+    (let [rels (->> (d/q '[:find ?path
+                           :where
+                           [?f :file/language :language/janet]
+                           [?f :file/path ?path]]
+                         base-db)
+                    (map first)
+                    (remove tombstone-paths)
+                    vec)
+          bytes-by-rel (if (seq rels)
+                         (if source-batch-reader
+                           (source-batch-reader rels)
+                           (into {}
+                                 (keep (fn [rel]
+                                         (when-let [b (source-reader rel)]
+                                           [rel b])))
+                                 rels))
+                         {})]
+      (keep (fn [rel]
+              (when-let [^bytes bytes (get bytes-by-rel rel)]
+                (let [{:keys [content]} (source/decode-utf8 bytes)]
+                  {:path (java.nio.file.Paths/get rel (make-array String 0))
+                   :relative-path rel
+                   :language :language/janet
+                   :content content
+                   :size (alength bytes)
+                   :modified-at 0})))
+            rels))))
 
 (defn- surviving-base-symbols [base-db tombstone-file-ids]
-  (let [rows (d/q '[:find ?id ?name ?qualified ?kind ?file-id ?platform ?proto ?doc ?sig
+  (let [rows (d/q '[:find ?id ?name ?qualified ?kind ?file-id ?platform ?proto
                     :where
                     [?s :symbol/id ?id]
                     [?s :symbol/name ?name]
@@ -60,13 +73,11 @@
                     [?s :symbol/file ?f]
                     [?f :file/id ?file-id]
                     [?s :symbol/platform ?platform]
-                    [(get-else $ ?s :symbol/protocol-name "") ?proto]
-                    [(get-else $ ?s :symbol/doc "") ?doc]
-                    [(get-else $ ?s :symbol/signature "") ?sig]]
+                    [(get-else $ ?s :symbol/protocol-name "") ?proto]]
                   base-db)]
     (->> rows
          (remove (fn [[_ _ _ _ file-id]] (contains? tombstone-file-ids file-id)))
-         (mapv (fn [[id name qualified kind file-id platform proto doc sig]]
+         (mapv (fn [[id name qualified kind file-id platform proto]]
                  (cond-> {:entity/type :entity.type/symbol
                           :symbol/id id
                           :symbol/name name
@@ -74,21 +85,31 @@
                           :symbol/kind kind
                           :symbol/file file-id
                           :symbol/platform platform}
-                   (seq proto) (assoc :symbol/protocol-name proto)
-                   (seq doc) (assoc :symbol/doc doc)
-                   (seq sig) (assoc :symbol/signature sig)))))))
+                   (seq proto) (assoc :symbol/protocol-name proto)))))))
 
 (defn- cross-boundary-inbound-edges
   "Synthesize exact edges from surviving base references whose qualified target
   resolves uniquely to a newly added symbol in the overlay."
-  [base-db tombstone-symbol-ids surviving-symbols overlay-symbols]
+  [base-db tombstone-symbol-ids overlay-symbols]
   (let [new-by-qname (group-by (juxt :symbol/platform :symbol/qualified-name) overlay-symbols)
-        all-by-qname (group-by (juxt :symbol/platform :symbol/qualified-name)
-                               (concat surviving-symbols overlay-symbols))
         new-keys (set (keys new-by-qname))]
     (if (empty? new-keys)
       {:edges [] :suppressed-ref-ids #{}}
       (let [qnames (vec (distinct (map second new-keys)))
+            base-targets (->> (d/q '[:find ?id ?platform ?qt
+                                     :in $ [?qt ...]
+                                     :where
+                                     [?s :symbol/qualified-name ?qt]
+                                     [?s :symbol/id ?id]
+                                     [?s :symbol/platform ?platform]]
+                                   base-db qnames)
+                              (keep (fn [[id platform qt]]
+                                      (when-not (contains? tombstone-symbol-ids id)
+                                        {:symbol/id id
+                                         :symbol/platform platform
+                                         :symbol/qualified-name qt}))))
+            all-by-qname (group-by (juxt :symbol/platform :symbol/qualified-name)
+                                   (concat base-targets overlay-symbols))
             ref-rows
             (d/q '[:find ?ref-id ?sym-id ?sym-file ?platform ?kind ?qt ?evidence ?line ?col
                    :in $ [?qt ...]
@@ -138,15 +159,31 @@
          {:edges [] :suppressed-ref-ids #{}}
          ref-rows)))))
 
-(defn- tombstoned-base-info
-  "Compute exact tombstoned symbol IDs, edge EIDs, and entity counts from base-db."
-  [base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids]
+(defn- tombstoned-symbol-rows [base-db tombstone-file-ids]
   (let [file-eids (if (seq tombstone-file-ids)
                     (d/q '[:find [?f ...]
                            :in $ [?fid ...]
                            :where [?f :file/id ?fid]]
                          base-db (vec tombstone-file-ids))
                     [])
+        sym-rows (if (seq file-eids)
+                   (d/q '[:find ?s ?sid ?kind
+                          :in $ [?f ...]
+                          :where
+                          [?s :symbol/file ?f]
+                          [?s :symbol/id ?sid]
+                          [?s :symbol/kind ?kind]]
+                        base-db file-eids)
+                   [])]
+    {:file-eids file-eids :sym-rows sym-rows}))
+
+(defn- tombstoned-base-info
+  "Compute exact tombstoned symbol IDs, edge EIDs, and entity counts from base-db."
+  ([base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids]
+   (tombstoned-base-info base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids nil))
+  ([base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids precomputed]
+   (let [{:keys [file-eids sym-rows]}
+         (or precomputed (tombstoned-symbol-rows base-db tombstone-file-ids))
         file-langs (frequencies
                     (map second
                          (when (seq file-eids)
@@ -321,19 +358,20 @@
              (into {} (map (fn [[k vs]] [k (->> vs (map second) (sort-by :id) vec)]))))
         base-topic-ids (set (d/q '[:find [?tid ...] :where [_ :topic/id ?tid]] base-db))
         new-topic-count (count (remove #(contains? base-topic-ids (:topic/id %)) raw-topics))
-        overlay-counts {:entity-counts
-                        {:entity.type/file (count files)
-                         :entity.type/symbol (count raw-symbols)
-                         :entity.type/edge (count raw-edges)
-                         :entity.type/reference (count raw-refs)
-                         :entity.type/topic new-topic-count
-                         :entity.type/effect (count raw-effects)
-                         :entity.type/aggregate (count raw-aggregates)
-                         :entity.type/membership (count raw-memberships)}
-                        :languages (frequencies (map :file/language (vals files)))
-                        :symbol-kinds (frequencies (map :symbol/kind raw-symbols))
-                        :edge-resolution (frequencies (map :edge/resolution raw-edges))
-                        :reference-classification (frequencies (map :reference/classification raw-refs))}]
+        lex-entries
+        (delay
+          (into []
+                (keep (fn [sym]
+                        (when-let [rec (get symbols-by-id (:symbol/id sym))]
+                          (let [search-text (:symbol/search-text sym)]
+                            {:rec rec
+                             :search-text search-text
+                             :norm-name (lexical/normalize-identifier (:name rec))
+                             :norm-qname (lexical/normalize-identifier (:qualified-name rec))
+                             :norm-search-text (lexical/normalize-identifier search-text)
+                             :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
+                             :field-tokens (lexical/symbol-field-tokens rec)}))))
+                raw-symbols))]
     (assoc data
            :workspace-root (str (paths/canonical-path workspace-root))
            :files-by-path files
@@ -357,27 +395,12 @@
            :raw-memberships raw-memberships
            :aggregates-by-owner aggregates-by-owner
            :overlay-counts overlay-counts
-           :lexical-entries
-           (delay
-             (into []
-                   (keep (fn [sym]
-                           (when-let [rec (get symbols-by-id (:symbol/id sym))]
-                             (let [search-text (:symbol/search-text sym)]
-                               {:rec rec
-                                :search-text search-text
-                                :norm-name (lexical/normalize-identifier (:name rec))
-                                :norm-qname (lexical/normalize-identifier (:qualified-name rec))
-                                :norm-search-text (lexical/normalize-identifier search-text)
-                                :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
-                                :field-tokens (lexical/symbol-field-tokens rec)}))))
-                   raw-symbols))
+           :lexical-entries lex-entries
            :lexical-entries-by-id
            (delay
              (into {}
-                   (keep (fn [sym]
-                           (when-let [rec (get symbols-by-id (:symbol/id sym))]
-                             [(:id rec) (lexical/symbol-field-tokens rec)])))
-                   raw-symbols))
+                   (map (fn [e] [(:id (:rec e)) (:field-tokens e)]))
+                   (force lex-entries)))
            :overlay-lexical-stats
            (delay (lexical/build-corpus-stats sym-records))
            :tombstoned-lexical-stats
@@ -436,15 +459,19 @@
          :diagnostics []})
       (let [changed-inputs (mapv #(read-workspace-input ws-root %) parse-paths)
             has-janet? (some #(= :language/janet (:language %)) changed-inputs)
+            has-clojure? (some #(contains? clj-kondo/clojure-languages (:language %)) changed-inputs)
             janet-base-inputs (when has-janet?
                                 (read-surviving-janet-inputs
                                  base-db
-                                 (:source-reader (:project base-handle))
+                                 (:project base-handle)
                                  tombstone-paths))
             all-inputs (vec (concat changed-inputs janet-base-inputs))
-            surviving-syms (surviving-base-symbols base-db tombstone-file-ids)
-            clojure-external-syms (filterv #(contains? #{:clj :cljs} (:symbol/platform %))
-                                           surviving-syms)
+            surviving-syms (when has-clojure?
+                             (surviving-base-symbols base-db tombstone-file-ids))
+            clojure-external-syms (if surviving-syms
+                                    (filterv #(contains? #{:clj :cljs} (:symbol/platform %))
+                                             surviving-syms)
+                                    [])
             overlay-proj {:root ws-root
                           :root-str (str ws-root)
                           :state-dir (paths/overlay-state-dir data-dir repo-id ws-root)}
@@ -469,21 +496,14 @@
             overlay-syms (filterv #(= :entity.type/symbol (:entity/type %))
                                   canonical-entities)
             overlay-sym-ids (set (map :symbol/id overlay-syms))
-            ;; First compute base tombstone symbol IDs before cross-boundary scan
-            pre-tombstone-syms (if (seq tombstone-file-ids)
-                                 (set (d/q '[:find [?sid ...]
-                                             :in $ [?fid ...]
-                                             :where
-                                             [?f :file/id ?fid]
-                                             [?s :symbol/file ?f]
-                                             [?s :symbol/id ?sid]]
-                                           base-db (vec tombstone-file-ids)))
-                                 #{})
+            tombstoned-rows (tombstoned-symbol-rows base-db tombstone-file-ids)
+            pre-tombstone-syms (into #{} (map second) (:sym-rows tombstoned-rows))
             {:keys [edges suppressed-ref-ids]}
-            (cross-boundary-inbound-edges base-db pre-tombstone-syms surviving-syms overlay-syms)
+            (cross-boundary-inbound-edges base-db pre-tombstone-syms overlay-syms)
             all-entities (into canonical-entities edges)
             tombstone-info (tombstoned-base-info base-db tombstone-file-ids
-                                                 overlay-sym-ids suppressed-ref-ids)]
+                                                 overlay-sym-ids suppressed-ref-ids
+                                                 tombstoned-rows)]
         {:version overlay-version
          :base-sha (:base-sha delta)
          :head-sha (:head-sha delta)

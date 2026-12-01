@@ -857,9 +857,9 @@
                  [?symbol :symbol/qualified-name ?symbol-name]
                  [?symbol :symbol/file ?file]
                  [?file :file/path ?path]
-                 [?effect :source/start-line ?line]
-                 [?effect :effect/detail ?detail]
-                 [?effect :effect/confidence ?confidence]]
+                 [(get-else $ ?effect :source/start-line 1) ?line]
+                 [(get-else $ ?effect :effect/detail "") ?detail]
+                 [(get-else $ ?effect :effect/confidence 1.0) ?confidence]]
         [])
        (mapv (fn [[kind id name path line detail confidence]]
                {:kind kind :symbol-id id :symbol name :file path :line line

@@ -141,11 +141,107 @@
 (defn- clojure-source? [file]
   (contains? clj-kondo/clojure-languages (:language file)))
 
+(defn- topic-entity? [entity]
+  (= :entity.type/topic (:entity/type entity)))
+
+(defn- remove-topic-ids [output drop-ids]
+  (if (empty? drop-ids)
+    output
+    (project-analyzer/with-fingerprint
+      (update output :entities #(filterv (fn [e]
+                                           (not (and (topic-entity? e)
+                                                     (contains? drop-ids (:topic/id e)))))
+                                         %)))))
+
+(defn- reconcile-closure-outputs
+  "Finalize ONLY `fresh-outputs` and reconcile shared `:entity.type/topic`
+  ownership against `unaffected-paths` in `old-files` so unaffected files keep
+  their pre-canonicalized entities and fingerprints without whole-repo work."
+  [files affected-files fresh-outputs old-files affected-existing deleted-paths]
+  (let [finalized-fresh (project-analyzer/finalize-outputs affected-files fresh-outputs)
+        fresh-by-path (into {} (map (juxt (comp :file/path :file) identity)) finalized-fresh)
+        unaffected-paths (into []
+                               (comp (map :relative-path)
+                                     (remove affected-existing))
+                               files)
+        unaffected-by-path (into {}
+                                 (map (fn [p] [p (get-in old-files [p :output])]))
+                                 unaffected-paths)
+        ;; Track current topic ownership among unaffected files.
+        unaffected-topics (reduce (fn [m [p out]]
+                                    (reduce (fn [acc e]
+                                              (if (topic-entity? e)
+                                                (assoc acc (:topic/id e) {:path p :entity e})
+                                                acc))
+                                            m
+                                            (:entities out)))
+                                  {}
+                                  unaffected-by-path)
+        ;; Also notice topics previously owned by changed/deleted files that disappeared from fresh.
+        fresh-topic-entities (into {}
+                                   (for [[p out] fresh-by-path
+                                         e (:entities out)
+                                         :when (topic-entity? e)]
+                                     [(:topic/id e) {:path p :entity e}]))
+        prev-changed-topics (reduce (fn [m p]
+                                      (reduce (fn [acc e]
+                                                (if (topic-entity? e)
+                                                  (assoc acc (:topic/id e) e)
+                                                  acc))
+                                              m
+                                              (get-in old-files [p :output :entities])))
+                                    {}
+                                    (concat affected-existing deleted-paths))
+        ;; Resolve collisions where a topic appears in both fresh and unaffected.
+        [fresh-drops unaffected-drops]
+        (reduce (fn [[fd ud] [tid {fp :path}]]
+                  (if-let [{up :path} (get unaffected-topics tid)]
+                    (if (pos? (compare fp up))
+                      [(update fd fp (fnil conj #{}) tid) ud]
+                      [fd (update ud up (fnil conj #{}) tid)])
+                    [fd ud]))
+                [{} {}]
+                fresh-topic-entities)
+        ;; Reassign any topic dropped from changed/deleted files if still referenced by unaffected edges.
+        missing-topic-ids (into #{}
+                                (filter #(and (not (contains? fresh-topic-entities %))
+                                              (not (contains? unaffected-topics %))))
+                                (keys prev-changed-topics))
+        unaffected-adds
+        (if (empty? missing-topic-ids)
+          {}
+          (let [new-owners
+                (reduce (fn [owners p]
+                          (let [out (get unaffected-by-path p)]
+                            (reduce (fn [acc e]
+                                      (let [to (:edge/to e)]
+                                        (if (and (= :entity.type/edge (:entity/type e))
+                                                 (contains? missing-topic-ids to))
+                                          (update acc to #(if (and % (pos? (compare p %))) % p))
+                                          acc)))
+                                    owners
+                                    (:entities out))))
+                        {}
+                        unaffected-paths)]
+            (reduce (fn [m [tid owner-path]]
+                      (update m owner-path (fnil conj []) (get prev-changed-topics tid)))
+                    {}
+                    new-owners)))]
+    (mapv (fn [{:keys [relative-path]}]
+            (if-let [out (get fresh-by-path relative-path)]
+              (remove-topic-ids out (get fresh-drops relative-path))
+              (let [out (get unaffected-by-path relative-path)
+                    out (remove-topic-ids out (get unaffected-drops relative-path))
+                    adds (get unaffected-adds relative-path)]
+                (if (seq adds)
+                  (project-analyzer/with-fingerprint
+                    (update out :entities #(into (vec %) adds)))
+                  out))))
+          files)))
+
 (defn- closure-candidate
-  [graph project config progress]
-  (let [{:keys [files diagnostics]}
-        (files/discover project config supported-languages)
-        active (active-manifests graph project)
+  [graph project config progress {:keys [files diagnostics]}]
+  (let [active (active-manifests graph project)
         old-files (:files active)]
     (when (and active (= (set (keys old-files))
                          (set (keys (graph-read/files-by-path
@@ -200,15 +296,9 @@
                        {:clojure-snapshot snapshot
                         :external-symbols external-symbols
                         :defer-finalization? true})
-                fresh-by-path
-                (into {} (map (juxt (comp :file/path :file) identity))
-                      (:outputs fresh))
-                raw-outputs
-                (mapv (fn [{:keys [relative-path]}]
-                        (or (get fresh-by-path relative-path)
-                            (get-in old-files [relative-path :output])))
-                      files)
-                outputs (project-analyzer/finalize-outputs files raw-outputs)
+                outputs (reconcile-closure-outputs
+                         files affected-files (:outputs fresh) old-files
+                         affected-existing deleted-paths)
                 preserved (filterv :preserve? outputs)]
             (when (seq preserved)
               (throw
@@ -277,8 +367,8 @@
          [(semantic-reconcile/dirty-entity
            (:file/id file) (:file/content-hash file) :upsert)])
         (store/replace-file! graph file entities)))
-    (store/prune-orphan-topics! graph)
     (when updating?
+      (store/prune-orphan-topics! graph)
       (reactivate-metadata! graph config candidate))
     (let [graph-revision (semantic-document/graph-revision
                           (store/database graph))
@@ -309,48 +399,55 @@
 (defn unchanged-result
   "Return the no-analyzer result when source inventory and every active
   analyzer contract match, otherwise nil."
-  [graph project config]
-  (store/assert-query-compatible! graph)
-  (let [{:keys [files diagnostics]}
-        (files/discover project config supported-languages)
-        existing (graph-read/files-by-path (store/database graph))
-        metadata (store/graph-metadata graph)
-        expected (expected-contracts project config)
-        active (active-manifests graph project)]
-    (when (and (inventory-unchanged? files existing)
-               (contracts-compatible? metadata expected)
-               active)
-      (let [semantic-plan (semantic-reconcile/reconcile! graph project config)]
-        {:mode :incremental
-         :files (count files)
-         :changed 0
-         :deleted 0
-         :entities 0
-         :analysis-metrics {:short-circuit true
-                            :discovered-files (count files)}
-         :semantic semantic-plan
-         :analyzers
-         {:clj-kondo
-          {:version clj-kondo/analyzer-version
-           :configuration-fingerprint
-           (:llm-context/analyzer-configuration-fingerprint expected)}
-          :janet {:catalog-version janet/catalog-version}
-          :semantic-fingerprint {:version canonical-hash/contract-version}}
-         :diagnostics (vec (concat diagnostics
-                                   (:diagnostics semantic-plan)))}))))
+  ([graph project config]
+   (store/assert-query-compatible! graph)
+   (unchanged-result graph project config
+                     (files/discover project config supported-languages)))
+  ([graph project config {:keys [files diagnostics]}]
+   (store/assert-query-compatible! graph)
+   (let [existing (graph-read/files-by-path (store/database graph))
+         metadata (store/graph-metadata graph)
+         expected (expected-contracts project config)]
+     (when (and (inventory-unchanged? files existing)
+                (contracts-compatible? metadata expected)
+                (manifest/active-index-valid?
+                 project
+                 (semantic-document/graph-revision (store/database graph))
+                 (expected-analyzers project)
+                 (map :relative-path files)))
+       (let [semantic-plan (semantic-reconcile/reconcile! graph project config)]
+         {:mode :incremental
+          :files (count files)
+          :changed 0
+          :deleted 0
+          :entities 0
+          :analysis-metrics {:short-circuit true
+                             :discovered-files (count files)}
+          :semantic semantic-plan
+          :analyzers
+          {:clj-kondo
+           {:version clj-kondo/analyzer-version
+            :configuration-fingerprint
+            (:llm-context/analyzer-configuration-fingerprint expected)}
+           :janet {:catalog-version janet/catalog-version}
+           :semantic-fingerprint {:version canonical-hash/contract-version}}
+          :diagnostics (vec (concat diagnostics
+                                    (:diagnostics semantic-plan)))})))))
 
 (defn prepare-current
   "Return an unchanged result or a source-current closure/full candidate."
   [graph project config progress]
-  (if-let [unchanged (unchanged-result graph project config)]
-    {:complete-result unchanged}
-    (let [closure (closure-candidate graph project config progress)
-          candidate (or closure
-                        (full/prepare-current project config progress
-                                              :incremental))]
-      (if (and closure (full/stale-candidate? project config closure))
-        (full/prepare-current project config progress :incremental)
-        candidate))))
+  (store/assert-query-compatible! graph)
+  (let [discovered (files/discover project config supported-languages)]
+    (if-let [unchanged (unchanged-result graph project config discovered)]
+      {:complete-result unchanged}
+      (let [closure (closure-candidate graph project config progress discovered)
+            candidate (or closure
+                          (full/prepare-current project config progress
+                                                :incremental))]
+        (if (and closure (full/stale-candidate? project config closure))
+          (full/prepare-current project config progress :incremental)
+          candidate)))))
 
 (defn- analyze-graph! [graph project config]
   (let [prepared (prepare-current graph project config nil)]

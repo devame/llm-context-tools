@@ -199,6 +199,12 @@
         (filterv #(contains? clj-kondo/clojure-languages (:language %)) files)
         janet-files (filterv #(= :language/janet (:language %)) files)
         edn-files (filterv #(= :language/edn-data (:language %)) files)
+        janet-future (when (seq janet-files)
+                       (future
+                         (let [started (System/nanoTime)
+                               snapshot (janet/analyze project janet-files)]
+                           {:snapshot snapshot
+                            :elapsed-ms (/ (- (System/nanoTime) started) 1000000.0)})))
         clojure-phase
         (run-phase progress :clj-kondo
                    #(or clojure-snapshot
@@ -213,17 +219,24 @@
         {:version (:analyzer-version clojure-snapshot)
          :configuration-fingerprint
          (:configuration-fingerprint clojure-snapshot)}
+        janet-summary-fn (fn [snapshot]
+                           {:files (count janet-files)
+                            :entities (reduce + 0
+                                              (map (comp count :entities)
+                                                   (:outputs snapshot)))})
         janet-phase
-        (run-phase progress :janet-analysis
-                   #(if (seq janet-files)
-                      (janet/analyze project janet-files)
-                      {:outputs [] :diagnostics []
-                       :catalog-version janet/catalog-version})
-                   (fn [snapshot]
-                     {:files (count janet-files)
-                      :entities (reduce + 0
-                                        (map (comp count :entities)
-                                             (:outputs snapshot)))}))
+        (if janet-future
+          (do
+            (emit! progress :analyzer-phase-start {:phase :janet-analysis})
+            (let [{:keys [snapshot elapsed-ms]} @janet-future
+                  details (janet-summary-fn snapshot)]
+              (emit! progress :analyzer-phase-complete
+                     (assoc details :phase :janet-analysis :elapsed-ms elapsed-ms))
+              {:value snapshot :elapsed-ms elapsed-ms :details details}))
+          (run-phase progress :janet-analysis
+                     (constantly {:outputs [] :diagnostics []
+                                  :catalog-version janet/catalog-version})
+                     janet-summary-fn))
         janet-snapshot (:value janet-phase)
         janet-ms (:elapsed-ms janet-phase)
         janet-analyzer {:catalog-version (:catalog-version janet-snapshot)}

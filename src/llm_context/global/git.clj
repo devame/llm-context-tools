@@ -7,7 +7,7 @@
             [llm-context.model.ids :as ids]
             [llm-context.parser.provider :as parser]
             [llm-context.project :as project])
-  (:import [java.io ByteArrayOutputStream InputStream]
+  (:import [java.io BufferedInputStream ByteArrayOutputStream InputStream]
            [java.net URI]
            [java.nio.charset StandardCharsets]
            [java.nio.file Files LinkOption Path Paths]
@@ -594,3 +594,53 @@
   (when (and (string? sha) (not= "working-tree" sha))
     (let [{:keys [ok? stdout]} (run-git-bytes workspace-root ["show" (str sha ":" relative-path)])]
       (when ok? stdout))))
+
+(defn- read-batch-header-line [^BufferedInputStream bis]
+  (let [baos (ByteArrayOutputStream. 128)]
+    (loop []
+      (let [b (.read bis)]
+        (cond
+          (neg? b) (when (pos? (.size baos))
+                     (String. (.toByteArray baos) StandardCharsets/UTF_8))
+          (= b 10) (String. (.toByteArray baos) StandardCharsets/UTF_8)
+          (= b 13) (recur)
+          :else (do (.write baos b) (recur)))))))
+
+(defn show-files-batch
+  "Read raw bytes for `relative-paths` at commit `sha` using a single
+  `git cat-file --batch` subprocess."
+  [workspace-root sha relative-paths]
+  (let [rels (vec (distinct relative-paths))]
+    (if (or (empty? rels) (not (string? sha)) (= "working-tree" sha))
+      {}
+      (try
+        (let [^Process process (-> (ProcessBuilder.
+                                    ^java.util.List
+                                    ["git" "-C" (str (paths/canonical-path workspace-root))
+                                     "cat-file" "--batch"])
+                                   .start)]
+          (with-open [out (.getOutputStream process)]
+            (doseq [rel rels]
+              (.write out (.getBytes (str sha ":" rel "\n") StandardCharsets/UTF_8)))
+            (.flush out))
+          (let [bis (BufferedInputStream. (.getInputStream process) 65536)
+                result (reduce (fn [acc rel]
+                                 (if-let [header (read-batch-header-line bis)]
+                                   (let [parts (str/split header #" ")]
+                                     (if (and (>= (count parts) 3)
+                                              (= "blob" (nth parts 1)))
+                                       (let [size (Long/parseLong (nth parts 2))
+                                             bytes (.readNBytes bis (int size))
+                                             _ (.read bis)]
+                                         (if (= (alength bytes) (int size))
+                                           (assoc acc rel bytes)
+                                           acc))
+                                       acc))
+                                   acc))
+                               {}
+                               rels)]
+            (.waitFor process git-timeout-seconds TimeUnit/SECONDS)
+            (when (.isAlive process)
+              (.destroyForcibly process))
+            result))
+        (catch Throwable _ {})))))

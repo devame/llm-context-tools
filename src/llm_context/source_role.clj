@@ -1,7 +1,8 @@
 (ns llm-context.source-role
   "Repository-neutral source-role classification and stable retrieval preference."
   (:require [clojure.string :as str]
-            [llm-context.lexical :as lexical]))
+            [llm-context.lexical :as lexical])
+  (:import [java.util.concurrent ConcurrentHashMap]))
 
 (def preferences #{:auto :production :test :none})
 (def roles #{:production :test :dev :generated :vendor :unknown})
@@ -88,24 +89,39 @@
        role))
    overrides))
 
+(def ^:private max-default-role-cache 8192)
+(def ^:private ^ConcurrentHashMap default-role-cache
+  (ConcurrentHashMap. 512))
+
+(defn- classify-uncached [file overrides]
+  (let [file (normalized-path file)
+        segments (when (seq file) (str/split file #"/"))
+        override (when (and (seq overrides) (seq file))
+                   (override-role file overrides))]
+    (cond
+      (not (seq file)) :unknown
+      override override
+      (some vendor-segments segments) :vendor
+      (some generated-segments segments) :generated
+      (or (some test-segments segments)
+          (re-find test-file-pattern file)) :test
+      (or (some dev-segments segments)
+          (re-find dev-file-pattern file)) :dev
+      :else :production)))
+
 (defn classify
   "Classify one canonical repository-relative file path. Ordered project
   overrides use simple glob syntax and take precedence over built-in rules."
   ([file] (classify file []))
   ([file overrides]
-   (let [file (normalized-path file)
-         segments (when (seq file) (str/split file #"/"))
-         override (when (seq file) (override-role file overrides))]
-     (cond
-       (not (seq file)) :unknown
-       override override
-       (some vendor-segments segments) :vendor
-       (some generated-segments segments) :generated
-       (or (some test-segments segments)
-           (re-find test-file-pattern file)) :test
-       (or (some dev-segments segments)
-           (re-find dev-file-pattern file)) :dev
-       :else :production))))
+   (if (and (string? file) (empty? overrides))
+     (or (.get default-role-cache file)
+         (let [role (classify-uncached file nil)]
+           (when (> (.size default-role-cache) (int max-default-role-cache))
+             (.clear default-role-cache))
+           (.putIfAbsent default-role-cache file role)
+           role))
+     (classify-uncached file overrides))))
 
 (defn resolve-preference [requested query]
   (let [requested (normalize-preference requested)]

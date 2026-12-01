@@ -10,6 +10,8 @@
 (def version 1)
 (def ^:private directory-name "analyzer-manifests")
 (def ^:private index-name "index.edn")
+(def ^:private no-follow-links
+  (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 
 (defn- cache-directory ^Path [project]
   (.resolve ^Path (:state-dir project) (str "cache/" directory-name)))
@@ -56,28 +58,30 @@
              (= :edge.kind/imports (:edge/kind entity)))
     (:edge/target-text entity)))
 
-(defn file-manifest [revision output]
-  (let [file (:file output)
-        entities (:entities output)
-        exports (->> entities (keep export-record)
-                     (sort-by (juxt :platform :qualified-name :symbol-id)) vec)]
-    {:version version
-     :graph-revision revision
-     :path (:file/path file)
-     :file-id (:file/id file)
-     :content-hash (:file/content-hash file)
-     :semantic-hash (:file/semantic-hash file)
-     :output (select-keys output [:file :entities :diagnostics :status :preserve?])
-     :exports exports
-     :exported-keys (set (map (juxt :platform :qualified-name) exports))
-     :imported-namespaces (set (keep imported-namespace entities))
-     :referenced-targets (set (keep dependency-target entities))}))
+(defn file-manifest
+  ([output]
+   (let [file (:file output)
+         entities (:entities output)
+         exports (->> entities (keep export-record)
+                      (sort-by (juxt :platform :qualified-name :symbol-id)) vec)]
+     {:version version
+      :path (:file/path file)
+      :file-id (:file/id file)
+      :content-hash (:file/content-hash file)
+      :semantic-hash (:file/semantic-hash file)
+      :output (select-keys output [:file :entities :diagnostics :status :preserve?])
+      :exports exports
+      :exported-keys (set (map (juxt :platform :qualified-name) exports))
+      :imported-namespaces (set (keep imported-namespace entities))
+      :referenced-targets (set (keep dependency-target entities))}))
+  ([_revision output]
+   (file-manifest output)))
 
 (defn write!
   "Write content-addressed shards first and activate their index last."
   [project candidate graph-revision]
   (let [directory (cache-directory project)
-        manifests (mapv #(file-manifest graph-revision %) (:outputs candidate))
+        manifests (mapv file-manifest (:outputs candidate))
         entries
         (into (sorted-map)
               (map (fn [manifest]
@@ -86,10 +90,12 @@
                                             (str path "\u001f"
                                                  (:content-hash manifest) "\u001f"
                                                  (:semantic-hash manifest) "\u001f"
-                                                 graph-revision))
+                                                 version))
                                            0 32)
-                                      ".edn")]
-                       (atomic-write! (.resolve directory shard) manifest)
+                                      ".edn")
+                           shard-path (.resolve directory shard)]
+                       (when-not (Files/exists shard-path no-follow-links)
+                         (atomic-write! shard-path manifest))
                        [path {:shard shard
                               :content-hash (:content-hash manifest)
                               :semantic-hash (:semantic-hash manifest)}])))
@@ -110,6 +116,20 @@
           (Files/deleteIfExists path))))
     index))
 
+(defn active-index-valid?
+  "Lightweight check verifying index.edn version, graph revision, analyzer
+  contracts, and file inventory without reading individual shards."
+  [project expected-revision expected-analyzers expected-paths]
+  (try
+    (let [directory (cache-directory project)
+          index-path (.resolve directory index-name)
+          index (edn/read-string (Files/readString index-path))]
+      (and (= version (:version index))
+           (= expected-revision (:graph-revision index))
+           (= expected-analyzers (:analyzers index))
+           (= (set expected-paths) (set (keys (:files index))))))
+    (catch Throwable _ false)))
+
 (defn load-active
   "Load one complete active manifest set or nil on any incompatibility."
   [project expected-revision expected-analyzers]
@@ -127,8 +147,6 @@
                                  (edn/read-string
                                   (Files/readString (.resolve directory shard)))]
                              (when-not (and (= version (:version manifest))
-                                            (= expected-revision
-                                               (:graph-revision manifest))
                                             (= path (:path manifest))
                                             (= content-hash
                                                (:content-hash manifest))

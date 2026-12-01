@@ -62,7 +62,8 @@
   (let [preserve-semantic? (compatible-semantic-state? graph config analyzers)]
     (store/begin-full-replacement! graph)
     (store/replace-all! graph entities
-                        {:batch-size persistence-batch-size
+                        {:validated? true
+                         :batch-size persistence-batch-size
                          :max-transaction-weight
                          (get-in config [:store :max-transaction-weight])
                          :before-transaction
@@ -202,8 +203,9 @@
 
 (defn stale-candidate?
   [project config candidate]
-  (let [{:keys [files]} (files/discover project config supported-languages)]
-    (not= (:source-inventory candidate) (source-inventory files))))
+  (files/candidate-inventory-stale?
+   project config supported-languages
+   (:files candidate) (:diagnostics candidate)))
 
 (defn prepare-current
   "Prepare and revalidate once, retrying one stale preparation."

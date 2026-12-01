@@ -136,6 +136,78 @@
         (recur (inc i))
         [(subs text start i) i]))))
 
+(defn- join-literals-set [str-vals kw-vals]
+  (let [kept (->> (concat (filter distinctive-literal? str-vals) kw-vals)
+                  distinct
+                  (sort-by literal-sort-key)
+                  (take max-literals-per-symbol)
+                  vec)]
+    (when (seq kept)
+      (str/join " " kept))))
+
+(declare clean-body-for-terms extract-body-terms*)
+
+(defn extract-literals-and-body-terms
+  "Single-pass extraction of both distinctive literals and bounded domain body
+  terms from `source-text`, avoiding double string scanning and duplicate
+  keyword pattern matching."
+  ([source-text] (extract-literals-and-body-terms source-text nil))
+  ([source-text exclude-doc]
+   (when (string? source-text)
+     (let [n (.length ^String source-text)
+           sb (StringBuilder. n)
+           lits
+           (loop [i 0
+                  skipped-doc? (if (nil? exclude-doc) true false)
+                  lit-strs []
+                  lit-kws []]
+             (if (>= i n)
+               (join-literals-set lit-strs lit-kws)
+               (let [ch (.charAt ^String source-text i)]
+                 (cond
+                   (= ch \;)
+                   (let [nl (.indexOf ^String source-text (int \newline) i)
+                         end (if (neg? nl) n (inc nl))]
+                     (.append sb ^String source-text i end)
+                     (recur end skipped-doc? lit-strs lit-kws))
+
+                   (= ch \\)
+                   (let [end (min n (+ i 2))]
+                     (.append sb \space)
+                     (recur end skipped-doc? lit-strs lit-kws))
+
+                   (and (= ch \#) (< (inc i) n) (= \" (.charAt ^String source-text (inc i))))
+                   (do
+                     (.append sb \space)
+                     (recur (skip-regex-literal source-text (+ i 2)) skipped-doc? lit-strs lit-kws))
+
+                   (= ch \")
+                   (let [[s next-i] (read-quoted-string source-text (inc i))]
+                     (.append sb \space)
+                     (if (and (not skipped-doc?) (= s exclude-doc))
+                       (recur next-i true lit-strs lit-kws)
+                       (do
+                         (when (and (string? s)
+                                    (not (str/starts-with? s "http://"))
+                                    (not (str/starts-with? s "https://")))
+                           (.append sb s)
+                           (.append sb \space))
+                         (recur next-i skipped-doc?
+                                (cond-> lit-strs s (conj s))
+                                lit-kws))))
+
+                   :else
+                   (do
+                     (.append sb ch)
+                     (if (and (= ch \:) (keyword-boundary? source-text i))
+                       (let [[kw next-i] (read-keyword-token source-text i)]
+                         (.append sb ^String source-text (inc i) next-i)
+                         (recur next-i skipped-doc? lit-strs
+                                (cond-> lit-kws (distinctive-keyword? kw) (conj kw))))
+                       (recur (inc i) skipped-doc? lit-strs lit-kws)))))))]
+       {:literals lits
+        :body-terms (extract-body-terms* (str sb))}))))
+
 (defn extract-literals
   "Scan `source-text` for double-quoted string literals and distinctive keywords
   (ignoring comments, char literals, and regex literals), optionally skipping the
@@ -145,39 +217,43 @@
    (when (string? source-text)
      (let [n (.length ^String source-text)]
        (loop [i 0
-              skipped-doc? (if (nil? exclude-doc) Boolean/TRUE Boolean/FALSE)
-              found []]
+              skipped-doc? (if (nil? exclude-doc) true false)
+              lit-strs []
+              lit-kws []]
          (if (>= i n)
-           (join-distinctive-literals found)
+           (join-literals-set lit-strs lit-kws)
            (let [ch (.charAt ^String source-text i)]
              (cond
                ;; Line comment
                (= ch \;)
                (let [nl (.indexOf ^String source-text (int \newline) i)]
-                 (recur (if (neg? nl) n (inc nl)) skipped-doc? found))
+                 (recur (if (neg? nl) n (inc nl)) skipped-doc? lit-strs lit-kws))
 
                ;; Character literal (e.g. \" or \; or \\)
                (= ch \\)
-               (recur (min n (+ i 2)) skipped-doc? found)
+               (recur (min n (+ i 2)) skipped-doc? lit-strs lit-kws)
 
                ;; Regex literal #"..."
                (and (= ch \#) (< (inc i) n) (= \" (.charAt ^String source-text (inc i))))
-               (recur (skip-regex-literal source-text (+ i 2)) skipped-doc? found)
+               (recur (skip-regex-literal source-text (+ i 2)) skipped-doc? lit-strs lit-kws)
 
                ;; Double-quoted string literal
                (= ch \")
                (let [[s next-i] (read-quoted-string source-text (inc i))]
                  (if (and (not skipped-doc?) (= s exclude-doc))
-                   (recur next-i Boolean/TRUE found)
-                   (recur next-i skipped-doc? (cond-> found s (conj s)))))
+                   (recur next-i true lit-strs lit-kws)
+                   (recur next-i skipped-doc?
+                          (cond-> lit-strs s (conj s))
+                          lit-kws)))
 
                ;; Keyword token starting at delimiter boundary
                (and (= ch \:) (keyword-boundary? source-text i))
                (let [[kw next-i] (read-keyword-token source-text i)]
-                 (recur next-i skipped-doc? (cond-> found (distinctive-keyword? kw) (conj kw))))
+                 (recur next-i skipped-doc? lit-strs
+                        (cond-> lit-kws (distinctive-keyword? kw) (conj kw))))
 
                :else
-               (recur (inc i) skipped-doc? found)))))))))
+               (recur (inc i) skipped-doc? lit-strs lit-kws)))))))))
 
 (defn extract-string-literals
   "Scan `source-text` for double-quoted string literals (ignoring comments,
@@ -271,6 +347,33 @@
             (do (.append sb ch)
                 (recur (inc i) skipped-doc?))))))))
 
+(defn- extract-body-terms*
+  [cleaned]
+  (let [candidates (lexical/words cleaned)
+        kept
+        (loop [rem candidates
+               counts (transient {})
+               prev nil
+               acc (transient [])
+               total 0]
+          (if (or (not (seq rem)) (>= total max-body-terms))
+            (persistent! acc)
+            (let [tok (first rem)]
+              (if (and (>= (count tok) 3)
+                       (re-find #"[a-z]" tok)
+                       (not= tok prev)
+                       (not (lexical/stop-word? tok))
+                       (not (contains? code-noise-words tok))
+                       (< (long (get counts tok 0)) max-term-freq))
+                (recur (next rem)
+                       (assoc! counts tok (inc (long (get counts tok 0))))
+                       tok
+                       (conj! acc tok)
+                       (inc total))
+                (recur (next rem) counts prev acc total)))))]
+    (when (seq kept)
+      (str/join " " kept))))
+
 (defn extract-body-terms
   "Extract an ordered, bounded sequence of domain body terms (callees, keys,
   identifiers, inline comments) from `source-text`, excluding `exclude-doc`,
@@ -279,28 +382,4 @@
   ([source-text] (extract-body-terms source-text nil))
   ([source-text exclude-doc]
    (when (string? source-text)
-     (let [cleaned (clean-body-for-terms source-text exclude-doc)
-           candidates (lexical/words cleaned)
-           kept
-           (loop [rem candidates
-                  counts (transient {})
-                  prev nil
-                  acc (transient [])
-                  total 0]
-             (if (or (not (seq rem)) (>= total max-body-terms))
-               (persistent! acc)
-               (let [tok (first rem)]
-                 (if (and (>= (count tok) 3)
-                          (re-find #"[a-z]" tok)
-                          (not= tok prev)
-                          (not (lexical/stop-word? tok))
-                          (not (contains? code-noise-words tok))
-                          (< (long (get counts tok 0)) max-term-freq))
-                   (recur (next rem)
-                          (assoc! counts tok (inc (long (get counts tok 0))))
-                          tok
-                          (conj! acc tok)
-                          (inc total))
-                   (recur (next rem) counts prev acc total)))))]
-       (when (seq kept)
-         (str/join " " kept))))))
+     (extract-body-terms* (clean-body-for-terms source-text exclude-doc)))))

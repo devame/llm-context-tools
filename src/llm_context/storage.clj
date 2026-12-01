@@ -3,24 +3,33 @@
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [llm-context.analysis.staging :as staging])
-  (:import [java.nio.file Files LinkOption Path Paths]
+  (:import [java.nio.file FileVisitOption Files LinkOption Path Paths]
+           [java.nio.file.attribute BasicFileAttributes]
            [java.util.stream Stream]))
 
 (def ^:private gib (* 1024 1024 1024))
+(def ^:private empty-links (make-array LinkOption 0))
+(def ^:private no-follow-links (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(def ^:private empty-strings (make-array String 0))
+(def ^:private empty-visit-opts (make-array FileVisitOption 0))
+
+(def ^:private wsl-cached
+  (delay
+    (or (not (str/blank? (System/getenv "WSL_DISTRO_NAME")))
+        (try
+          (str/includes?
+           (str/lower-case (slurp "/proc/sys/kernel/osrelease")) "microsoft")
+          (catch Throwable _ false)))))
 
 (defn- wsl? []
-  (or (not (str/blank? (System/getenv "WSL_DISTRO_NAME")))
-      (try
-        (str/includes?
-         (str/lower-case (slurp "/proc/sys/kernel/osrelease")) "microsoft")
-        (catch Throwable _ false))))
+  @wsl-cached)
 
 (defn- existing-ancestor ^Path [^Path path]
   (loop [candidate (.normalize (.toAbsolutePath path))]
     (cond
       (nil? candidate) nil
-      (Files/exists candidate (make-array LinkOption 0))
-      (.toRealPath candidate (make-array LinkOption 0))
+      (Files/exists candidate empty-links)
+      (.toRealPath candidate empty-links)
       :else (recur (.getParent candidate)))))
 
 (defn probe-path
@@ -35,7 +44,7 @@
    (let [configured (get-in config [:store :free-space-probe-path])
          configured-path
          (when configured
-           (let [candidate (Paths/get configured (make-array String 0))]
+           (let [candidate (Paths/get ^String configured empty-strings)]
              (if (.isAbsolute candidate)
                candidate
                (.resolve root candidate))))
@@ -43,18 +52,18 @@
          (when target
            (let [candidate (if (instance? Path target)
                              target
-                             (Paths/get (str target) (make-array String 0)))]
+                             (Paths/get (str target) empty-strings))]
              (if (.isAbsolute ^Path candidate)
                candidate
                (.resolve root ^Path candidate))))
-         db-path (.resolve root (get-in config [:store :path]))
+         db-path (.resolve root ^String (get-in config [:store :path]))
          automatic (if target-path
                      target-path
                      (if (and (wsl?)
                               (Files/exists
-                               (Paths/get "/mnt/c" (make-array String 0))
-                               (make-array LinkOption 0)))
-                       (Paths/get "/mnt/c" (make-array String 0))
+                               (Paths/get "/mnt/c" empty-strings)
+                               empty-links))
+                       (Paths/get "/mnt/c" empty-strings)
                        db-path))]
      (or (existing-ancestor (or configured-path automatic))
          (throw
@@ -81,11 +90,8 @@
       :minimum-free-space-bytes minimum
       :safe? (>= usable minimum)})))
 
-(def ^:private no-follow-links
-  (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-
 (defn- configured-path ^Path [project value]
-  (let [candidate (Paths/get value (make-array String 0))]
+  (let [candidate (Paths/get ^String value empty-strings)]
     (.normalize
      (if (.isAbsolute candidate)
        candidate
@@ -99,57 +105,61 @@
   (let [path (.normalize (.toAbsolutePath path))]
     (if-not (Files/exists path no-follow-links)
       {:path (str path) :exists? false :files 0 :bytes 0 :modified-at nil}
-      (with-open [^Stream entries (Files/walk path (make-array java.nio.file.FileVisitOption 0))]
+      (with-open [^Stream entries (Files/walk path empty-visit-opts)]
         (let [summary
               (reduce
                (fn [{:keys [files bytes modified-at] :as result} ^Path entry]
                  (try
-                   (let [modified (.toMillis
-                                   (Files/getLastModifiedTime entry no-follow-links))]
+                   (let [attrs (Files/readAttributes entry BasicFileAttributes no-follow-links)
+                         modified (.toMillis (.lastModifiedTime attrs))]
                      (cond-> (assoc result :modified-at (max (or modified-at 0)
                                                              modified))
-                       (Files/isRegularFile entry no-follow-links)
+                       (.isRegularFile attrs)
                        (assoc :files (inc files)
-                              :bytes (+ bytes (Files/size entry)))))
+                              :bytes (+ bytes (.size attrs)))))
                    (catch java.nio.file.NoSuchFileException _ result)))
                {:files 0 :bytes 0 :modified-at nil}
                (iterator-seq (.iterator entries)))]
           (assoc summary :path (str path) :exists? true))))))
 
+(defn- component-paths [project config]
+  (let [database (configured-path project (get-in config [:store :path]))
+        state-dir ^Path (:state-dir project)]
+    {:graph database
+     :recovery (.resolve (.getParent database) "recovery")
+     :semantic-index
+     (configured-path project
+                      (get-in config [:semantic :lateon-code :index-path]))
+     :query-router-index
+     (configured-path project
+                      (get-in config [:context :query-router :index-path]))
+     :analysis-staging
+     (configured-path project (get-in config [:analysis :staging-directory]))
+     :maintenance (.resolve state-dir "maintenance")
+     :logs (.resolve state-dir "logs")}))
+
 (defn inventory
   "Return a read-only inventory of project-owned generated artifacts. The
   component list is explicit: arbitrary project paths are never traversed."
   [project config]
-  (let [database (configured-path project (get-in config [:store :path]))
-        state-dir ^Path (:state-dir project)
-        components
-        [[:graph database]
-         [:recovery (.resolve (.getParent database) "recovery")]
-         [:semantic-index
-          (configured-path project
-                           (get-in config [:semantic :lateon-code :index-path]))]
-         [:query-router-index
-          (configured-path project
-                           (get-in config [:context :query-router :index-path]))]
-         [:analysis-staging
-          (configured-path project (get-in config
-                                           [:analysis :staging-directory]))]
-         [:maintenance (.resolve state-dir "maintenance")]
-         [:logs (.resolve state-dir "logs")]]]
+  (let [paths-by-component (component-paths project config)
+        order [:graph :recovery :semantic-index :query-router-index
+               :analysis-staging :maintenance :logs]]
     {:storage (status project config)
      :components
-     (mapv (fn [[component path]]
-             (assoc (path-stat path) :component component))
-           components)}))
+     (mapv (fn [component]
+             (assoc (path-stat (get paths-by-component component)) :component component))
+           order)}))
 
 (declare assert-headroom! gibibytes)
 
 (defn- selected-sizes [project config components]
-  (let [selected (set components)]
+  (let [paths-by-component (component-paths project config)]
     (into (sorted-map)
-          (comp (filter #(contains? selected (:component %)))
-                (map (juxt :component :bytes)))
-          (:components (inventory project config)))))
+          (keep (fn [component]
+                  (when-let [p (get paths-by-component component)]
+                    [component (:bytes (path-stat p))])))
+          components)))
 
 (defn operation-guard
   "Capture a bounded operation's initial generated-artifact size. Component

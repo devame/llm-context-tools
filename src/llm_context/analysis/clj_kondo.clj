@@ -162,15 +162,17 @@
       :language/clojurescript [:cljs]
       :language/clojure-common [:clj :cljs])))
 
-(defn- relative-filename [project filename]
-  (let [path (.normalize (.toAbsolutePath (.toPath (io/file filename))))]
-    (try
-      (project/relative-path project path)
-      (catch IllegalArgumentException _
-        (str/replace (str filename) "\\" "/")))))
+(defn- relative-filename [project path->rel filename]
+  (or (get path->rel filename)
+      (let [path (.normalize (.toAbsolutePath (.toPath (io/file filename))))]
+        (or (get path->rel (str path))
+            (try
+              (project/relative-path project path)
+              (catch IllegalArgumentException _
+                (str/replace (str filename) "\\" "/")))))))
 
-(defn- normalize-record [project language-by-path record]
-  (let [relative (relative-filename project (:filename record))
+(defn- normalize-record [project path->rel language-by-path record]
+  (let [relative (relative-filename project path->rel (:filename record))
         file-language (get language-by-path relative)]
     (-> record
         (assoc :filename relative
@@ -181,10 +183,10 @@
                :end-col (or (:end-col record) (:name-end-col record)))
         (dissoc :uri))))
 
-(defn- finding->diagnostic [project finding]
+(defn- finding->diagnostic [project path->rel finding]
   {:level (or (:level finding) :warning)
    :kind :clj-kondo
-   :file (relative-filename project (:filename finding))
+   :file (relative-filename project path->rel (:filename finding))
    :row (:row finding)
    :column (:col finding)
    :message (:message finding)
@@ -196,6 +198,13 @@
   [project files]
   (let [files (vec (filter clojure-file? files))
         language-by-path (into {} (map (juxt :relative-path :language) files))
+        path->rel (reduce (fn [m {:keys [path relative-path]}]
+                            (let [raw (str path)
+                                  norm (str (.normalize (.toAbsolutePath ^Path path)))]
+                              (cond-> (assoc m raw relative-path)
+                                (not= raw norm) (assoc norm relative-path))))
+                          {}
+                          files)
         ^Path cache-dir (.resolve ^Path (:state-dir project) "cache/clj-kondo")
         ^Path project-config-dir (.resolve ^Path (:root project) ".clj-kondo")
         ^Path config-dir
@@ -218,10 +227,16 @@
       (let [{:keys [result diagnostics]}
             (run-kondo!
              {:lint (mapv (comp str :path) files)
+              :parallel true
               :cache true
               :cache-dir (str cache-dir)
               :config-dir (str config-dir)
-              :config {:output {:format :edn
+              :config {:linters {:level :off
+                                 :syntax {:level :error}
+                                 :reader-error {:level :error}
+                                 :invalid-token {:level :error}
+                                 :unclosed-delimiter {:level :error}}
+                       :output {:format :edn
                                 :summary true
                                 :progress false
                                 :analysis analysis-options}}})
@@ -230,7 +245,7 @@
                   (map (fn [[kind records]]
                          [kind (->> records
                                     (map #(normalize-record
-                                           project language-by-path %))
+                                           project path->rel language-by-path %))
                                     (sort-by (juxt :filename :row :col
                                                    #(str (:name %))))
                                     vec)]))
@@ -244,5 +259,5 @@
          (into diagnostics
                (comp
                 (filter #(contains? source-integrity-finding-types (:type %)))
-                (map #(finding->diagnostic project %)))
+                (map #(finding->diagnostic project path->rel %)))
                (:findings result))}))))

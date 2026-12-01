@@ -3,13 +3,13 @@
  :exclude [".git" ".llm-context" "node_modules" "target" ".cpcache"
             "dist" "build" "out" ".shadow-cljs" ".cljs_node_repl" ".lsp"]
   :max-file-bytes 1048576
-  :resumable-staging true
+  :resumable-staging false
   :staging-directory ".llm-context/analysis-staging"
   :maximum-staging-generation-bytes 2147483648}
 
  :store
  {:path ".llm-context/db"
- :max-transaction-weight 4000
+ :max-transaction-weight 16000
   :minimum-free-space-bytes 10737418240
   :maximum-operation-growth-bytes 34359738368
   :storage-sample-interval-ms 5000

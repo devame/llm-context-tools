@@ -56,19 +56,20 @@
   '#{clojure.core/declare cljs.core/declare})
 
 (defn- file-entity
-  [{:keys [relative-path language content modified-at]}]
-  {:entity/type :entity.type/file
-   :file/id (ids/file-id relative-path)
-   :file/path relative-path
-   :file/language language
-   :file/content-hash (ids/content-hash content)
-   ;; Source ranges address the normalized UTF-8 text supplied to analyzers.
-   ;; Invalid input bytes may expand to the replacement character, so the raw
-   ;; filesystem size is not a valid bound for canonical offsets.
-   :file/size (alength
-               (.getBytes ^String content
-                          java.nio.charset.StandardCharsets/UTF_8))
-   :file/modified-at modified-at})
+  ([file]
+   (file-entity file (.getBytes ^String (:content file)
+                                java.nio.charset.StandardCharsets/UTF_8)))
+  ([{:keys [relative-path language content modified-at]} ^bytes content-bytes]
+   {:entity/type :entity.type/file
+    :file/id (ids/file-id relative-path)
+    :file/path relative-path
+    :file/language language
+    :file/content-hash (ids/content-hash content)
+    ;; Source ranges address the normalized UTF-8 text supplied to analyzers.
+    ;; Invalid input bytes may expand to the replacement character, so the raw
+    ;; filesystem size is not a valid bound for canonical offsets.
+    :file/size (alength content-bytes)
+    :file/modified-at modified-at}))
 
 (defn- range-data [record]
   (cond-> (select-keys record
@@ -496,20 +497,21 @@
 
 (defn- local-reference
   [owners namespaces-by-file-platform source-index record stats]
-  (let [platform (:platform record)
-        file-id (str "file:" (:filename record))
-        _ (when stats (swap! stats update :ownership-lookups (fnil inc 0)))
-        owner (->> (interval-matches (get owners [file-id platform])
-                                     [(:row record) (:col record)] stats)
-                   (sort-by owner-order)
-                   first)
-        owner (or owner
-                  (get namespaces-by-file-platform [file-id platform]))]
-    (when (and owner (local-call? source-index record))
-      (when-let [target (local-name source-index record)]
-        (diagnostic-reference
-         :edge.kind/calls owner record target :dynamic
-         :clj-kondo-local-usage nil)))))
+  (when (local-call? source-index record)
+    (let [platform (:platform record)
+          file-id (str "file:" (:filename record))
+          _ (when stats (swap! stats update :ownership-lookups (fnil inc 0)))
+          owner (->> (interval-matches (get owners [file-id platform])
+                                       [(:row record) (:col record)] stats)
+                     (sort-by owner-order)
+                     first)
+          owner (or owner
+                    (get namespaces-by-file-platform [file-id platform]))]
+      (when owner
+        (when-let [target (local-name source-index record)]
+          (diagnostic-reference
+           :edge.kind/calls owner record target :dynamic
+           :clj-kondo-local-usage nil))))))
 
 (defn- positional-owner
   [owners namespaces-by-file-platform platform record stats]
@@ -633,10 +635,17 @@
 (defn- materialize*
   [files snapshot stats external-symbols]
   (let [files (vec files)
-        file-entities (into {} (map (fn [file]
-                                     [(:relative-path file)
-                                      (file-entity file)]))
-                                 files)
+        bytes-by-path (into {}
+                            (map (fn [file]
+                                   [(:relative-path file)
+                                    (.getBytes ^String (:content file)
+                                               java.nio.charset.StandardCharsets/UTF_8)]))
+                            files)
+        file-entities (into {}
+                            (map (fn [file]
+                                   (let [path (:relative-path file)]
+                                     [path (file-entity file (get bytes-by-path path))])))
+                            files)
         analysis (:analysis snapshot)
         namespace-definitions
         (effective-namespaces
@@ -761,145 +770,152 @@
                      owner (get symbol-by-id owner-id)]
                  (some-> (:symbol/file owner) (subs 5)))))
          facts)
-        diagnostics-by-file (group-by :file (:diagnostics snapshot))]
-    (mapv
-     (fn [file]
-       (let [path (:relative-path file)
-             source-index (source/index (:content file))
-             _ (when stats (swap! stats update :source-indexes-built
-                                  (fnil inc 0)))
-             file-diagnostics (vec (get diagnostics-by-file path []))
-             malformed? (boolean (seq file-diagnostics))
-             local-links
-             (into []
-                   (keep #(local-reference symbols-by-position
-                                           namespaces-by-file-platform
-                                           source-index % stats))
-                   (get local-records-by-file path []))
-             entities (into (vec (get facts-by-file path [])) local-links)
-             framework-facts
-             (topics/extract
-              file
-              (filter #(= :entity.type/symbol (:entity/type %)) entities)
-              (filter #(= :entity.type/reference (:entity/type %)) entities))
-             topic-diagnostic
-             (when-let [message (:diagnostic (meta framework-facts))]
-               {:level :info
-                :kind :topic-analysis-skipped
-                :file path
-                :message message})
-             external-effects
-             (->> entities
-                  (filter #(and (= :entity.type/reference (:entity/type %))
-                                (= :external (:reference/classification %))))
-                  (map (fn [reference]
-                         {:edge/kind (:reference/kind reference)
-                          :edge/from (:reference/symbol reference)
-                          :edge/target-text
-                          (or (:reference/qualified-target reference)
-                              (:reference/target-text reference))
-                          :source/snippet (:reference/target-text reference)
-                          :source/start-line (:source/start-line reference)
-                          :source/start-column (:source/start-column reference)
-                          :source/end-line (:source/end-line reference)
-                          :source/end-column (:source/end-column reference)}))
-                  (effects/analyze (:language file)))
-              entities (let [content-bytes (.getBytes ^String (:content file)
-                                                      java.nio.charset.StandardCharsets/UTF_8)
-                             enriched (mapv (fn [entity]
-                                              (let [entity (with-byte-range source-index entity)]
-                                                (if (and (= :entity.type/symbol (:entity/type entity))
-                                                         (not (contains? #{:symbol.kind/namespace :symbol.kind/module}
-                                                                         (:symbol/kind entity)))
-                                                         (some? (:source/start-byte entity))
-                                                         (some? (:source/end-byte entity))
-                                                         (<= 0 (:source/start-byte entity) (:source/end-byte entity)
-                                                             (alength content-bytes)))
-                                                  (let [body (String. content-bytes
-                                                                      (int (:source/start-byte entity))
-                                                                      (int (- (:source/end-byte entity)
-                                                                              (:source/start-byte entity)))
-                                                                      java.nio.charset.StandardCharsets/UTF_8)
-                                                        lits (literals/extract-literals body (:symbol/doc entity))
-                                                        body-terms (literals/extract-body-terms body (:symbol/doc entity))]
-                                                    (cond-> entity
-                                                      lits (assoc :symbol/literals lits)
-                                                      body-terms (assoc :symbol/body-terms body-terms)))
-                                                  entity)))
-                                            (concat entities framework-facts external-effects))]
-                         (if (and (not malformed?)
-                                  (= :language/clojure-common (:language file)))
-                           (let [outgoing-by-sym
-                                 (reduce (fn [m e]
-                                           (if (= :entity.type/edge (:entity/type e))
-                                             (update m (:edge/from e) (fnil conj [])
-                                                     [(:edge/kind e) (:edge/target-text e)])
-                                             m))
-                                         {}
+        diagnostics-by-file (group-by :file (:diagnostics snapshot))
+        process-file
+        (fn [file]
+          (let [path (:relative-path file)
+                file-diagnostics (vec (get diagnostics-by-file path []))
+                malformed? (boolean (seq file-diagnostics))]
+            (if malformed?
+              {:file (get file-entities path)
+               ;; clj-kondo can emit partial rows after reader failures. Those rows
+               ;; must never be mistaken for a complete semantic snapshot.
+               :entities []
+               :diagnostics file-diagnostics
+               :status :malformed
+               :preserve? true}
+              (let [source-index (source/index (:content file))
+                    _ (when stats (swap! stats update :source-indexes-built
+                                         (fnil inc 0)))
+                    local-links
+                    (into []
+                          (keep #(local-reference symbols-by-position
+                                                  namespaces-by-file-platform
+                                                  source-index % stats))
+                          (get local-records-by-file path []))
+                    entities (into (vec (get facts-by-file path [])) local-links)
+                    framework-facts
+                    (topics/extract
+                     file
+                     (filter #(= :entity.type/symbol (:entity/type %)) entities)
+                     (filter #(= :entity.type/reference (:entity/type %)) entities))
+                    topic-diagnostic
+                    (when-let [message (:diagnostic (meta framework-facts))]
+                      {:level :info
+                       :kind :topic-analysis-skipped
+                       :file path
+                       :message message})
+                    external-effects
+                    (->> entities
+                         (filter #(and (= :entity.type/reference (:entity/type %))
+                                       (= :external (:reference/classification %))))
+                         (map (fn [reference]
+                                {:edge/kind (:reference/kind reference)
+                                 :edge/from (:reference/symbol reference)
+                                 :edge/target-text
+                                 (or (:reference/qualified-target reference)
+                                     (:reference/target-text reference))
+                                 :source/snippet (:reference/target-text reference)
+                                 :source/start-line (:source/start-line reference)
+                                 :source/start-column (:source/start-column reference)
+                                 :source/end-line (:source/end-line reference)
+                                 :source/end-column (:source/end-column reference)}))
+                         (effects/analyze (:language file)))
+                    ^bytes content-bytes (get bytes-by-path path)
+                    enriched (mapv (fn [entity]
+                                     (let [entity (with-byte-range source-index entity)]
+                                       (if (and (= :entity.type/symbol (:entity/type entity))
+                                                (not (contains? #{:symbol.kind/namespace :symbol.kind/module}
+                                                                (:symbol/kind entity)))
+                                                (some? (:source/start-byte entity))
+                                                (some? (:source/end-byte entity))
+                                                (<= 0 (:source/start-byte entity) (:source/end-byte entity)
+                                                    (alength content-bytes)))
+                                         (let [body (String. content-bytes
+                                                             (int (:source/start-byte entity))
+                                                             (int (- (:source/end-byte entity)
+                                                                     (:source/start-byte entity)))
+                                                             java.nio.charset.StandardCharsets/UTF_8)
+                                               {:keys [literals body-terms]}
+                                               (literals/extract-literals-and-body-terms
+                                                body (:symbol/doc entity))]
+                                           (cond-> entity
+                                             literals (assoc :symbol/literals literals)
+                                             body-terms (assoc :symbol/body-terms body-terms)))
+                                         entity)))
+                                   (concat entities framework-facts external-effects))
+                    entities (if (= :language/clojure-common (:language file))
+                               (let [outgoing-by-sym
+                                     (reduce (fn [m e]
+                                               (if (= :entity.type/edge (:entity/type e))
+                                                 (update m (:edge/from e) (fnil conj [])
+                                                         [(:edge/kind e) (:edge/target-text e)])
+                                                 m))
+                                             {}
+                                             enriched)
+                                     outgoing-key-by-sym
+                                     (into {}
+                                           (map (fn [[sid xs]]
+                                                  [sid (->> xs distinct (sort-by (juxt (comp str first) second)) vec)]))
+                                           outgoing-by-sym)
+                                     effects-by-sym
+                                     (reduce (fn [m e]
+                                               (if (= :entity.type/effect (:entity/type e))
+                                                 (update m (:effect/symbol e) (fnil conj #{}) (:effect/kind e))
+                                                 m))
+                                             {}
+                                             enriched)
+                                     effect-key-by-sym
+                                     (into {}
+                                           (map (fn [[sid ks]] [sid (vec (sort-by str ks))]))
+                                           effects-by-sym)
+                                     suppressed
+                                     (->> enriched
+                                          (filter #(and (= :entity.type/symbol (:entity/type %))
+                                                        (true? (:symbol/indexable? %))))
+                                          (group-by (fn [s]
+                                                      (let [sid (:symbol/id s)]
+                                                        [(:symbol/qualified-name s)
+                                                         (:symbol/kind s)
+                                                         (:source/start-byte s)
+                                                         (:source/end-byte s)
+                                                         (:source/start-line s)
+                                                         (:source/end-line s)
+                                                         (:symbol/signature s)
+                                                         (:symbol/doc s)
+                                                         (:symbol/literals s)
+                                                         (:symbol/body-terms s)
+                                                         (get outgoing-key-by-sym sid)
+                                                         (get effect-key-by-sym sid)])))
+                                          vals
+                                          (filter (fn [group]
+                                                    (and (> (count group) 1)
+                                                         (> (count (distinct (map :symbol/platform group))) 1))))
+                                          (mapcat (fn [group]
+                                                    (let [ordered (sort-by
+                                                                   (juxt #(if (= :clj (:symbol/platform %)) 0 1)
+                                                                         #(some-> (:symbol/platform %) name)
+                                                                         :symbol/id)
+                                                                   group)]
+                                                      (map :symbol/id (rest ordered)))))
+                                          set)]
+                                 (if (seq suppressed)
+                                   (mapv (fn [e]
+                                           (if (contains? suppressed (:symbol/id e))
+                                             (assoc e :symbol/indexable? false)
+                                             e))
                                          enriched)
-                                 outgoing-key-by-sym
-                                 (into {}
-                                       (map (fn [[sid xs]]
-                                              [sid (->> xs distinct (sort-by (juxt (comp str first) second)) vec)]))
-                                       outgoing-by-sym)
-                                 effects-by-sym
-                                 (reduce (fn [m e]
-                                           (if (= :entity.type/effect (:entity/type e))
-                                             (update m (:effect/symbol e) (fnil conj #{}) (:effect/kind e))
-                                             m))
-                                         {}
-                                         enriched)
-                                 effect-key-by-sym
-                                 (into {}
-                                       (map (fn [[sid ks]] [sid (vec (sort-by str ks))]))
-                                       effects-by-sym)
-                                 suppressed
-                                 (->> enriched
-                                      (filter #(and (= :entity.type/symbol (:entity/type %))
-                                                    (true? (:symbol/indexable? %))))
-                                      (group-by (fn [s]
-                                                  (let [sid (:symbol/id s)]
-                                                    [(:symbol/qualified-name s)
-                                                     (:symbol/kind s)
-                                                     (:source/start-byte s)
-                                                     (:source/end-byte s)
-                                                     (:source/start-line s)
-                                                     (:source/end-line s)
-                                                     (:symbol/signature s)
-                                                     (:symbol/doc s)
-                                                     (:symbol/literals s)
-                                                     (:symbol/body-terms s)
-                                                     (get outgoing-key-by-sym sid)
-                                                     (get effect-key-by-sym sid)])))
-                                      vals
-                                      (filter (fn [group]
-                                                (and (> (count group) 1)
-                                                     (> (count (distinct (map :symbol/platform group))) 1))))
-                                      (mapcat (fn [group]
-                                                (let [ordered (sort-by
-                                                               (juxt #(if (= :clj (:symbol/platform %)) 0 1)
-                                                                     #(some-> (:symbol/platform %) name)
-                                                                     :symbol/id)
-                                                               group)]
-                                                  (map :symbol/id (rest ordered)))))
-                                      set)]
-                             (if (seq suppressed)
-                               (mapv (fn [e]
-                                       (if (contains? suppressed (:symbol/id e))
-                                         (assoc e :symbol/indexable? false)
-                                         e))
-                                     enriched)
-                               enriched))
-                           enriched))]
-         {:file (get file-entities path)
-          ;; clj-kondo can emit partial rows after reader failures. Those rows
-          ;; must never be mistaken for a complete semantic snapshot.
-          :entities (if malformed? [] entities)
-          :diagnostics (cond-> file-diagnostics
-                         topic-diagnostic (conj topic-diagnostic))
-          :status (if malformed? :malformed :ok)
-          :preserve? malformed?}))
-     files)))
+                                   enriched))
+                               enriched)]
+                {:file (get file-entities path)
+                 :entities entities
+                 :diagnostics (cond-> file-diagnostics
+                                topic-diagnostic (conj topic-diagnostic))
+                 :status :ok
+                 :preserve? false})))]
+    (if (> (count files) 8)
+      (vec (pmap process-file files))
+      (mapv process-file files))))
 
 (defn materialize-with-metrics
   "Convert a clj-kondo snapshot into file-owned canonical entities and return

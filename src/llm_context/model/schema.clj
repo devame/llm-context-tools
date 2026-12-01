@@ -397,115 +397,101 @@
    ;; durable queue and its recovery markers survive interrupted rebuilds.
    :semantic.dirty/id {:db/valueType :db.type/string
                        :db/unique :db.unique/identity}
-   :semantic.dirty/provider {:db/valueType :db.type/keyword
-                             :db/index true}
-   :semantic.dirty/file-id {:db/valueType :db.type/string
-                            :db/index true}
-   :semantic.dirty/file-hash {:db/valueType :db.type/string}
-   :semantic.dirty/operation {:db/valueType :db.type/keyword
-                              :db/index true}
-   :semantic.dirty/created-at {:db/valueType :db.type/long}
-   :semantic.dirty/last-error-at {:db/valueType :db.type/long}
+   :semantic.dirty/provider {:db/valueType :db.type/keyword}
+   :semantic.dirty/file-id {:db/valueType :db.type/string}
+   :semantic.dirty/file-hash {:db/valueType :db.type/string
+                              :db/noindex true}
+   :semantic.dirty/operation {:db/valueType :db.type/keyword}
+   :semantic.dirty/created-at {:db/valueType :db.type/long
+                               :db/noindex true}
+   :semantic.dirty/last-error-at {:db/valueType :db.type/long
+                                  :db/noindex true}
    :semantic.dirty/last-error {:db/valueType :db.type/string
                                :db/noindex true}
 
    :semantic.job/id {:db/valueType :db.type/string
                      :db/unique :db.unique/identity}
-   :semantic.job/provider {:db/valueType :db.type/keyword
-                           :db/index true}
-   :semantic.job/symbol-id {:db/valueType :db.type/string
-                            :db/index true}
-   :semantic.job/file-id {:db/valueType :db.type/string
-                          :db/index true}
-   :semantic.job/operation {:db/valueType :db.type/keyword
-                            :db/index true}
-   :semantic.job/document-hash {:db/valueType :db.type/string}
-   :semantic.job/status {:db/valueType :db.type/keyword
-                         :db/index true}
-   :semantic.job/attempts {:db/valueType :db.type/long}
-   :semantic.job/available-at {:db/valueType :db.type/long
-                               :db/index true}
-   :semantic.job/lease-owner {:db/valueType :db.type/string
-                              :db/index true}
-   :semantic.job/lease-until {:db/valueType :db.type/long
-                              :db/index true}
-   :semantic.job/accepted-at {:db/valueType :db.type/long
-                              :db/index true}
+   :semantic.job/provider {:db/valueType :db.type/keyword}
+   :semantic.job/symbol-id {:db/valueType :db.type/string}
+   :semantic.job/file-id {:db/valueType :db.type/string}
+   :semantic.job/operation {:db/valueType :db.type/keyword}
+   :semantic.job/document-hash {:db/valueType :db.type/string
+                                :db/noindex true}
+   :semantic.job/status {:db/valueType :db.type/keyword}
+   :semantic.job/attempts {:db/valueType :db.type/long
+                           :db/noindex true}
+   :semantic.job/available-at {:db/valueType :db.type/long}
+   :semantic.job/lease-owner {:db/valueType :db.type/string}
+   :semantic.job/lease-until {:db/valueType :db.type/long}
+   :semantic.job/accepted-at {:db/valueType :db.type/long}
    :semantic.job/last-error {:db/valueType :db.type/string
                              :db/noindex true}
    :semantic.job/updated-at {:db/valueType :db.type/long}
 
    :semantic.indexed/id {:db/valueType :db.type/string
                          :db/unique :db.unique/identity}
-   :semantic.indexed/provider {:db/valueType :db.type/keyword
-                               :db/index true}
-   :semantic.indexed/symbol-id {:db/valueType :db.type/string
-                                :db/index true}
-   :semantic.indexed/file-id {:db/valueType :db.type/string
-                              :db/index true}
-   :semantic.indexed/document-hash {:db/valueType :db.type/string
-                                    :db/index true}
+   :semantic.indexed/provider {:db/valueType :db.type/keyword}
+   :semantic.indexed/symbol-id {:db/valueType :db.type/string}
+   :semantic.indexed/file-id {:db/valueType :db.type/string}
+   :semantic.indexed/document-hash {:db/valueType :db.type/string}
    :semantic.indexed/model-revision {:db/valueType :db.type/string}
    :semantic.indexed/document-version {:db/valueType :db.type/long}
-   :semantic.indexed/chunk-count {:db/valueType :db.type/long}
-   :semantic.indexed/updated-at {:db/valueType :db.type/long}
+   :semantic.indexed/chunk-count {:db/valueType :db.type/long
+                                  :db/noindex true}
+   :semantic.indexed/updated-at {:db/valueType :db.type/long
+                                 :db/noindex true}
 
    :semantic.watermark/id {:db/valueType :db.type/string
                            :db/unique :db.unique/identity}
-   :semantic.watermark/provider {:db/valueType :db.type/keyword
-                                 :db/index true}
+   :semantic.watermark/provider {:db/valueType :db.type/keyword}
    :semantic.watermark/state {:db/valueType :db.type/keyword
-                              :db/index true}
-   :semantic.watermark/last-success-at {:db/valueType :db.type/long}
-   :semantic.watermark/last-error-at {:db/valueType :db.type/long}
+                              :db/noindex true}
+   :semantic.watermark/last-success-at {:db/valueType :db.type/long
+                                        :db/noindex true}
+   :semantic.watermark/last-error-at {:db/valueType :db.type/long
+                                      :db/noindex true}
    :semantic.watermark/last-error {:db/valueType :db.type/string
                                    :db/noindex true}
-   :semantic.watermark/graph-revision {:db/valueType :db.type/string}
-   :semantic.watermark/index-generation {:db/valueType :db.type/string}
+   :semantic.watermark/graph-revision {:db/valueType :db.type/string
+                                       :db/noindex true}
+   :semantic.watermark/index-generation {:db/valueType :db.type/string
+                                         :db/noindex true}
 
-   :entity/type {:db/valueType :db.type/keyword
-                 :db/index true}
+   :entity/type {:db/valueType :db.type/keyword}
 
    :file/id {:db/valueType :db.type/string
              :db/unique :db.unique/identity}
-   :file/path {:db/valueType :db.type/string
-               :db/index true}
-   :file/language {:db/valueType :db.type/keyword
-                   :db/index true}
+   :file/path {:db/valueType :db.type/string}
+   :file/language {:db/valueType :db.type/keyword}
    :file/content-hash {:db/valueType :db.type/string}
-   :file/size {:db/valueType :db.type/long}
-   :file/modified-at {:db/valueType :db.type/long}
-   :file/semantic-hash {:db/valueType :db.type/string
-                        :db/index true}
+   :file/size {:db/valueType :db.type/long
+               :db/noindex true}
+   :file/modified-at {:db/valueType :db.type/long
+                      :db/noindex true}
+   :file/semantic-hash {:db/valueType :db.type/string}
 
    :symbol/id {:db/valueType :db.type/string
                :db/unique :db.unique/identity}
-   :symbol/name {:db/valueType :db.type/string
-                 :db/index true}
-   :symbol/qualified-name {:db/valueType :db.type/string
-                           :db/index true}
-   :symbol/kind {:db/valueType :db.type/keyword
-                 :db/index true}
-   :symbol/platform {:db/valueType :db.type/keyword
-                     :db/index true}
+   :symbol/name {:db/valueType :db.type/string}
+   :symbol/qualified-name {:db/valueType :db.type/string}
+   :symbol/kind {:db/valueType :db.type/keyword}
+   :symbol/platform {:db/valueType :db.type/keyword}
    :symbol/analyzer {:db/valueType :db.type/keyword
-                     :db/index true}
+                     :db/noindex true}
    :symbol/scope {:db/valueType :db.type/keyword
-                  :db/index true}
+                  :db/noindex true}
    :symbol/role {:db/valueType :db.type/keyword
-                 :db/index true}
-   :symbol/indexable? {:db/valueType :db.type/boolean
-                       :db/index true}
+                 :db/noindex true}
+   :symbol/indexable? {:db/valueType :db.type/boolean}
    :symbol/protocol-name {:db/valueType :db.type/string
-                          :db/index true}
+                          :db/noindex true}
    :symbol/private? {:db/valueType :db.type/boolean
-                     :db/index true}
+                     :db/noindex true}
    :symbol/macro? {:db/valueType :db.type/boolean
-                   :db/index true}
+                   :db/noindex true}
    :symbol/arglists {:db/valueType :db.type/string
                      :db/noindex true}
-   :symbol/file {:db/valueType :db.type/ref
-                 :db/index true}
+   :symbol/file {:db/valueType :db.type/ref}
    :symbol/signature {:db/valueType :db.type/string
                       :db/noindex true}
    :symbol/doc {:db/valueType :db.type/string
@@ -525,70 +511,50 @@
 
    :edge/id {:db/valueType :db.type/string
              :db/unique :db.unique/identity}
-   :edge/kind {:db/valueType :db.type/keyword
-               :db/index true}
-   :edge/from {:db/valueType :db.type/ref
-               :db/index true}
-   :edge/to {:db/valueType :db.type/ref
-             :db/index true}
-   :edge/target-text {:db/valueType :db.type/string
-                      :db/index true}
-   :edge/resolution {:db/valueType :db.type/keyword
-                     :db/index true}
-   :edge/confidence {:db/valueType :db.type/double}
-   :edge/evidence {:db/valueType :db.type/keyword
-                   :db/index true}
+   :edge/kind {:db/valueType :db.type/keyword}
+   :edge/from {:db/valueType :db.type/ref}
+   :edge/to {:db/valueType :db.type/ref}
+   :edge/target-text {:db/valueType :db.type/string}
+   :edge/resolution {:db/valueType :db.type/keyword}
+   :edge/confidence {:db/valueType :db.type/double
+                     :db/noindex true}
+   :edge/evidence {:db/valueType :db.type/keyword}
 
    :reference/id {:db/valueType :db.type/string
                   :db/unique :db.unique/identity}
-   :reference/symbol {:db/valueType :db.type/ref
-                      :db/index true}
-   :reference/kind {:db/valueType :db.type/keyword
-                    :db/index true}
-   :reference/target-text {:db/valueType :db.type/string
-                           :db/index true}
-   :reference/qualified-target {:db/valueType :db.type/string
-                                :db/index true}
-   :reference/classification {:db/valueType :db.type/keyword
-                              :db/index true}
-   :reference/evidence {:db/valueType :db.type/keyword
-                        :db/index true}
+   :reference/symbol {:db/valueType :db.type/ref}
+   :reference/kind {:db/valueType :db.type/keyword}
+   :reference/target-text {:db/valueType :db.type/string}
+   :reference/qualified-target {:db/valueType :db.type/string}
+   :reference/classification {:db/valueType :db.type/keyword}
+   :reference/evidence {:db/valueType :db.type/keyword}
 
    :topic/id {:db/valueType :db.type/string
               :db/unique :db.unique/identity}
-   :topic/kind {:db/valueType :db.type/keyword
-                :db/index true}
-   :topic/key {:db/valueType :db.type/string
-               :db/index true}
-   :topic/platform {:db/valueType :db.type/keyword
-                    :db/index true}
+   :topic/kind {:db/valueType :db.type/keyword}
+   :topic/key {:db/valueType :db.type/string}
+   :topic/platform {:db/valueType :db.type/keyword}
 
    :effect/id {:db/valueType :db.type/string
                :db/unique :db.unique/identity}
-   :effect/kind {:db/valueType :db.type/keyword
-                 :db/index true}
-   :effect/symbol {:db/valueType :db.type/ref
-                   :db/index true}
-   :effect/detail {:db/valueType :db.type/string}
-   :effect/confidence {:db/valueType :db.type/double}
+   :effect/kind {:db/valueType :db.type/keyword}
+   :effect/symbol {:db/valueType :db.type/ref}
+   :effect/detail {:db/valueType :db.type/string
+                   :db/noindex true}
+   :effect/confidence {:db/valueType :db.type/double
+                       :db/noindex true}
 
    :aggregate/id {:db/valueType :db.type/string
                   :db/unique :db.unique/identity}
-   :aggregate/name {:db/valueType :db.type/string
-                    :db/index true}
-   :aggregate/kind {:db/valueType :db.type/keyword
-                    :db/index true}
-   :aggregate/owner {:db/valueType :db.type/ref
-                     :db/index true}
-   :aggregate/file {:db/valueType :db.type/ref
-                    :db/index true}
-   :aggregate/completeness {:db/valueType :db.type/keyword
-                            :db/index true}
+   :aggregate/name {:db/valueType :db.type/string}
+   :aggregate/kind {:db/valueType :db.type/keyword}
+   :aggregate/owner {:db/valueType :db.type/ref}
+   :aggregate/file {:db/valueType :db.type/ref}
+   :aggregate/completeness {:db/valueType :db.type/keyword}
    :aggregate/member-count {:db/valueType :db.type/long}
-   :aggregate/member-kind {:db/valueType :db.type/keyword
-                           :db/index true}
+   :aggregate/member-kind {:db/valueType :db.type/keyword}
    :aggregate/analyzer {:db/valueType :db.type/keyword
-                        :db/index true}
+                        :db/noindex true}
    :aggregate/search-text {:db/valueType :db.type/string
                            :db/noindex true
                            :db/fulltext true
@@ -596,30 +562,32 @@
 
    :membership/id {:db/valueType :db.type/string
                    :db/unique :db.unique/identity}
-   :membership/aggregate {:db/valueType :db.type/ref
-                          :db/index true}
+   :membership/aggregate {:db/valueType :db.type/ref}
    :membership/key {:db/valueType :db.type/string
-                    :db/index true}
-   :membership/value {:db/valueType :db.type/string
-                      :db/index true}
-   :membership/value-kind {:db/valueType :db.type/keyword
-                           :db/index true}
+                    :db/noindex true}
+   :membership/value {:db/valueType :db.type/string}
+   :membership/value-kind {:db/valueType :db.type/keyword}
    :membership/ordinal {:db/valueType :db.type/long}
-   :membership/evidence {:db/valueType :db.type/keyword
-                         :db/index true}
+   :membership/evidence {:db/valueType :db.type/keyword}
 
    :entity/evidence {:db/valueType :db.type/keyword
-                     :db/index true}
+                     :db/noindex true}
    :entity/analyzer {:db/valueType :db.type/keyword
-                     :db/index true}
+                     :db/noindex true}
    :entity/record-kind {:db/valueType :db.type/keyword
-                        :db/index true}
+                        :db/noindex true}
 
-   :source/start-line {:db/valueType :db.type/long}
-   :source/start-column {:db/valueType :db.type/long}
-   :source/end-line {:db/valueType :db.type/long}
-   :source/end-column {:db/valueType :db.type/long}
-   :source/start-byte {:db/valueType :db.type/long}
-   :source/end-byte {:db/valueType :db.type/long}
+   :source/start-line {:db/valueType :db.type/long
+                       :db/noindex true}
+   :source/start-column {:db/valueType :db.type/long
+                         :db/noindex true}
+   :source/end-line {:db/valueType :db.type/long
+                     :db/noindex true}
+   :source/end-column {:db/valueType :db.type/long
+                       :db/noindex true}
+   :source/start-byte {:db/valueType :db.type/long
+                       :db/noindex true}
+   :source/end-byte {:db/valueType :db.type/long
+                     :db/noindex true}
    :source/snippet {:db/valueType :db.type/string
                     :db/noindex true}})

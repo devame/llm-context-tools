@@ -193,18 +193,45 @@
             (distinct (cons (str (paths/canonical-path fallback-root))
                             @(:known-workspaces repo-entry)))))))
 
+(defn- make-source-batch-reader [repo-entry base-sha fallback-root]
+  (fn [relative-paths]
+    (let [rels (vec (distinct relative-paths))]
+      (if (empty? rels)
+        {}
+        (if (= "working-tree" base-sha)
+          (reduce (fn [m rel]
+                    (let [p (some (fn [ws]
+                                    (let [cand (.resolve (paths/canonical-path ws) (str rel))]
+                                      (when (Files/isRegularFile cand no-follow-links)
+                                        cand)))
+                                  (cons fallback-root @(:known-workspaces repo-entry)))]
+                      (if p
+                        (assoc m rel (Files/readAllBytes p))
+                        m)))
+                  {}
+                  rels)
+          (or (some (fn [ws]
+                      (when (Files/isDirectory (paths/canonical-path ws) no-follow-links)
+                        (git/show-files-batch ws base-sha rels)))
+                    (distinct (cons (str (paths/canonical-path fallback-root))
+                                    @(:known-workspaces repo-entry))))
+              {}))))))
+
 (defn base-project-context
-  [data-dir repo-id base-sha source-root source-reader]
-  (let [root (paths/canonical-path source-root)
-        state-dir (paths/base-state-dir data-dir repo-id base-sha)
-        db-dir (paths/base-db-dir data-dir repo-id base-sha)]
-    (paths/ensure-dir-0700! state-dir)
-    {:root root
-     :root-str (str root)
-     :state-dir state-dir
-     :db-dir db-dir
-     :config-file (.resolve root "llm-context.edn")
-     :source-reader source-reader}))
+  ([data-dir repo-id base-sha source-root source-reader]
+   (base-project-context data-dir repo-id base-sha source-root source-reader nil))
+  ([data-dir repo-id base-sha source-root source-reader source-batch-reader]
+   (let [root (paths/canonical-path source-root)
+         state-dir (paths/base-state-dir data-dir repo-id base-sha)
+         db-dir (paths/base-db-dir data-dir repo-id base-sha)]
+     (paths/ensure-dir-0700! state-dir)
+     (cond-> {:root root
+              :root-str (str root)
+              :state-dir state-dir
+              :db-dir db-dir
+              :config-file (.resolve root "llm-context.edn")
+              :source-reader source-reader}
+       source-batch-reader (assoc :source-batch-reader source-batch-reader)))))
 
 (def ^:private ^java.util.concurrent.ConcurrentHashMap base-shas-cache
   (java.util.concurrent.ConcurrentHashMap.))
@@ -267,7 +294,8 @@
                     repo-id (:repo-id repo-entry)
                     cfg (base-config data-dir repo-id base-sha settings)
                     reader (make-source-reader repo-entry base-sha workspace-root)
-                    proj (base-project-context data-dir repo-id base-sha workspace-root reader)
+                    batch-reader (make-source-batch-reader repo-entry base-sha workspace-root)
+                    proj (base-project-context data-dir repo-id base-sha workspace-root reader batch-reader)
                     graph (store/open proj cfg)]
                 (when-not (= :ready (store/graph-state graph))
                   (.close ^Closeable graph)
@@ -439,7 +467,9 @@
                 source-root (or temp-tree (paths/canonical-path workspace-root))
                 reader (when-not temp-tree
                          (make-source-reader repo-entry target-sha workspace-root))
-                proj (base-project-context data-dir repo-id target-sha source-root reader)
+                batch-reader (when-not temp-tree
+                               (make-source-batch-reader repo-entry target-sha workspace-root))
+                proj (base-project-context data-dir repo-id target-sha source-root reader batch-reader)
                 cfg (base-config data-dir repo-id target-sha settings)]
             (try
               (when force-rebuild?

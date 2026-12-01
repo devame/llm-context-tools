@@ -827,11 +827,11 @@
                 [?symbol :symbol/id ?symbol-id]
                 [?effect :effect/symbol ?symbol]
                 [?effect :effect/kind ?kind]
-                [?effect :effect/detail ?detail]
-                [?effect :effect/confidence ?confidence]
+                [(get-else $ ?effect :effect/detail "") ?detail]
+                [(get-else $ ?effect :effect/confidence 1.0) ?confidence]
                 [?symbol :symbol/file ?file]
                 [?file :file/path ?path]
-                [?effect :source/start-line ?line]]
+                [(get-else $ ?effect :source/start-line 1) ?line]]
               ids)
              (map (fn [[kind symbol-id detail confidence file line]]
                     {:kind kind :symbol-id symbol-id :detail detail
@@ -882,7 +882,7 @@
                 [(contains? ?kinds ?kind)]
                 [?symbol :symbol/file ?file]
                 [?file :file/path ?path]
-                [?symbol :source/start-line ?line]
+                [(get-else $ ?symbol :source/start-line 1) ?line]
                 (not-join [?symbol]
                           [?edge :edge/to ?symbol]
                           [?edge :edge/kind :edge.kind/calls])]
@@ -907,7 +907,7 @@
                 [(contains? ?kinds ?kind)]
                 [?symbol :symbol/file ?file]
                 [?file :file/path ?path]
-                [?symbol :source/start-line ?line]
+                [(get-else $ ?symbol :source/start-line 1) ?line]
                 (not-join [?symbol]
                           [?edge :edge/to ?symbol]
                           [?edge :edge/kind :edge.kind/calls])
@@ -929,7 +929,7 @@
                 [?symbol :symbol/qualified-name ?symbol-name]
                 [?symbol :symbol/file ?file]
                 [?file :file/path ?path]
-                [?effect :source/start-line ?line]
+                [(get-else $ ?effect :source/start-line 1) ?line]
                 :order-by [?symbol-name :asc ?line :asc ?kind :asc]
                 :limit 20]
               db)
@@ -1080,33 +1080,6 @@
           [?record :semantic.indexed/provider ?provider]
           [?record :semantic.indexed/file-id ?file-id]]
         db provider)))
-
-(defn symbol-at-point [db file-path line column]
-  (->> (d/q '[:find ?id ?name ?qualified ?sl ?sc ?el ?ec
-              :in $ ?path ?line ?column
-              :where
-              [?file :file/path ?path]
-              [?symbol :symbol/file ?file]
-              [?symbol :symbol/id ?id]
-              [?symbol :symbol/name ?name]
-              [?symbol :symbol/qualified-name ?qualified]
-              [?symbol :source/start-line ?sl]
-              [?symbol :source/start-column ?sc]
-              [?symbol :source/end-line ?el]
-              [?symbol :source/end-column ?ec]
-              [(<= ?sl ?line)]
-              [(>= ?el ?line)]]
-            db file-path line column)
-       (filter (fn [[_ _ _ sl sc el ec]]
-                 (and (not (neg? (compare [line column] [sl sc])))
-                      (not (pos? (compare [line column] [el ec]))))))
-       (sort-by (fn [[_ _ _ sl _ el _]]
-                  (- (* 1000000 el) sl)))
-       first
-       ((fn [row]
-          (when row
-            (let [[id name qualified] row]
-              {:symbol-id id :name name :qualified-name qualified}))))))
 
 (defn all-lexical-symbols
   "Fetch lightweight lexical records for every indexed symbol in `db` via one

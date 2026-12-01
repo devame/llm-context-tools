@@ -2,6 +2,8 @@
   (:require [clojure.string :as str]
             [datalevin.core :as d]
             [datalevin.db]
+            [datalevin.interface :as dl-iface]
+            [datalevin.storage]
             [llm-context.model.schema :as schema])
   (:import [java.io Closeable]
            [java.nio.file AtomicMoveNotSupportedException Files LinkOption Path
@@ -218,13 +220,7 @@
 (defn- existing-identities [db attribute ids]
   (if-not (seq ids)
     #{}
-    (set
-     (d/q '[:find [?id ...]
-            :in $ ?attribute ?ids
-            :where
-            [?entity ?attribute ?id]
-            [(contains? ?ids ?id)]]
-          db attribute ids))))
+    (into #{} (filter #(some? (d/entid db [attribute %]))) ids)))
 
 (defn- relationship-requirements [entities]
   {:files (set (keep (fn [entity]
@@ -362,20 +358,23 @@
   (validate-relationships! (database store) entities true)
   entities)
 
-(defn- entities->tx
-  "Assign explicit entity/temp IDs so references within one transaction never
-  create partial lookup-ref placeholders. Identities in force-new are recreated
-  after retractEntity rather than reused in the same transaction."
-  ([db entities force-new]
+(defn- entities->tx*
+  "Internal transaction builder. When `prederived?` is true, entities have
+  already been validated, enriched with derived attributes, and dependency
+  ordered."
+  ([db entities force-new prederived?]
    (let [identities (remove force-new (map entity-identity entities))]
-     (entities->tx db entities force-new
-                   (existing-identity-eids db identities))))
-  ([db entities force-new existing-eids]
-   (let [entities (->> entities
-                       (map schema/with-derived-attributes)
-                       dependency-order
-                       vec)
-         _ (validate-identities! entities)
+     (entities->tx* db entities force-new
+                    (existing-identity-eids db identities) prederived?)))
+  ([db entities force-new existing-eids prederived?]
+   (let [entities (if prederived?
+                    (vec entities)
+                    (let [derived (->> entities
+                                       (map schema/with-derived-attributes)
+                                       dependency-order
+                                       vec)]
+                      (validate-identities! derived)
+                      derived))
          identities (mapv entity-identity entities)
          db-ids (into {}
                       (map-indexed
@@ -405,6 +404,15 @@
           (:membership/aggregate entity)
           (update :membership/aggregate #(ref :aggregate/id %))))
       entities))))
+
+(defn- entities->tx
+  "Assign explicit entity/temp IDs so references within one transaction never
+  create partial lookup-ref placeholders. Identities in force-new are recreated
+  after retractEntity rather than reused in the same transaction."
+  ([db entities force-new]
+   (entities->tx* db entities force-new false))
+  ([db entities force-new existing-eids]
+   (entities->tx* db entities force-new existing-eids false)))
 
 (defn- backfill-symbol-search-index!
   "Populate derived full-text (including index-time stems, file paths, and
@@ -731,14 +739,16 @@
 (defn- desired-attribute-datoms
   "Represent one canonical entity as provider-independent attribute/value
   datoms. Cardinality-many values compare as sets, not insertion order."
-  [entity]
-  (into #{}
-        (mapcat
-         (fn [[attribute value]]
-           (if (contains? cardinality-many-attributes attribute)
-             (map (fn [item] [attribute item]) value)
-             [[attribute value]])))
-        (schema/with-derived-attributes entity)))
+  ([entity] (desired-attribute-datoms entity false))
+  ([entity prederived?]
+   (let [derived (if prederived? entity (schema/with-derived-attributes entity))]
+     (into #{}
+           (mapcat
+            (fn [[attribute value]]
+              (if (contains? cardinality-many-attributes attribute)
+                (map (fn [item] [attribute item]) value)
+                [[attribute value]])))
+           derived))))
 
 (defn- stored-attribute-datoms
   [attributes referenced-identities eid]
@@ -754,34 +764,38 @@
   "Return identities whose complete derived canonical datom set already
   matches storage. A missing reference identity deliberately makes comparison
   fail closed, causing a normal idempotent upsert."
-  [db entities existing-eids attributes]
-  (let [referenced-identities
-        (referenced-identities-by-eid db attributes)]
-    (into #{}
-          (keep
-           (fn [entity]
-             (let [identity (entity-identity entity)]
-               (when-let [eid (get existing-eids identity)]
-                 (when (= (desired-attribute-datoms entity)
-                          (stored-attribute-datoms attributes
-                                                   referenced-identities eid))
-                   identity)))))
-          entities)))
+  ([db entities existing-eids attributes]
+   (unchanged-identities db entities existing-eids attributes false))
+  ([db entities existing-eids attributes prederived?]
+   (let [referenced-identities
+         (referenced-identities-by-eid db attributes)]
+     (into #{}
+           (keep
+            (fn [entity]
+              (let [identity (entity-identity entity)]
+                (when-let [eid (get existing-eids identity)]
+                  (when (= (desired-attribute-datoms entity prederived?)
+                           (stored-attribute-datoms attributes
+                                                    referenced-identities eid))
+                    identity)))))
+           entities))))
 
 (defn- stale-attribute-tx
   "Map upserts do not retract attributes omitted by a newer canonical entity.
   Explicitly remove those old values while retaining the entity's stable eid."
-  [entities existing-eids attributes]
-  (mapcat
-   (fn [entity]
-     (when-let [eid (get existing-eids (entity-identity entity))]
-       (let [desired (schema/with-derived-attributes entity)
-             desired-attributes (set (keys desired))]
-         (keep (fn [[attribute value]]
-                 (when-not (contains? desired-attributes attribute)
-                   [:db/retract eid attribute value]))
-               (get attributes eid)))))
-   entities))
+  ([entities existing-eids attributes]
+   (stale-attribute-tx entities existing-eids attributes false))
+  ([entities existing-eids attributes prederived?]
+   (mapcat
+    (fn [entity]
+      (when-let [eid (get existing-eids (entity-identity entity))]
+        (let [desired (if prederived? entity (schema/with-derived-attributes entity))
+              desired-attributes (set (keys desired))]
+          (keep (fn [[attribute value]]
+                  (when-not (contains? desired-attributes attribute)
+                    [:db/retract eid attribute value]))
+                (get attributes eid)))))
+    entities)))
 
 (defn- transaction-value-weight [attribute value]
   (cond
@@ -793,77 +807,86 @@
     (max 1 (long (Math/ceil (/ (count value) 128.0))))
     :else 1))
 
-(defn- entity-transaction-weight [entity]
-  (reduce-kv
-   (fn [weight attribute value]
-     (+ weight (transaction-value-weight attribute value)))
-   0
-   (schema/with-derived-attributes entity)))
+(defn- entity-transaction-weight
+  ([entity] (entity-transaction-weight entity false))
+  ([entity prederived?]
+   (reduce-kv
+    (fn [weight attribute value]
+      (+ weight (transaction-value-weight attribute value)))
+    0
+    (if prederived? entity (schema/with-derived-attributes entity)))))
 
 (defn- take-weighted-batch
-  [entities max-count max-weight]
-  (loop [remaining entities
-         batch []
-         weight 0]
-    (if-let [entity (first remaining)]
-      (let [entity-weight (entity-transaction-weight entity)
-            exceeds? (or (>= (count batch) max-count)
-                         (and (seq batch)
-                              (> (+ weight entity-weight) max-weight)))]
-        (if exceeds?
-          [batch remaining weight]
-          (recur (next remaining) (conj batch entity)
-                 (+ weight entity-weight))))
-      [batch nil weight])))
+  ([entities max-count max-weight]
+   (take-weighted-batch entities max-count max-weight false))
+  ([entities max-count max-weight prederived?]
+   (loop [remaining entities
+          batch []
+          weight 0]
+     (if-let [entity (first remaining)]
+       (let [entity-weight (entity-transaction-weight entity prederived?)
+             exceeds? (or (>= (count batch) max-count)
+                          (and (seq batch)
+                               (> (+ weight entity-weight) max-weight)))]
+         (if exceeds?
+           [batch remaining weight]
+           (recur (next remaining) (conj batch entity)
+                  (+ weight entity-weight))))
+       [batch nil weight]))))
 
 (defn- transact-upsert-batches!
-  [connection entities existing-identity-index batch-size
-   max-transaction-weight before-transaction on-progress]
-  (let [total (count entities)]
-    (loop [remaining (seq entities)
-           completed 0
-           written 0
-           skipped 0]
-      (when (seq remaining)
-        (let [[batch next-remaining transaction-weight]
-              (take-weighted-batch remaining batch-size
-                                   max-transaction-weight)
-              db (d/db connection)
-              existing-eids
-              (select-keys existing-identity-index
-                           (map entity-identity batch))
-              attributes (attributes-by-eid db (vals existing-eids))
-              unchanged (unchanged-identities db batch existing-eids
-                                              attributes)
-              changed-batch
-              (remove #(contains? unchanged (entity-identity %)) batch)
-              stale-attributes
-              (stale-attribute-tx changed-batch existing-eids attributes)
-              assertions (entities->tx db changed-batch #{} existing-eids)
-              tx (vec (concat stale-attributes assertions))
-              batch-written (count changed-batch)
-              batch-skipped (count unchanged)
-              submitted-transaction-weight
-              (reduce + 0 (map entity-transaction-weight changed-batch))
-              next-completed (+ completed (count batch))
-              next-written (+ written batch-written)
-              next-skipped (+ skipped batch-skipped)]
-          (when (seq tx)
-            (when before-transaction
-              (before-transaction {:phase :upsert
-                                   :completed completed :total total
-                                   :written written :skipped skipped}))
-            (d/transact! connection tx))
-          (when on-progress
-            (on-progress {:phase :upsert
-                          :completed next-completed :total total
-                          :written next-written :skipped next-skipped
-                          :transaction-submitted? (boolean (seq tx))
-                          :transaction-weight submitted-transaction-weight
-                          :examined-transaction-weight transaction-weight
-                          :max-transaction-weight
-                          max-transaction-weight}))
-          (recur next-remaining next-completed next-written next-skipped))))))
+  ([connection entities existing-identity-index batch-size
+    max-transaction-weight before-transaction on-progress]
+   (transact-upsert-batches! connection entities existing-identity-index batch-size
+                             max-transaction-weight before-transaction on-progress false))
+  ([connection entities existing-identity-index batch-size
+    max-transaction-weight before-transaction on-progress prederived?]
+   (let [total (count entities)]
+     (loop [remaining (seq entities)
+            completed 0
+            written 0
+            skipped 0]
+       (when (seq remaining)
+         (let [[batch next-remaining transaction-weight]
+               (take-weighted-batch remaining batch-size
+                                    max-transaction-weight prederived?)
+               db (d/db connection)
+               existing-eids
+               (select-keys existing-identity-index
+                            (map entity-identity batch))
+               attributes (attributes-by-eid db (vals existing-eids))
+               unchanged (unchanged-identities db batch existing-eids
+                                               attributes prederived?)
+               changed-batch
+               (remove #(contains? unchanged (entity-identity %)) batch)
+               stale-attributes
+               (stale-attribute-tx changed-batch existing-eids attributes prederived?)
+               assertions (entities->tx* db changed-batch #{} existing-eids prederived?)
+               tx (vec (concat stale-attributes assertions))
+               batch-written (count changed-batch)
+               batch-skipped (count unchanged)
+               submitted-transaction-weight
+               (when on-progress
+                 (reduce + 0 (map #(entity-transaction-weight % prederived?) changed-batch)))
+               next-completed (+ completed (count batch))
+               next-written (+ written batch-written)
+               next-skipped (+ skipped batch-skipped)]
+           (when (seq tx)
+             (when before-transaction
+               (before-transaction {:phase :upsert
+                                    :completed completed :total total
+                                    :written written :skipped skipped}))
+             (d/transact! connection tx))
+           (when on-progress
+             (on-progress {:phase :upsert
+                           :completed next-completed :total total
+                           :written next-written :skipped next-skipped
+                           :transaction-submitted? (boolean (seq tx))
+                           :transaction-weight submitted-transaction-weight
+                           :examined-transaction-weight transaction-weight
+                           :max-transaction-weight
+                           max-transaction-weight}))
+           (recur next-remaining next-completed next-written next-skipped)))))))
 
 (defn- transact-stale-cleanup-batches!
   "Remove stale canonical entities as explicit datoms. Datalevin expands
@@ -974,7 +997,7 @@
     (replace-all! this entities {}))
 
   (replace-all! [this entities {:keys [batch-size max-transaction-weight
-                                       before-transaction on-progress]
+                                       before-transaction on-progress validated?]
                                 :or {batch-size 100
                                      max-transaction-weight 4000}}]
     (when-not (pos-int? batch-size)
@@ -983,32 +1006,55 @@
     (when-not (pos-int? max-transaction-weight)
       (throw (ex-info "Full replacement transaction weight must be positive"
                       {:max-transaction-weight max-transaction-weight})))
-    (doseq [entity entities]
-      (schema/validate-entity! entity))
-    (validate-identities! entities)
-    (validate-relationships! (d/db connection) entities true)
-    (let [ordered (vec (dependency-order entities))
+    (when-not validated?
+      (doseq [entity entities]
+        (schema/validate-entity! entity))
+      (validate-identities! entities)
+      (validate-relationships! (d/db connection) entities true))
+    (let [derived (if (> (count entities) 256)
+                    (into []
+                          cat
+                          (pmap #(mapv schema/with-derived-attributes %)
+                                (partition-all 128 entities)))
+                    (mapv schema/with-derived-attributes entities))
+          ordered (vec (dependency-order derived))
           asserted-identities (set (map entity-identity ordered))
           existing-identity-index
-          (canonical-identity-index (d/db connection))]
+          (canonical-identity-index (d/db connection))
+          nosync-lmdb
+          (try
+            (let [store-obj (db-store-obj (d/db connection))]
+              (when (instance? datalevin.storage.Store store-obj)
+                (when-let [lmdb (.-lmdb ^datalevin.storage.Store store-obj)]
+                  (when-not (contains? (set (dl-iface/get-env-flags lmdb)) :nosync)
+                    (dl-iface/set-env-flags lmdb [:nosync] true)
+                    lmdb))))
+            (catch Throwable _ nil))]
       (with-canonical-write!
        connection
        (fn []
-         ;; Upsert first. This restores any identities lost by an interrupted
-         ;; earlier replacement and is safe to repeat after every committed batch.
-         (transact-upsert-batches! connection ordered existing-identity-index
-                                   batch-size
-                                   max-transaction-weight before-transaction
-                                   on-progress)
-         ;; Compute removals only after the desired snapshot has landed. A retry
-         ;; can therefore never mistake an as-yet-unrestored desired identity for
-         ;; stale data.
-         (let [stale (keep (fn [[identity eid]]
-                             (when-not (contains? asserted-identities identity)
-                               eid))
-                           existing-identity-index)]
-           (transact-stale-cleanup-batches! connection stale batch-size
-                                            before-transaction on-progress))))
+         (try
+           ;; Upsert first. This restores any identities lost by an interrupted
+           ;; earlier replacement and is safe to repeat after every committed batch.
+           (transact-upsert-batches! connection ordered existing-identity-index
+                                     batch-size
+                                     max-transaction-weight before-transaction
+                                     on-progress true)
+           ;; Compute removals only after the desired snapshot has landed. A retry
+           ;; can therefore never mistake an as-yet-unrestored desired identity for
+           ;; stale data.
+           (let [stale (keep (fn [[identity eid]]
+                               (when-not (contains? asserted-identities identity)
+                                 eid))
+                             existing-identity-index)]
+             (transact-stale-cleanup-batches! connection stale batch-size
+                                              before-transaction on-progress))
+           (finally
+             (when nosync-lmdb
+               (try
+                 (dl-iface/set-env-flags nosync-lmdb [:nosync] false)
+                 (dl-iface/sync nosync-lmdb 1)
+                 (catch Throwable _)))))))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-file! [this file entities]
@@ -1108,7 +1154,7 @@
 
 (defn database-path ^Path
   [{:keys [^Path root]} config]
-  (.normalize (.resolve root (get-in config [:store :path]))))
+  (.normalize (.resolve root ^String (get-in config [:store :path]))))
 
 (def ^:private verification-identity-attributes
   (into canonical-identity-attributes
