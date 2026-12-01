@@ -1,7 +1,9 @@
 (ns llm-context.analysis.literals
   "Deterministic extraction of distinctive string literals (option keys,
-  environment/config keys, routes, compound identifiers) from symbol bodies."
-  (:require [clojure.string :as str]))
+  environment/config keys, routes, compound identifiers) and bounded body terms
+  from symbol bodies."
+  (:require [clojure.string :as str]
+            [llm-context.lexical :as lexical]))
 
 (def ^:private upper-snake-pattern
   #"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
@@ -214,3 +216,91 @@
 
                :else
                (recur (inc i) skipped-doc? found)))))))))
+
+(def ^:private max-body-terms 64)
+(def ^:private max-term-freq 3)
+
+(def ^:private code-noise-words
+  #{"defn" "def" "defmacro" "defonce" "defprotocol" "defrecord" "deftype"
+    "defmethod" "defmulti" "declare" "let" "fn" "when" "cond" "case" "loop"
+    "recur" "try" "catch" "finally" "throw" "var" "set" "put" "assoc" "dissoc"
+    "conj" "cons" "into" "map" "mapv" "keep" "filter" "remove" "reduce" "apply"
+    "comp" "partial" "str" "vec" "seq" "first" "second" "last" "rest" "next"
+    "nth" "count" "empty" "nil" "true" "false" "not" "some" "every" "any"
+    "atom" "deref" "swap" "reset" "merge" "update" "keys" "vals" "inc" "dec"
+    "pos" "neg" "zero" "max" "min" "sort" "each" "while" "break" "return"
+    "array" "table" "buffer" "string" "number" "boolean" "keyword" "symbol"
+    "struct" "tuple" "len" "length" "push" "pop" "slice" "join" "split" "trim"
+    "lower" "upper" "format" "printf" "print" "println" "prn" "require"
+    "import" "use" "refer" "clojure" "core" "math" "object" "err" "res" "val"
+    "key" "item" "items" "acc" "ret" "tmp" "idx" "arg" "args" "opt" "opts"
+    "ctx" "env" "obj" "src" "dst" "out" "inp"})
+
+(defn- clean-body-for-terms
+  [^String source-text exclude-doc]
+  (let [n (.length source-text)
+        sb (StringBuilder. n)]
+    (loop [i 0
+           skipped-doc? (if (nil? exclude-doc) true false)]
+      (if (>= i n)
+        (str sb)
+        (let [ch (.charAt source-text i)]
+          (cond
+            (= ch \\)
+            (do (.append sb \space)
+                (recur (min n (+ i 2)) skipped-doc?))
+
+            (and (= ch \#) (< (inc i) n) (= \" (.charAt source-text (inc i))))
+            (do (.append sb \space)
+                (recur (skip-regex-literal source-text (+ i 2)) skipped-doc?))
+
+            (= ch \")
+            (let [[s next-i] (read-quoted-string source-text (inc i))]
+              (.append sb \space)
+              (if (and (not skipped-doc?) (= s exclude-doc))
+                (recur next-i true)
+                (do
+                  (when (and (string? s)
+                             (not (str/starts-with? s "http://"))
+                             (not (str/starts-with? s "https://")))
+                    (.append sb s)
+                    (.append sb \space))
+                  (recur next-i skipped-doc?))))
+
+            :else
+            (do (.append sb ch)
+                (recur (inc i) skipped-doc?))))))))
+
+(defn extract-body-terms
+  "Extract an ordered, bounded sequence of domain body terms (callees, keys,
+  identifiers, inline comments) from `source-text`, excluding `exclude-doc`,
+  stop-words, and boilerplate. Preserves source order and caps per-term TF at
+  3 and total emitted tokens at 64."
+  ([source-text] (extract-body-terms source-text nil))
+  ([source-text exclude-doc]
+   (when (string? source-text)
+     (let [cleaned (clean-body-for-terms source-text exclude-doc)
+           candidates (lexical/words cleaned)
+           kept
+           (loop [rem candidates
+                  counts (transient {})
+                  prev nil
+                  acc (transient [])
+                  total 0]
+             (if (or (not (seq rem)) (>= total max-body-terms))
+               (persistent! acc)
+               (let [tok (first rem)]
+                 (if (and (>= (count tok) 3)
+                          (re-find #"[a-z]" tok)
+                          (not= tok prev)
+                          (not (lexical/stop-word? tok))
+                          (not (contains? code-noise-words tok))
+                          (< (long (get counts tok 0)) max-term-freq))
+                   (recur (next rem)
+                          (assoc! counts tok (inc (long (get counts tok 0))))
+                          tok
+                          (conj! acc tok)
+                          (inc total))
+                   (recur (next rem) counts prev acc total)))))]
+       (when (seq kept)
+         (str/join " " kept))))))

@@ -270,3 +270,20 @@
     (is (true? (:structurally-qualified? (first results))))
     (is (= [:canonical-definition] (:structural-reasons (first results))))
     (is (= ["symbol:fn-0" "symbol:fn-1"] (mapv :id seeds)))))
+
+(deftest qualify-matches-inflected-stems-and-body-terms
+  (let [plan (intent/analyze "WASM worker native server evaluation")
+        eval-req {:id "symbol:eval-req"
+                  :name "evaluate-request"
+                  :qualified-name "cl-viz.app.handlers.evaluation/evaluate-request"
+                  :file "frontend/src/cljs/cl_viz/app/handlers/evaluation.cljs"
+                  :body-terms "standalone wasm worker api evaluate"
+                  :scope :scope/top-level
+                  :role :role/definition}
+        qualified (intent/qualify "WASM worker native server evaluation" [eval-req] plan)
+        res (first (:results qualified))]
+    (is (true? (:relevance-qualified? res)))
+    (is (true? (:structurally-qualified? res)))
+    (is (some #{"evaluat"} (:query-terms plan)))
+    (is (some #{:query-term-evaluat} (:relevance-reasons res)))
+    (is (some #{:query-term-wasm} (:relevance-reasons res)))))

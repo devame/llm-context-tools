@@ -62,11 +62,17 @@
               {:symbol/name "safeFields"
                :symbol/qualified-name "sample.edn/safe-fields!"
                :symbol/signature "[inputValue]"
-               :symbol/doc "Keep supported primitive values."})]
+               :symbol/file "src/sample/edn.clj"
+               :symbol/doc "Evaluate parsing rules."
+               :symbol/body-terms "standalone wasm worker"})]
     (is (clojure.string/includes? text "safeFields"))
     (is (clojure.string/includes? text "safe fields"))
     (is (clojure.string/includes? text "sample edn safe fields"))
-    (is (clojure.string/includes? text "input value"))))
+    (is (clojure.string/includes? text "input value"))
+    (is (clojure.string/includes? text "src/sample/edn.clj"))
+    (is (clojure.string/includes? text "wasm"))
+    (is (clojure.string/includes? text "evaluat"))
+    (is (clojure.string/includes? text "pars"))))
 
 (deftest symbol-search-grams-cover-short-and-qualified-substrings
   (let [grams (schema/symbol-search-grams
