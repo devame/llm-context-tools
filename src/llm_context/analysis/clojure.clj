@@ -912,7 +912,7 @@
                  :diagnostics (cond-> file-diagnostics
                                 topic-diagnostic (conj topic-diagnostic))
                  :status :ok
-                 :preserve? false})))]
+                 :preserve? false}))))]
     (if (> (count files) 8)
       (vec (pmap process-file files))
       (mapv process-file files))))
