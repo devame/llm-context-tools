@@ -5,7 +5,9 @@
   Selection, joins, aggregation, and graph-neighborhood discovery stay in
   Datalevin; callers receive only bounded domain records."
   (:require [datalevin.core :as d]
-            [llm-context.source-role :as source-role]))
+            [llm-context.lexical :as lexical]
+            [llm-context.source-role :as source-role]
+            [llm-context.store :as store]))
 
 (defprotocol OverlayReadable
   "Optional read backend implemented by merged base+overlay database views."
@@ -122,6 +124,7 @@
     :symbol/signature
     :symbol/doc
     :symbol/literals
+    :symbol/body-terms
     :source/start-line
     {:symbol/file [:file/id :file/path]}])
 
@@ -147,6 +150,9 @@
 
         (:symbol/literals entity)
         (assoc :literals (:symbol/literals entity))
+
+        (:symbol/body-terms entity)
+        (assoc :body-terms (:symbol/body-terms entity))
 
         (true? (:symbol/private? entity))
         (assoc :private? true)))))
@@ -779,3 +785,47 @@
           (when row
             (let [[id name qualified] row]
               {:symbol-id id :name name :qualified-name qualified}))))))
+
+(defn all-lexical-symbols
+  "Fetch lightweight lexical records for every indexed symbol in `db` via one
+  bulk Datalog scan for corpus-wide IDF and field-length statistics."
+  [db]
+  (->> (d/q '[:find ?id ?name ?qname ?path ?sig ?doc ?lits ?body
+              :where
+              [?s :symbol/id ?id]
+              [?s :symbol/name ?name]
+              [?s :symbol/qualified-name ?qname]
+              [?s :symbol/file ?f]
+              [?f :file/path ?path]
+              [(get-else $ ?s :symbol/signature "") ?sig]
+              [(get-else $ ?s :symbol/doc "") ?doc]
+              [(get-else $ ?s :symbol/literals "") ?lits]
+              [(get-else $ ?s :symbol/body-terms "") ?body]]
+            db)
+       (mapv (fn [[id name qname path sig doc lits body]]
+               (cond-> {:id id
+                        :name name
+                        :qualified-name qname
+                        :file path}
+                 (seq sig) (assoc :signature sig)
+                 (seq doc) (assoc :doc doc)
+                 (seq lits) (assoc :literals lits)
+                 (seq body) (assoc :body-terms body))))))
+
+(defn base-corpus-stats
+  "Return cached corpus-wide IDF and per-field average lengths for `graph`,
+  keyed by database revision so repeated queries are O(1)."
+  [graph]
+  (when graph
+    (let [db (store/database graph)]
+      (if (satisfies? OverlayReadable db)
+        nil
+        (let [cache (:corpus-stats-cache graph)
+              rev [(:max-tx db) (:max-eid db)]
+              cached (when cache @cache)]
+          (if (and cached (= rev (:rev cached)))
+            (:stats cached)
+            (let [stats (lexical/build-corpus-stats (all-lexical-symbols db))]
+              (when cache
+                (reset! cache {:rev rev :stats stats}))
+              stats)))))))

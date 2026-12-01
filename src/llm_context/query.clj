@@ -113,7 +113,7 @@
   ([graph term limit]
    (let [db (store/database graph)
          candidate-limit (long (or limit 128))
-         fetch-limit (min 256 (* 2 candidate-limit))
+         fetch-limit (min 320 (* 3 candidate-limit))
          variants (lexical/identifier-variants term)
          exact (->> variants
                     (mapcat #(graph-read/exact-symbols db % candidate-limit))
@@ -167,15 +167,20 @@
          candidates (graph-read/symbols-by-ids db candidate-ids)
          candidate-recs (keep #(get candidates %) candidate-ids)
          terms (lexical/query-terms term)
-         stem-map (into {}
-                        (map (fn [sym] [(:id sym) (lexical/symbol-field-stems sym)]))
-                        candidate-recs)
-         weights (lexical/term-idf-weights terms (vals stem-map))
+         corpus-stats (graph-read/base-corpus-stats graph)
+         idf-weights (lexical/corpus-idf corpus-stats terms)
+         scored-prelim
+         (mapv (fn [symbol]
+                 (let [ft (lexical/symbol-field-tokens symbol)
+                       bm25f (lexical/bm25f-score terms corpus-stats idf-weights ft)]
+                   {:symbol symbol :bm25f bm25f}))
+               candidate-recs)
+         max-bm25f (reduce max 0.0 (map :bm25f scored-prelim))
          max-fts (reduce max 0.0
                          (filter #(Double/isFinite (double %))
                                  (vals fulltext-scores)))]
-     (->> candidate-recs
-          (map (fn [symbol]
+     (->> scored-prelim
+          (map (fn [{:keys [symbol bm25f]}]
                  (let [id (:id symbol)
                        exact? (or (contains? exact-ids id)
                                   (lexical/exact-identifier-match? term symbol))
@@ -190,21 +195,24 @@
                                            (lexical/normalize-identifier (:qualified-name symbol))
                                            norm-needle)))
                        tier (cond exact? 0 lit? 1 norm-sub? 2 :else 3)
-                       wcov (if lit?
-                              (lexical/weighted-coverage
-                               terms weights (reduce set/union #{} (vals (get stem-map id))))
-                              (lexical/field-weighted-coverage terms weights (get stem-map id)))
+                       norm-bm25f (if (pos? max-bm25f)
+                                    (/ (double bm25f) (double max-bm25f))
+                                    0.0)
                        shape-bonus (lexical/intent-shape-bonus term symbol)
                        raw-fts (get fulltext-scores id 0.0)
                        norm-fts (if (and (pos? max-fts)
                                          (Double/isFinite (double raw-fts)))
                                   (/ (double raw-fts) max-fts)
                                   0.0)
+                       lit-spec (if lit?
+                                  (* 0.25 (lexical/literal-specificity lit-count symbol))
+                                  0.0)
                        lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
+                                    lit-spec
                                     (if (and lit? (lexical/verbatim-literal-match? term symbol))
                                       0.08
                                       0.0))
-                       blended (+ (* 0.65 wcov) (* 0.35 norm-fts) lit-bonus shape-bonus)
+                       blended (+ (* 0.85 norm-bm25f) (* 0.15 norm-fts) lit-bonus shape-bonus)
                        score (if (or exact? lit?)
                                blended
                                (->> blended

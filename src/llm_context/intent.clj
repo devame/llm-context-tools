@@ -2,7 +2,8 @@
   "Repository-neutral natural-language query planning, structural
   qualification, and bounded traversal-root selection."
   (:require [clojure.set :as set]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [llm-context.lexical :as lexical]))
 
 (def seed-modes #{:auto :single :multi})
 
@@ -42,8 +43,9 @@
 
 (defn terms [value]
   (->> (split-identifiers value)
-       (mapcat (juxt identity singular))
+       (mapcat (juxt identity singular lexical/stem))
        (remove stop-terms)
+       (remove lexical/stop-word?)
        set))
 
 (defn analyze
@@ -201,7 +203,7 @@
   (str/join
    " "
    (concat
-    (keep candidate [:name :qualified-name :file :signature :doc :literals])
+    (keep candidate [:name :qualified-name :file :signature :doc :literals :body-terms])
     (mapcat (fn [{:keys [name kind completeness members]}]
               (concat [name (some-> kind clojure.core/name)
                        (some-> completeness clojure.core/name)]

@@ -1,5 +1,6 @@
 (ns llm-context.lexical-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [llm-context.lexical :as lexical]))
 
 (deftest stem-strips-common-suffixes-conservatively
@@ -17,8 +18,10 @@
     (is (= ["where" "is" "it"] (lexical/query-terms "where is it")))))
 
 (deftest fulltext-query-adds-only-missing-stems
-  (is (= "where are statements dispatched statement dispatch"
+  (is (= "statements dispatched statement dispatch"
          (lexical/fulltext-query "where are statements dispatched")))
+  (is (= "WASM worker native server evaluation evaluat"
+         (lexical/fulltext-query "production between the WASM worker and the native server for evaluation")))
   (is (= "dispatch-eval-statement"
          (lexical/fulltext-query "dispatch-eval-statement")))
   (is (= "dispatch_eval_statement dispatch-eval-statement"
@@ -112,3 +115,39 @@
            (lexical/literal-specificity 1 many-lits)))
     (is (= 0.0 (lexical/literal-specificity 0 five-lits)))
     (is (= 0.0 (lexical/literal-specificity 1 {:name "no-literals"})))))
+
+(deftest corpus-stats-idf-bm25f-and-bigram-proximity
+  (let [s1 {:id "s:1" :name "evaluate-request" :qualified-name "app.eval/evaluate-request"
+            :file "src/app/eval.cljs" :doc "Route evaluation request."
+            :body-terms "standalone wasm worker ensure ready api evaluate"}
+        s2 {:id "s:2" :name "handle-generic" :qualified-name "app.misc/handle-generic"
+            :file "src/app/misc.cljs"
+            :doc (str "Choose generic handler " (str/join " " (repeat 15 "extra")))}
+        bg (map (fn [i]
+                  {:id (str "s:bg-" i) :name (str "choose-" i)
+                   :qualified-name (str "app.ui/choose-" i)
+                   :file "src/app/ui.cljs" :doc "Choose generic UI output option."})
+                (range 20))
+        corpus (into [s1 s2] bg)
+        stats (lexical/build-corpus-stats corpus)
+        ;; Verify incremental merge equals fresh rebuild
+        ov-new (assoc s2 :doc "Updated standalone wasm router.")
+        merged (lexical/merge-corpus-stats
+                stats
+                (lexical/build-corpus-stats [s2])
+                (lexical/build-corpus-stats [ov-new]))
+        fresh (lexical/build-corpus-stats (into [s1 ov-new] bg))
+        terms (lexical/query-terms "choose standalone wasm evaluation")
+        weights (lexical/corpus-idf stats terms)
+        bm-s1 (lexical/bm25f-score terms stats weights (lexical/symbol-field-tokens s1))
+        bm-s2 (lexical/bm25f-score terms stats weights (lexical/symbol-field-tokens s2))
+        bigram-hit {:name "a" :qualified-name "x/a" :doc "WASM worker evaluator"}
+        bigram-miss {:name "a" :qualified-name "x/a" :doc "worker handles generic foo bar WASM evaluator"}
+        bterms (lexical/query-terms "WASM worker")
+        bweights (lexical/corpus-idf stats bterms)]
+    (is (= (:doc-count fresh) (:doc-count merged)))
+    (is (= (:df fresh) (:df merged)))
+    (is (> (get weights "wasm") (get weights "choos")))
+    (is (> bm-s1 bm-s2))
+    (is (> (lexical/bigram-bonus bterms bweights (lexical/symbol-field-tokens bigram-hit))
+           (lexical/bigram-bonus bterms bweights (lexical/symbol-field-tokens bigram-miss))))))

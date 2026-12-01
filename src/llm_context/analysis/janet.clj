@@ -303,7 +303,8 @@
                   (-> (text source-bytes arg-node) (str/replace #"\s+" " ") str/trim not-empty))]
         {:signature sig
          :doc doc
-         :literals (literals/join-distinctive-literals raw-lits)})
+         :literals (literals/join-distinctive-literals raw-lits)
+         :body-terms (literals/extract-body-terms (text source-bytes node) doc)})
       (let [meta-nodes (butlast children)
             doc (or (some #(docstring-node-text source-bytes %) meta-nodes)
                     pre-doc)
@@ -313,7 +314,8 @@
                              (walk-literal-nodes val-node)))]
         {:signature nil
          :doc doc
-         :literals (literals/join-distinctive-literals raw-lits)}))))
+         :literals (literals/join-distinctive-literals raw-lits)
+         :body-terms (literals/extract-body-terms (text source-bytes node) doc)}))))
 
 (defn- definition-symbol
   ([file module source-bytes node name-node]
@@ -323,7 +325,7 @@
          name (literal source-bytes name-node)
          kind (symbol-kind form)
          qname (str module "/" name)
-         {:keys [signature doc literals]}
+         {:keys [signature doc literals body-terms]}
          (definition-metadata source-bytes node kind pre-doc)]
      (merge
       (cond-> {:entity/type :entity.type/symbol
@@ -340,7 +342,8 @@
                :symbol/macro? (= :symbol.kind/macro kind)}
         signature (assoc :symbol/arglists signature :symbol/signature signature)
         doc (assoc :symbol/doc doc)
-        literals (assoc :symbol/literals literals))
+        literals (assoc :symbol/literals literals)
+        body-terms (assoc :symbol/body-terms body-terms))
       (range-data node)))))
 
 (defn- exact-edge [kind from to target evidence node]

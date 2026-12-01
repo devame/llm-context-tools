@@ -17,6 +17,17 @@
     "already" "current" "against" "before" "after" "without" "through"
     "between" "within" "across" "using" "used" "given"})
 
+(defn stop-word?
+  "True for English stop words stripped during query parsing and indexing."
+  [w]
+  (contains? stop-words (str/lower-case (or w ""))))
+
+(defn meta-query-term?
+  "True for meta-query descriptive noise words down-weighted or stripped when
+  specific domain terms are present."
+  [w]
+  (contains? meta-query-terms (str/lower-case (or w ""))))
+
 (def ^:private code-stem-overrides
   {"parse" "pars" "parses" "pars" "parsed" "pars" "parsing" "pars"
    "parser" "pars" "parsers" "pars"
@@ -133,28 +144,51 @@
 (defn fulltext-query
   "Normalize whitespace-delimited query tokens so Datalevin FTS matches
   underscore identifiers against hyphenated definitions and inflected terms in
-  multi-word queries, without splitting standalone hyphenated identifiers into
-  loose OR tokens."
+  multi-word queries (stripping stop words and meta-query noise when specific
+  terms exist), without splitting standalone hyphenated identifiers."
   [term]
   (let [raw (or term "")
         ws-tokens (->> (str/split (str/trim raw) #"\s+")
                        (remove str/blank?))
         single-id? (and (= 1 (count ws-tokens))
-                        (not (re-find #"[^a-zA-Z0-9_./:-]" (first ws-tokens))))
-        underscore-hyphens (keep (fn [tok]
-                                   (when (str/includes? tok "_")
-                                     (str/replace tok "_" "-")))
-                                 ws-tokens)
-        extra (if single-id?
-                underscore-hyphens
-                (let [present (set (words raw))]
-                  (concat underscore-hyphens
-                          (remove present (query-terms raw)))))
-        present-raw (set ws-tokens)
-        extra (->> extra (remove present-raw) distinct)]
-    (if (seq extra)
-      (str raw " " (str/join " " extra))
-      raw)))
+                        (not (re-find #"[^a-zA-Z0-9_./:?!-]" (first ws-tokens))))]
+    (if single-id?
+      (let [tok (first ws-tokens)
+            hy (when (str/includes? tok "_")
+                 (str/replace tok "_" "-"))]
+        (if (and hy (not= hy tok))
+          (str raw " " hy)
+          raw))
+      (let [clean-word (fn [tok]
+                         (str/lower-case
+                          (str/replace tok #"^[^a-zA-Z0-9_]+|[^a-zA-Z0-9_]+$" "")))
+            non-stop (vec (remove #(stop-word? (clean-word %)) ws-tokens))
+            has-non-meta? (boolean
+                           (some (fn [tok]
+                                   (some #(and (not (stop-word? %))
+                                               (not (meta-query-term? %)))
+                                         (words tok)))
+                                 non-stop))
+            kept-ws (vec (if has-non-meta?
+                           (remove #(meta-query-term? (clean-word %)) non-stop)
+                           non-stop))
+            surviving (if (seq kept-ws) kept-ws ws-tokens)
+            underscore-hyphens (keep (fn [tok]
+                                       (when (str/includes? tok "_")
+                                         (str/replace tok "_" "-")))
+                                     surviving)
+            surviving-words (mapcat words surviving)
+            content-stems (->> surviving-words
+                               (remove stop-word?)
+                               (#(if has-non-meta? (remove meta-query-term? %) %))
+                               (map stem)
+                               (remove str/blank?)
+                               distinct)
+            present-lower (into #{} (map str/lower-case) surviving)
+            extra (->> (concat underscore-hyphens content-stems)
+                       (remove #(contains? present-lower (str/lower-case %)))
+                       distinct)]
+        (str/join " " (concat surviving extra))))))
 
 (defn literal-tokens
   "Distinct indexed body string literals recorded on `symbol`."
@@ -247,7 +281,7 @@
 
 (defn symbol-stems
   "Set of stemmed content words from a symbol's name, qualified name,
-  signature, doc, and indexed literals."
+  signature, doc, indexed literals, and body terms."
   [symbol]
   (into #{}
         (map stem)
@@ -255,7 +289,8 @@
                        (:qualified-name symbol)
                        (:signature symbol)
                        (:doc symbol)
-                       (:literals symbol)])))
+                       (:literals symbol)
+                       (:body-terms symbol)])))
 
 (defn- text-stems [text]
   (if (str/blank? text)
@@ -271,14 +306,276 @@
    [:lits 0.45]])
 
 (defn symbol-field-stems
-  "Map field keywords (:name :qname :doc :file :sig :lits) to stem sets."
+  "Map field keywords (:name :qname :doc :file :sig :lits :body) to stem sets."
   [symbol]
   {:name (text-stems (:name symbol))
    :qname (text-stems (:qualified-name symbol))
    :doc (text-stems (:doc symbol))
    :file (text-stems (:file symbol))
    :sig (text-stems (:signature symbol))
-   :lits (text-stems (:literals symbol))})
+   :lits (text-stems (:literals symbol))
+   :body (text-stems (:body-terms symbol))})
+
+(def bm25f-field-specs
+  [[:name 4.0 0.50]
+   [:qname 2.5 0.50]
+   [:doc 2.0 0.75]
+   [:lits 1.8 0.75]
+   [:file 1.5 0.50]
+   [:sig 1.2 0.50]
+   [:body 1.2 0.75]])
+
+(def bm25f-k1 1.2)
+
+(defn- symbol-file-str [symbol]
+  (let [file-v (or (:file symbol) (:symbol/file symbol))]
+    (cond
+      (map? file-v) (:file/path file-v)
+      (and (string? file-v) (str/starts-with? file-v "file:")) (subs file-v 5)
+      :else file-v)))
+
+(defn- tokenize-field [text strip-stops?]
+  (if (str/blank? text)
+    []
+    (->> (words text)
+         (#(if strip-stops? (remove stop-word? %) %))
+         (map stem)
+         (remove str/blank?)
+         vec)))
+
+(defn symbol-field-tokens
+  "Map field keywords (:name :qname :doc :file :sig :lits :body) to ordered
+  vectors of stemmed tokens preserving multiplicity and token adjacency."
+  [symbol]
+  {:name (tokenize-field (or (:name symbol) (:symbol/name symbol)) false)
+   :qname (tokenize-field (or (:qualified-name symbol) (:symbol/qualified-name symbol)) false)
+   :doc (tokenize-field (or (:doc symbol) (:symbol/doc symbol)) true)
+   :file (tokenize-field (symbol-file-str symbol) true)
+   :sig (tokenize-field (or (:signature symbol) (:symbol/signature symbol)) false)
+   :lits (tokenize-field (or (:literals symbol) (:symbol/literals symbol)) false)
+   :body (tokenize-field (or (:body-terms symbol) (:symbol/body-terms symbol)) true)})
+
+(defn- compute-avgdl [len-sums non-empty]
+  (into {}
+        (map (fn [[fk _ _]]
+               (let [s (long (get len-sums fk 0))
+                     c (long (get non-empty fk 0))]
+                 [fk (if (pos? c) (max 1.0 (/ (double s) (double c))) 1.0)])))
+        bm25f-field-specs))
+
+(defn build-corpus-stats
+  "Build exact corpus-wide document frequencies and per-field non-empty average
+  token lengths in a single pass over `symbols`."
+  [symbols]
+  (let [syms (vec symbols)
+        n (long (count syms))
+        df (java.util.HashMap.)
+        field-keys (mapv first bm25f-field-specs)
+        nf (count field-keys)
+        sums (long-array nf)
+        non-empty (long-array nf)]
+    (doseq [s syms
+            :let [ft (or (:field-tokens s) (symbol-field-tokens s))
+                  seen (java.util.HashSet.)]]
+      (dotimes [i nf]
+        (let [toks (get ft (nth field-keys i))
+              len (count toks)]
+          (when (pos? len)
+            (aset sums i (+ (aget sums i) (long len)))
+            (aset non-empty i (inc (aget non-empty i)))
+            (doseq [t toks]
+              (.add seen t)))))
+      (let [it (.iterator seen)]
+        (while (.hasNext it)
+          (let [t (.next it)]
+            (.put df t (inc (long (.getOrDefault df t 0))))))))
+    (let [len-sums (into {} (map-indexed (fn [i fk] [fk (aget sums i)]) field-keys))
+          non-empty-map (into {} (map-indexed (fn [i fk] [fk (aget non-empty i)]) field-keys))
+          df-map (into {} df)]
+      {:doc-count n
+       :df df-map
+       :field-len-sums len-sums
+       :field-non-empty non-empty-map
+       :avgdl (compute-avgdl len-sums non-empty-map)})))
+
+(defn merge-corpus-stats
+  "Combine `base-stats - removed-stats + added-stats` cleanly for incremental
+  workspace overlays without scanning untouched base symbols."
+  [base-stats removed-stats added-stats]
+  (let [doc-count (long (max 0 (+ (long (:doc-count base-stats 0))
+                                  (- (long (:doc-count removed-stats 0)))
+                                  (long (:doc-count added-stats 0)))))
+        df-acc (transient (or (:df base-stats) {}))
+        df-sub (reduce (fn [m [t c]]
+                         (let [nxt (- (long (get m t 0)) (long c))]
+                           (if (pos? nxt)
+                             (assoc! m t nxt)
+                             (dissoc! m t))))
+                       df-acc
+                       (:df removed-stats))
+        df-merged (persistent!
+                   (reduce (fn [m [t c]]
+                             (if (pos? (long c))
+                               (assoc! m t (+ (long (get m t 0)) (long c)))
+                               m))
+                           df-sub
+                           (:df added-stats)))
+        combine-fields
+        (fn [k]
+          (into {}
+                (map (fn [[fk _ _]]
+                       [fk (long (max 0 (+ (long (get-in base-stats [k fk] 0))
+                                           (- (long (get-in removed-stats [k fk] 0)))
+                                           (long (get-in added-stats [k fk] 0)))))]))
+                bm25f-field-specs))
+        len-sums (combine-fields :field-len-sums)
+        non-empty (combine-fields :field-non-empty)]
+    {:doc-count doc-count
+     :df df-merged
+     :field-len-sums len-sums
+     :field-non-empty non-empty
+     :avgdl (compute-avgdl len-sums non-empty)}))
+
+(defn corpus-idf
+  "Smoothed corpus-wide Robertson-Sparck Jones IDF weights for `terms`, with
+  0.25x downweighting for meta-query noise when specific terms exist."
+  [corpus-stats terms]
+  (if (empty? terms)
+    {}
+    (let [n (double (max 1 (long (:doc-count corpus-stats 0))))
+          df-map (:df corpus-stats)
+          downweight-meta? (boolean (some #(not (contains? meta-query-terms %)) terms))]
+      (into {}
+            (map (fn [t]
+                   (let [df (double (long (get df-map t 0)))
+                         num (max 0.5 (+ (- n df) 0.5))
+                         den (+ df 0.5)
+                         idf (Math/log (+ 1.0 (/ num den)))
+                         adj (if (and downweight-meta? (contains? meta-query-terms t))
+                               (* 0.25 idf)
+                               idf)]
+                     [t adj])))
+            terms))))
+
+(def ^:private bigram-fields
+  [:name :qname :doc :file :body])
+
+(defn- ordered-pair-present? [tokens a b]
+  (let [n (count tokens)]
+    (loop [i 0
+           last-a -10]
+      (if (>= i n)
+        false
+        (let [tok (nth tokens i)]
+          (if (and (= tok b) (pos? (- i last-a)) (<= (- i last-a) 2))
+            true
+            (recur (inc i) (if (= tok a) i last-a))))))))
+
+(defn bigram-bonus
+  "Additive score bonus for adjacent query-term pairs matching in order within
+  a 2-token window inside identifier, path, doc, or body fields."
+  [terms idf-weights field-tokens]
+  (if (< (count terms) 2)
+    0.0
+    (let [raw-bonus
+          (reduce (fn [acc [a b]]
+                    (if (some #(ordered-pair-present? (get field-tokens %) a b)
+                              bigram-fields)
+                      (+ acc (* 0.25 (* 0.5 (+ (double (get idf-weights a 1.0))
+                                               (double (get idf-weights b 1.0))))))
+                      acc))
+                  0.0
+                  (partition 2 1 terms))
+          cap (* 0.5 (reduce + 0.0 (map #(double (get idf-weights % 1.0)) terms)))]
+      (min cap raw-bonus))))
+
+(defn bm25f-score
+  "Robertson-Zaragoza BM25F score with per-field weights and length
+  normalization, TF saturation (k1 = 1.2), corpus IDF, and bigram bonus."
+  [terms corpus-stats idf-weights field-tokens]
+  (if (empty? terms)
+    0.0
+    (let [avgdl (:avgdl corpus-stats)
+          active-fields
+          (keep (fn [[fk weight b]]
+                  (let [toks (get field-tokens fk)]
+                    (when (seq toks)
+                      (let [len (double (count toks))
+                            avg (double (max 1.0 (double (get avgdl fk 1.0))))
+                            norm (+ (- 1.0 (double b)) (* (double b) (/ len avg)))]
+                        {:weight (double weight)
+                         :norm norm
+                         :freqs (frequencies toks)
+                         :toks toks}))))
+                bm25f-field-specs)]
+      (if-not (seq active-fields)
+        0.0
+        (let [term-sum
+              (reduce (fn [acc t]
+                        (let [long-t? (>= (count t) 5)
+                              pseudo-tf
+                              (reduce (fn [ptf {:keys [weight norm freqs toks]}]
+                                        (let [exact-tf (long (get freqs t 0))
+                                              tf (cond
+                                                   (pos? exact-tf) (double exact-tf)
+                                                   (and long-t? (some #(str/starts-with? % t) toks)) 0.4
+                                                   :else 0.0)]
+                                          (if (pos? tf)
+                                            (+ ptf (/ (* weight tf) norm))
+                                            ptf)))
+                                      0.0
+                                      active-fields)]
+                          (if (pos? pseudo-tf)
+                            (let [idf (double (get idf-weights t 1.0))
+                                  sat (/ (* pseudo-tf (+ bm25f-k1 1.0))
+                                         (+ pseudo-tf bm25f-k1))]
+                              (+ acc (* idf sat)))
+                            acc)))
+                      0.0
+                      terms)]
+          (+ term-sum (bigram-bonus terms idf-weights field-tokens)))))))
+
+(def ^:private coverage-field-weights
+  [[:name 1.0]
+   [:qname 0.80]
+   [:doc 0.75]
+   [:file 0.60]
+   [:body 0.55]
+   [:sig 0.50]
+   [:lits 0.45]])
+
+(defn corpus-idf-coverage
+  "Corpus-IDF-weighted fraction of query `terms` matched across symbol fields
+  (including :body), preferring exact stem matches over long prefix hits."
+  [terms idf-weights field-tokens]
+  (if (empty? terms)
+    0.0
+    (let [field-sets (into {}
+                           (map (fn [[fk _]]
+                                  [fk (set (get field-tokens fk))]))
+                           coverage-field-weights)]
+      (loop [remaining terms
+             matched 0.0
+             total 0.0]
+        (if-not (seq remaining)
+          (if (pos? total) (/ matched total) 0.0)
+          (let [t (first remaining)
+                w (double (get idf-weights t 1.0))
+                long-t? (>= (count t) 5)
+                best-field (reduce
+                            (fn [best [fk fw]]
+                              (let [fset (get field-sets fk)
+                                    fw (double fw)]
+                                (cond
+                                  (<= fw best) best
+                                  (contains? fset t) fw
+                                  (and long-t? (some #(str/starts-with? % t) fset)) (* 0.8 fw)
+                                  :else best)))
+                            0.0
+                            coverage-field-weights)]
+            (recur (rest remaining)
+                   (+ matched (* w best-field))
+                   (+ total w))))))))
 
 (defn term-idf-weights
   "Smoothed IDF weights for `terms` computed across `symbols` (or precomputed

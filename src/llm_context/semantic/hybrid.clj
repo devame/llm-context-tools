@@ -189,83 +189,128 @@
           sem-values (keep :sem-raw entries)
           sem-min (if (seq sem-values) (reduce min sem-values) 0.0)
           sem-max (if (seq sem-values) (reduce max sem-values) 0.0)
-          field-stem-map (when score-aware?
-                           (into {}
-                                 (map (fn [{:keys [k enriched]}]
-                                        [k (lexical/symbol-field-stems enriched)]))
-                                 entries))
+          field-token-map (when score-aware?
+                            (into {}
+                                  (map (fn [{:keys [k enriched]}]
+                                         [k (lexical/symbol-field-tokens enriched)]))
+                                  entries))
+          corpus-stats (when score-aware?
+                         (or (:corpus-stats opts)
+                             (lexical/build-corpus-stats (map :enriched entries))))
           weights (when score-aware?
-                    (lexical/term-idf-weights terms (vals field-stem-map)))]
-      (->> entries
-           (mapv
-            (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
-              (let [exact? (boolean (some #(lexical/exact-identifier-match? term %)
-                                          syms-for-k))
-                    lit-count (long (reduce max 0
-                                            (map #(lexical/exact-literal-match-count term %)
-                                                 syms-for-k)))
-                    lit? (pos? lit-count)
-                    tier (cond exact? 0 lit? 1 :else 2)
-                    verbatim-lit? (and lit?
-                                       (boolean (some #(lexical/verbatim-literal-match? term %)
-                                                      syms-for-k)))
-                    verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
-                    lit-spec-bonus (if lit?
-                                     (* 0.25 (lexical/literal-specificity lit-count enriched))
-                                     0.0)
-                    lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
-                                 verbatim-lit-bonus
-                                 lit-spec-bonus)
-                    lit-lex-priority? (and lit? single-token-query?
-                                           (seq lex-keys) (seq sem-keys))
-                    lex-weight (if lit-lex-priority? 1.8 1.0)
-                    sem-weight (if lit-lex-priority? 0.25 semantic-weight)
-                    lex-rrf (* lex-weight (get lex-scores k 0.0))
-                    sem-rrf (* sem-weight (get sem-scores k 0.0))
-                    base-rrf (+ lex-rrf sem-rrf lit-bonus)
-                    raw-score (if (and score-aware? (not exact?) (not lit?))
-                                (let [field-cov (lexical/field-weighted-coverage
-                                                 terms weights (get field-stem-map k))
-                                      lex-factor (if prose-query?
-                                                   (min 1.0 (+ 0.25 (* 1.5 field-cov)))
-                                                   1.0)
-                                      norm-sem (cond
-                                                 (nil? sem-raw) 0.0
-                                                 (> sem-max sem-min) (/ (- sem-raw sem-min) (- sem-max sem-min))
-                                                 (pos? sem-max) (/ sem-raw sem-max)
-                                                 :else 0.0)
-                                      sem-scale (if prose-query? 0.040 0.025)
-                                      shape-bonus (lexical/intent-shape-bonus term enriched)
-                                      prod-callers (if caller-counts
-                                                     (long (reduce max 0 (map #(long (get caller-counts % 0)) ids-for-k)))
-                                                     0)
-                                      priv-mult (if (and caller-counts (:private? enriched)) 0.98 1.0)
-                                      centrality-mult (if caller-counts
-                                                        (+ 1.0 (* 0.03 (min 2.5 (Math/log1p (double prod-callers)))))
-                                                        1.0)]
-                                  (* priv-mult
-                                     centrality-mult
-                                     (+ (* lex-factor lex-rrf)
-                                        sem-rrf
-                                        lit-bonus
-                                        (* sem-scale norm-sem)
-                                        (* 0.025 field-cov)
-                                        (* 0.15 shape-bonus))))
-                                base-rrf)
-                   score (if (or exact? lit?)
-                           (double raw-score)
-                           (->> raw-score
-                                (container-damping term false enriched)
-                                (alias-damping false enriched)))]
-               (cond-> (assoc enriched
-                              :matched-by (matched-sources k lex-set sem-set)
-                              :score score
-                              ::tier tier)
-                 (> (count platforms) 1) (assoc :platforms platforms)))))
-          (sort-by (juxt ::tier
-                         (comp - :score)
-                         :qualified-name))
-          (mapv #(dissoc % ::tier))))))
+                    (lexical/corpus-idf corpus-stats terms))
+          bm25f-map (when score-aware?
+                      (into {}
+                            (map (fn [{:keys [k]}]
+                                   [k (lexical/bm25f-score
+                                       terms corpus-stats weights (get field-token-map k))]))
+                            entries))
+          max-bm25f (if (seq bm25f-map)
+                      (double (reduce max 0.0 (vals bm25f-map)))
+                      0.0)
+          scored
+          (->> entries
+               (mapv
+                (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
+                  (let [exact? (boolean (some #(lexical/exact-identifier-match? term %)
+                                              syms-for-k))
+                        lit-count (long (reduce max 0
+                                                (map #(lexical/exact-literal-match-count term %)
+                                                     syms-for-k)))
+                        lit? (pos? lit-count)
+                        tier (cond exact? 0 lit? 1 :else 2)
+                        verbatim-lit? (and lit?
+                                           (boolean (some #(lexical/verbatim-literal-match? term %)
+                                                          syms-for-k)))
+                        verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
+                        lit-spec-bonus (if lit?
+                                         (* 0.25 (lexical/literal-specificity lit-count enriched))
+                                         0.0)
+                        lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
+                                     verbatim-lit-bonus
+                                     lit-spec-bonus)
+                        lit-lex-priority? (and lit? single-token-query?
+                                               (seq lex-keys) (seq sem-keys))
+                        lex-weight (if lit-lex-priority? 1.8 1.0)
+                        sem-weight (if lit-lex-priority? 0.25 semantic-weight)
+                        lex-rrf (* lex-weight (get lex-scores k 0.0))
+                        sem-rrf (* sem-weight (get sem-scores k 0.0))
+                        base-rrf (+ lex-rrf sem-rrf lit-bonus)
+                        raw-score (if (and score-aware? (not exact?) (not lit?))
+                                    (let [ft (get field-token-map k)
+                                          field-cov (lexical/corpus-idf-coverage terms weights ft)
+                                          bm25f (double (get bm25f-map k 0.0))
+                                          norm-bm25f (if (pos? max-bm25f)
+                                                       (/ bm25f max-bm25f)
+                                                       0.0)
+                                          lex-factor (if prose-query?
+                                                       (min 1.0 (+ 0.25 (* 1.5 field-cov)))
+                                                       1.0)
+                                          norm-sem (cond
+                                                     (nil? sem-raw) 0.0
+                                                     (> sem-max sem-min) (/ (- sem-raw sem-min) (- sem-max sem-min))
+                                                     (pos? sem-max) (/ sem-raw sem-max)
+                                                     :else 0.0)
+                                          sem-scale (if prose-query? 0.040 0.025)
+                                          shape-bonus (lexical/intent-shape-bonus term enriched)
+                                          prod-callers (if caller-counts
+                                                         (long (reduce max 0 (map #(long (get caller-counts % 0)) ids-for-k)))
+                                                         0)
+                                          priv-mult (if (and caller-counts (:private? enriched)) 0.98 1.0)
+                                          centrality-mult (if caller-counts
+                                                            (+ 1.0 (* 0.03 (min 2.5 (Math/log1p (double prod-callers)))))
+                                                            1.0)]
+                                      (* priv-mult
+                                         centrality-mult
+                                         (+ (* lex-factor lex-rrf)
+                                            sem-rrf
+                                            lit-bonus
+                                            (* sem-scale norm-sem)
+                                            (* 0.035 norm-bm25f)
+                                            (* 0.020 field-cov)
+                                            (* 0.15 shape-bonus))))
+                                    base-rrf)
+                        score (if (or exact? lit?)
+                                (double raw-score)
+                                (->> raw-score
+                                     (container-damping term false enriched)
+                                     (alias-damping false enriched)))]
+                    (cond-> (assoc enriched
+                                   :matched-by (matched-sources k lex-set sem-set)
+                                   :score score
+                                   ::tier tier)
+                      (> (count platforms) 1) (assoc :platforms platforms)))))
+               (sort-by (juxt ::tier
+                              (comp - :score)
+                              :qualified-name)))
+          diversified (if (and score-aware? prose-query?)
+                        (->> (loop [rem scored
+                                    counts {}
+                                    out (transient [])]
+                               (if-not (seq rem)
+                                 (persistent! out)
+                                 (let [item (first rem)
+                                       f (:file item)
+                                       tier (::tier item)]
+                                   (if (or (not= 2 tier) (str/blank? f))
+                                     (recur (next rem) counts (conj! out item))
+                                     (let [seen-n (long (get counts f 0))
+                                           mult (cond
+                                                  (< seen-n 2) 1.0
+                                                  (= seen-n 2) 0.94
+                                                  (= seen-n 3) 0.88
+                                                  :else 0.82)
+                                           adj (if (= 1.0 mult)
+                                                 item
+                                                 (update item :score #(* mult (double %))))]
+                                       (recur (next rem)
+                                              (assoc counts f (inc seen-n))
+                                              (conj! out adj)))))))
+                             (sort-by (juxt ::tier
+                                            (comp - :score)
+                                            :qualified-name)))
+                        scored)]
+      (mapv #(dissoc % ::tier) diversified))))
 
 (defn fts-results
   "Annotate bounded Datalevin results for the FTS-only ablation."
@@ -373,10 +418,13 @@
                               semantic-candidates)
         caller-counts (when (= :hybrid retrieval-mode-value)
                         (graph-read/production-caller-counts db candidate-ids))
+        corpus-stats (when (= :hybrid retrieval-mode-value)
+                       (graph-read/base-corpus-stats graph))
         results (fuse-ranked-ids symbols term lexical-ids semantic-ids
                                  (when (= :hybrid retrieval-mode-value)
                                    {:semantic-score-by-id sem-score-by-id
-                                    :caller-counts caller-counts}))
+                                    :caller-counts caller-counts
+                                    :corpus-stats corpus-stats}))
         raw-count (count raw-semantic-candidates)
         accepted-count (count semantic-candidates)
         status (if (and (= :ok (:status semantic-attempt))

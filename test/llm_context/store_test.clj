@@ -94,7 +94,7 @@
   (let [project (temp-project)
         file (file-entity "src/legacy.clj" "legacy")
         symbol (assoc (symbol-entity file "sample/legacy-loader" 1)
-                      :symbol/doc "Hydrate historical project state")
+                      :symbol/doc "Evaluate historical project state")
         legacy-schema (dissoc schema/datalevin-schema :symbol/search-grams)
         path (.normalize (.resolve (:root project) ".llm-context/db"))]
     (Files/createDirectories path
@@ -118,7 +118,17 @@
                  [[?symbol ?attribute ?value]]]
                 [?symbol :symbol/qualified-name ?qualified]]
               [])))
-      (is (= 2
+      (is (= #{["sample/legacy-loader"]}
+             (store/query
+              graph
+              '[:find ?qualified
+                :where
+                [(fulltext $ "evaluat"
+                           {:domains ["symbols"]})
+                 [[?symbol ?attribute ?value]]]
+                [?symbol :symbol/qualified-name ?qualified]]
+              [])))
+      (is (= schema/search-schema-version
              (store/query
               graph
               '[:find ?version .

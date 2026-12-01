@@ -16,7 +16,7 @@
             [llm-context.store :as store])
   (:import [java.nio.file Files LinkOption Path]))
 
-(def overlay-version 2)
+(def overlay-version 3)
 
 (defn- read-workspace-input [^Path root relative-path]
   (let [full (.normalize (.resolve root ^String relative-path))
@@ -261,6 +261,7 @@
       (:symbol/signature entity) (assoc :signature (:symbol/signature entity))
       (:symbol/doc entity) (assoc :doc (:symbol/doc entity))
       (:symbol/literals entity) (assoc :literals (:symbol/literals entity))
+      (:symbol/body-terms entity) (assoc :body-terms (:symbol/body-terms entity))
       (true? (:symbol/private? entity)) (assoc :private? true))))
 
 (defn- topic->record [entity]
@@ -370,8 +371,37 @@
                                 :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
                                 :stems (lexical/symbol-stems rec)
                                 :field-stems (lexical/symbol-field-stems rec)
+                                :field-tokens (lexical/symbol-field-tokens rec)
                                 :grams (or (:symbol/search-grams sym) #{})}))))
                    raw-symbols))
+           :overlay-lexical-stats
+           (delay (lexical/build-corpus-stats sym-records))
+           :tombstoned-lexical-stats
+           (delay
+             (if (and base-db (seq tombstone-file-ids))
+               (lexical/build-corpus-stats
+                (mapv (fn [[id name qname path sig doc lits body]]
+                        (cond-> {:id id :name name :qualified-name qname :file path}
+                          (seq sig) (assoc :signature sig)
+                          (seq doc) (assoc :doc doc)
+                          (seq lits) (assoc :literals lits)
+                          (seq body) (assoc :body-terms body)))
+                      (d/q '[:find ?id ?name ?qname ?path ?sig ?doc ?lits ?body
+                             :in $ [?fid ...]
+                             :where
+                             [?f :file/id ?fid]
+                             [?s :symbol/file ?f]
+                             [?s :symbol/id ?id]
+                             [?s :symbol/name ?name]
+                             [?s :symbol/qualified-name ?qname]
+                             [?f :file/path ?path]
+                             [(get-else $ ?s :symbol/signature "") ?sig]
+                             [(get-else $ ?s :symbol/doc "") ?doc]
+                             [(get-else $ ?s :symbol/literals "") ?lits]
+                             [(get-else $ ?s :symbol/body-terms "") ?body]]
+                           base-db (vec tombstone-file-ids))))
+               (lexical/build-corpus-stats [])))
+           :merged-corpus-stats-cache (atom nil)
            :embeddings-cache (atom nil)
            :semantic-delta-cache (atom nil)
            :semantic-warmed-key (atom nil)

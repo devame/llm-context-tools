@@ -819,10 +819,12 @@
                                                                       (int (:source/start-byte entity))
                                                                       (int (- (:source/end-byte entity)
                                                                               (:source/start-byte entity)))
-                                                                      java.nio.charset.StandardCharsets/UTF_8)]
-                                                    (if-let [lits (literals/extract-literals body (:symbol/doc entity))]
-                                                      (assoc entity :symbol/literals lits)
-                                                      entity))
+                                                                      java.nio.charset.StandardCharsets/UTF_8)
+                                                        lits (literals/extract-literals body (:symbol/doc entity))
+                                                        body-terms (literals/extract-body-terms body (:symbol/doc entity))]
+                                                    (cond-> entity
+                                                      lits (assoc :symbol/literals lits)
+                                                      body-terms (assoc :symbol/body-terms body-terms)))
                                                   entity)))
                                             (concat entities framework-facts external-effects))]
                          (if (and (not malformed?)
@@ -866,6 +868,7 @@
                                                      (:symbol/signature s)
                                                      (:symbol/doc s)
                                                      (:symbol/literals s)
+                                                     (:symbol/body-terms s)
                                                      (get outgoing-key-by-sym sid)
                                                      (get effect-key-by-sym sid)])))
                                       vals

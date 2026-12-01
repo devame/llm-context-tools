@@ -309,17 +309,19 @@
       entities))))
 
 (defn- backfill-symbol-search-index!
-  "Populate derived full-text and character-gram attributes for older
-  databases. Missing-attribute detection makes interrupted batches resumable;
-  a version marker keeps normal database opens constant-time."
+  "Populate derived full-text (including index-time stems and file paths) and
+  character-gram attributes for older databases. Missing-attribute detection
+  makes interrupted batches resumable; a version marker keeps normal database
+  opens constant-time."
   [connection]
   (let [db (d/db connection)
         current-version
         (d/q '[:find ?version .
                :where [?meta :llm-context/meta-key "search-index"]
                       [?meta :llm-context/search-schema-version ?version]]
-             db)]
-    (when (or (nil? current-version) (< (long current-version) 2))
+             db)
+        target-version schema/search-schema-version]
+    (when (or (nil? current-version) (< (long current-version) target-version))
       (let [symbols (d/q '[:find ?symbol ?name ?qualified
                            :where [?symbol :symbol/name ?name]
                                   [?symbol :symbol/qualified-name ?qualified]]
@@ -330,22 +332,36 @@
             grams-indexed (set (d/q '[:find [?symbol ...]
                                       :where [?symbol :symbol/search-grams _]]
                                     db))
+            paths (into {} (d/q '[:find ?symbol ?path
+                                  :where [?symbol :symbol/file ?file]
+                                         [?file :file/path ?path]]
+                                db))
             signatures (into {} (d/q '[:find ?symbol ?signature
                                         :where [?symbol :symbol/signature ?signature]]
                                       db))
             docs (into {} (d/q '[:find ?symbol ?doc
                                   :where [?symbol :symbol/doc ?doc]]
                                 db))
+            literals (into {} (d/q '[:find ?symbol ?lits
+                                     :where [?symbol :symbol/literals ?lits]]
+                                   db))
+            body-terms (into {} (d/q '[:find ?symbol ?body
+                                       :where [?symbol :symbol/body-terms ?body]]
+                                     db))
+            upgrade-text? (or (nil? current-version) (< (long current-version) 3))
             missing
             (keep
              (fn [[symbol name qualified]]
                (let [source {:symbol/name name
                              :symbol/qualified-name qualified
+                             :symbol/file (get paths symbol)
                              :symbol/signature (get signatures symbol)
-                             :symbol/doc (get docs symbol)}
+                             :symbol/doc (get docs symbol)
+                             :symbol/literals (get literals symbol)
+                             :symbol/body-terms (get body-terms symbol)}
                      entity
                      (cond-> {:db/id symbol}
-                       (not (contains? text-indexed symbol))
+                       (or upgrade-text? (not (contains? text-indexed symbol)))
                        (assoc :symbol/search-text
                               (schema/symbol-search-text source))
                        (not (contains? grams-indexed symbol))
@@ -357,7 +373,7 @@
           (d/transact! connection (vec batch)))
         (d/transact! connection
                      [{:llm-context/meta-key "search-index"
-                       :llm-context/search-schema-version 2}])))))
+                       :llm-context/search-schema-version target-version}])))))
 
 (def graph-metadata-key "analysis-format")
 (def ^:private graph-update-analyzer-name "update-in-progress")
@@ -866,21 +882,22 @@
   GraphStore
   (database [_] (d/db connection))
 
-  (transact! [_ entities]
+  (transact! [this entities]
     (doseq [entity entities]
       (schema/validate-entity! entity))
     (validate-identities! entities)
     (validate-relationships! (d/db connection) entities false)
     (when (seq entities)
-      (d/transact! connection (entities->tx (d/db connection) entities #{}))))
+      (d/transact! connection (entities->tx (d/db connection) entities #{}))
+      (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-all! [this entities]
     (replace-all! this entities {}))
 
-  (replace-all! [_ entities {:keys [batch-size max-transaction-weight
-                                    before-transaction on-progress]
-                             :or {batch-size 100
-                                  max-transaction-weight 4000}}]
+  (replace-all! [this entities {:keys [batch-size max-transaction-weight
+                                       before-transaction on-progress]
+                                :or {batch-size 100
+                                     max-transaction-weight 4000}}]
     (when-not (pos-int? batch-size)
       (throw (ex-info "Full replacement batch size must be positive"
                       {:batch-size batch-size})))
@@ -909,9 +926,10 @@
                             eid))
                         existing-identity-index)]
         (transact-stale-cleanup-batches! connection stale batch-size
-                                         before-transaction on-progress))))
+                                         before-transaction on-progress))
+      (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
-  (replace-file! [_ file entities]
+  (replace-file! [this file entities]
     (schema/validate-entity! file)
     (doseq [entity entities]
       (schema/validate-entity! entity))
@@ -930,9 +948,10 @@
           _ (validate-identities! all-entities)
           _ (validate-relationships! db all-entities false old-symbol-ids)
           tx (file-replacement-tx db file entities)]
-      (d/transact! connection tx)))
+      (d/transact! connection tx)
+      (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
-  (replace-file-and-mark! [_ file entities dirty-markers]
+  (replace-file-and-mark! [this file entities dirty-markers]
     (schema/validate-entity! file)
     (doseq [entity entities]
       (schema/validate-entity! entity))
@@ -953,18 +972,20 @@
           graph-tx (file-replacement-tx db file entities)
           markers (dirty-marker-tx db dirty-markers)]
       (d/transact! connection
-                   (vec (concat graph-tx markers)))))
+                   (vec (concat graph-tx markers)))
+      (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
-  (delete-file! [_ file-id]
+  (delete-file! [this file-id]
     (let [db (d/db connection)
           owned (retract-owned-tx db file-id)
           file (file-eid db file-id)
           tx (cond-> owned
                file (conj [:db/retractEntity file]))]
       (when (seq tx)
-        (d/transact! connection tx))))
+        (d/transact! connection tx)
+        (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
 
-  (delete-file-and-mark! [_ file-id dirty-markers]
+  (delete-file-and-mark! [this file-id dirty-markers]
     (let [db (d/db connection)
           owned (retract-owned-tx db file-id)
           file (file-eid db file-id)
@@ -973,7 +994,8 @@
           marker-tx (dirty-marker-tx db dirty-markers)
           tx (vec (concat graph-tx marker-tx))]
       (when (seq tx)
-        (d/transact! connection tx))))
+        (d/transact! connection tx)
+        (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
 
   (prune-orphan-topics! [_]
     (let [db (d/db connection)
@@ -1160,7 +1182,8 @@
     (let [connection (d/get-conn (str path) schema/datalevin-schema)]
       (try
         (backfill-symbol-search-index! connection)
-        (->DatalevinStore connection path)
+        (assoc (->DatalevinStore connection path)
+               :corpus-stats-cache (atom nil))
         (catch Throwable error
           (d/close connection)
           (throw error))))))

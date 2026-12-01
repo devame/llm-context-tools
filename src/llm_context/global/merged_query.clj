@@ -42,102 +42,130 @@
          (when (or (pos? covered) sub?)
            (+ (if sub? 2.0 0.0) covered)))))))
 
+(defn merged-corpus-stats
+  "Return corpus-wide IDF and field avgdl statistics combining `base-graph` and
+  `overlay` (`base - tombstoned + overlay`), cached per base-stats identity."
+  [base-graph overlay]
+  (let [base-stats (graph-read/base-corpus-stats base-graph)]
+    (if-not overlay
+      base-stats
+      (let [cache (:merged-corpus-stats-cache overlay)
+            cached (when cache @cache)]
+        (if (and cached (identical? base-stats (:base cached)))
+          (:stats cached)
+          (let [merged (lexical/merge-corpus-stats
+                        base-stats
+                        (force (:tombstoned-lexical-stats overlay))
+                        (force (:overlay-lexical-stats overlay)))]
+            (when cache
+              (reset! cache {:base base-stats :stats merged}))
+            merged))))))
+
 (defn- overlay-symbols
   "Lexical symbol search over overlay symbols (exact, literals, normalized
-  substring, and IDF-weighted FTS-style tokens)."
-  [overlay term limit]
-  (let [norm-needle (lexical/normalize-identifier term)
-        trimmed (str/trim (or term ""))
-        single-token? (and (not (str/blank? trimmed))
-                           (not (re-find #"\s" trimmed)))
-        tokens (tokenize-terms term)
-        variants (lexical/identifier-variants term)
-        variant-gram-sets (keep (fn [v]
-                                  (let [gs (schema/symbol-search-grams
-                                            {:symbol/name v :symbol/qualified-name v})]
-                                    (when (>= (count gs) 3) gs)))
-                                variants)
-        entries (if-let [cached (:lexical-entries overlay)]
-                  (force cached)
-                  (keep (fn [sym]
-                          (when-let [rec (get (:symbols-by-id overlay) (:symbol/id sym))]
-                            (let [search-text (:symbol/search-text sym)]
-                              {:rec rec
-                               :search-text search-text
-                               :norm-name (lexical/normalize-identifier (:name rec))
-                               :norm-qname (lexical/normalize-identifier (:qualified-name rec))
-                               :norm-search-text (lexical/normalize-identifier search-text)
-                               :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
-                               :stems (lexical/symbol-stems rec)
-                               :field-stems (lexical/symbol-field-stems rec)
-                               :grams (or (:symbol/search-grams sym) #{})})))
-                        (:raw-symbols overlay)))
-        matched
-        (->> entries
-             (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems stems field-stems grams]}]
-                     (let [exact? (or (= term (:id rec))
-                                      (= term (:name rec))
-                                      (= term (:qualified-name rec))
-                                      (lexical/exact-identifier-match? term rec))
-                           lit-count (lexical/exact-literal-match-count term rec)
-                           lit? (pos? lit-count)
-                           sub? (and (seq norm-needle)
-                                     (or (str/includes? norm-name norm-needle)
-                                         (str/includes? norm-qname norm-needle)))
-                           text-sub? (and (seq norm-needle)
-                                          (str/includes? norm-search-text norm-needle))
-                           stem-hit? (boolean
-                                      (some (fn [t]
-                                              (some #(str/starts-with? % t) search-stems))
-                                            tokens))
-                           token-hit? (or text-sub? stem-hit?)
-                           gram-hit? (some #(set/subset? % grams) variant-gram-sets)]
-                       (when (or exact? lit? token-hit? sub? gram-hit?)
-                         {:rec rec
-                          :stems stems
-                          :field-stems (or field-stems (lexical/symbol-field-stems rec))
-                          :text-sub? text-sub?
-                          :exact? exact?
-                          :lit? lit?
-                          :lit-count lit-count
-                          :sub? sub?}))))
-             vec)
-        stem-map (into {}
-                       (map (fn [{:keys [rec field-stems]}] [(:id rec) field-stems]))
-                       matched)
-        weights (lexical/term-idf-weights tokens (vals stem-map))]
-    (->> matched
-         (map (fn [{:keys [rec stems field-stems text-sub? exact? lit? lit-count sub?]}]
-                (let [covered (if lit?
-                                (lexical/weighted-coverage tokens weights stems)
-                                (lexical/field-weighted-coverage tokens weights field-stems))
-                      shape-bonus (lexical/intent-shape-bonus term rec)
-                      lit-bonus (+ (* 0.05 (min 3 (max 0 (dec (or lit-count 0)))))
-                                   (if (and lit? (lexical/verbatim-literal-match? term rec))
-                                     0.08
-                                     0.0))
-                      base-score (+ (cond
-                                      (or (pos? covered) text-sub?)
-                                      (+ (if text-sub? 2.0 0.0) covered)
-                                      sub? 1.0
-                                      :else 0.5)
-                                    lit-bonus
-                                    shape-bonus)
-                      tier (cond exact? 0
-                                 lit? 1
-                                 (and single-token? sub?) 2
-                                 :else 3)
-                      score (if (or exact? lit?)
-                              base-score
-                              (->> base-score
-                                   (hybrid/container-damping term false rec)
-                                   (hybrid/alias-damping false rec)))]
-                  (assoc rec ::tier tier ::score score))))
-         (sort-by (juxt ::tier (comp - ::score) :qualified-name))
-         (mapv #(dissoc % ::tier ::score))
-         hybrid/collapse-platforms
-         (take limit)
-         vec)))
+  substring, and corpus-IDF BM25F scoring)."
+  ([overlay term limit]
+   (overlay-symbols overlay term limit nil))
+  ([overlay term limit corpus-stats]
+   (let [norm-needle (lexical/normalize-identifier term)
+         trimmed (str/trim (or term ""))
+         single-token? (and (not (str/blank? trimmed))
+                            (not (re-find #"\s" trimmed)))
+         tokens (tokenize-terms term)
+         variants (lexical/identifier-variants term)
+         variant-gram-sets (keep (fn [v]
+                                   (let [gs (schema/symbol-search-grams
+                                             {:symbol/name v :symbol/qualified-name v})]
+                                     (when (>= (count gs) 3) gs)))
+                                 variants)
+         entries (if-let [cached (:lexical-entries overlay)]
+                   (force cached)
+                   (keep (fn [sym]
+                           (when-let [rec (get (:symbols-by-id overlay) (:symbol/id sym))]
+                             (let [search-text (:symbol/search-text sym)]
+                               {:rec rec
+                                :search-text search-text
+                                :norm-name (lexical/normalize-identifier (:name rec))
+                                :norm-qname (lexical/normalize-identifier (:qualified-name rec))
+                                :norm-search-text (lexical/normalize-identifier search-text)
+                                :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
+                                :stems (lexical/symbol-stems rec)
+                                :field-stems (lexical/symbol-field-stems rec)
+                                :field-tokens (lexical/symbol-field-tokens rec)
+                                :grams (or (:symbol/search-grams sym) #{})})))
+                         (:raw-symbols overlay)))
+         effective-stats (or corpus-stats
+                             (force (:overlay-lexical-stats overlay))
+                             (lexical/build-corpus-stats (map :rec entries)))
+         weights (lexical/corpus-idf effective-stats tokens)
+         matched
+         (->> entries
+              (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems field-tokens grams]}]
+                      (let [exact? (or (= term (:id rec))
+                                       (= term (:name rec))
+                                       (= term (:qualified-name rec))
+                                       (lexical/exact-identifier-match? term rec))
+                            lit-count (lexical/exact-literal-match-count term rec)
+                            lit? (pos? lit-count)
+                            sub? (and (seq norm-needle)
+                                      (or (str/includes? norm-name norm-needle)
+                                          (str/includes? norm-qname norm-needle)))
+                            text-sub? (and (seq norm-needle)
+                                           (str/includes? norm-search-text norm-needle))
+                            stem-hit? (boolean
+                                       (some (fn [t]
+                                               (some #(str/starts-with? % t) search-stems))
+                                             tokens))
+                            token-hit? (or text-sub? stem-hit?)
+                            gram-hit? (some #(set/subset? % grams) variant-gram-sets)]
+                        (when (or exact? lit? token-hit? sub? gram-hit?)
+                          (let [ft (or field-tokens (lexical/symbol-field-tokens rec))
+                                bm25f (lexical/bm25f-score tokens effective-stats weights ft)]
+                            {:rec rec
+                             :bm25f bm25f
+                             :text-sub? text-sub?
+                             :exact? exact?
+                             :lit? lit?
+                             :lit-count lit-count
+                             :sub? sub?})))))
+              vec)
+         max-bm25f (reduce max 0.0 (map :bm25f matched))]
+     (->> matched
+          (map (fn [{:keys [rec bm25f text-sub? exact? lit? lit-count sub?]}]
+                 (let [norm-bm25f (if (pos? max-bm25f)
+                                    (/ (double bm25f) (double max-bm25f))
+                                    0.0)
+                       shape-bonus (lexical/intent-shape-bonus term rec)
+                       lit-spec (if lit?
+                                  (* 0.25 (lexical/literal-specificity lit-count rec))
+                                  0.0)
+                       lit-bonus (+ (* 0.05 (min 3 (max 0 (dec (or lit-count 0)))))
+                                    lit-spec
+                                    (if (and lit? (lexical/verbatim-literal-match? term rec))
+                                      0.08
+                                      0.0))
+                       base-score (+ (cond
+                                       (pos? bm25f) (+ (if text-sub? 0.25 0.0) norm-bm25f)
+                                       text-sub? 1.0
+                                       sub? 0.5
+                                       :else 0.1)
+                                     lit-bonus
+                                     shape-bonus)
+                       tier (cond exact? 0
+                                  lit? 1
+                                  (and single-token? sub?) 2
+                                  :else 3)
+                       score (if (or exact? lit?)
+                               base-score
+                               (->> base-score
+                                    (hybrid/container-damping term false rec)
+                                    (hybrid/alias-damping false rec)))]
+                   (assoc rec ::tier tier ::score score))))
+          (sort-by (juxt ::tier (comp - ::score) :qualified-name))
+          (mapv #(dissoc % ::tier ::score))
+          hybrid/collapse-platforms
+          (take limit)
+          vec))))
 
 (defn- overlay-aggregate-symbols [overlay term limit]
   (let [needle (str/lower-case term)
@@ -163,10 +191,11 @@
      (let [limit (long (or limit 128))
            tombstone-files (:tombstone-file-ids overlay)
            ov-ids (set (keys (:symbols-by-id overlay)))
-           base-hits (->> (query/symbols base-graph term (min 160 (+ limit 40)))
+           corpus-stats (merged-corpus-stats base-graph overlay)
+           base-hits (->> (query/symbols base-graph term (min 240 (* 2 limit)))
                           (remove #(or (contains? tombstone-files (:file-id %))
                                        (contains? ov-ids (:id %)))))
-           ov-hits (overlay-symbols overlay term (* 2 limit))
+           ov-hits (overlay-symbols overlay term (* 2 limit) corpus-stats)
            norm-needle (lexical/normalize-identifier term)
            trimmed (str/trim (or term ""))
            single-token? (and (not (str/blank? trimmed))
@@ -174,12 +203,16 @@
            terms (lexical/query-terms term)
            ranked (fn [hits] (map-indexed (fn [i h] (assoc h ::rank i)) hits))
            combined (vec (concat (ranked ov-hits) (ranked base-hits)))
-           stem-map (into {}
-                          (map (fn [h] [(:id h) (lexical/symbol-field-stems h)]))
-                          combined)
-           weights (lexical/term-idf-weights terms (vals stem-map))]
-       (->> combined
-            (map (fn [h]
+           weights (lexical/corpus-idf corpus-stats terms)
+           scored-prelim
+           (mapv (fn [h]
+                   (let [ft (lexical/symbol-field-tokens h)
+                         bm25f (lexical/bm25f-score terms corpus-stats weights ft)]
+                     {:h h :bm25f bm25f}))
+                 combined)
+           max-bm25f (reduce max 0.0 (map :bm25f scored-prelim))]
+       (->> scored-prelim
+            (map (fn [{:keys [h bm25f]}]
                    (let [exact? (lexical/exact-identifier-match? term h)
                          lit-count (lexical/exact-literal-match-count term h)
                          lit? (pos? lit-count)
@@ -193,16 +226,22 @@
                                     lit? 1
                                     (and single-token? sub?) 2
                                     :else 3)
-                         wcov (if lit?
-                                (lexical/weighted-coverage
-                                 terms weights (reduce set/union #{} (vals (get stem-map (:id h)))))
-                                (lexical/field-weighted-coverage terms weights (get stem-map (:id h))))
+                         norm-bm25f (if (pos? max-bm25f)
+                                      (/ (double bm25f) (double max-bm25f))
+                                      0.0)
                          shape-bonus (lexical/intent-shape-bonus term h)
+                         lit-spec (if lit?
+                                    (* 0.25 (lexical/literal-specificity lit-count h))
+                                    0.0)
                          lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
+                                      lit-spec
                                       (if (and lit? (lexical/verbatim-literal-match? term h))
                                         0.08
                                         0.0))
-                         blended (+ wcov (* 0.15 (/ 1.0 (inc (double (::rank h))))) lit-bonus shape-bonus)
+                         blended (+ (* 0.85 norm-bm25f)
+                                    (* 0.15 (/ 1.0 (inc (double (::rank h)))))
+                                    lit-bonus
+                                    shape-bonus)
                          score (if (or exact? lit?)
                                  blended
                                  (->> blended
@@ -673,10 +712,13 @@
                 all-syms (graph-read/symbols-by-ids db all-ids)
                 caller-counts (when (= :hybrid mode)
                                 (graph-read/production-caller-counts db all-ids))
+                corpus-stats (when (= :hybrid mode)
+                               (merged-corpus-stats base-graph overlay))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)
                                                   {:semantic-score-by-id sem-score-by-id
-                                                   :caller-counts caller-counts}))
+                                                   :caller-counts caller-counts
+                                                   :corpus-stats corpus-stats}))
                 raw-count (+ (count raw-base) (count ov-cands))
                 accepted-count (count all-semantic)
                 rejected-count (max 0 (- (count raw-base) (count fresh-base)))

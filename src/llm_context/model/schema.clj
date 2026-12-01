@@ -1,8 +1,10 @@
 (ns llm-context.model.schema
   (:require [clojure.spec.alpha :as s]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [llm-context.lexical :as lexical]))
 
 (def graph-format-version 4)
+(def search-schema-version 3)
 
 (def entity-types #{:entity.type/file :entity.type/symbol :entity.type/edge
                     :entity.type/reference :entity.type/topic
@@ -71,6 +73,7 @@
 (s/def :symbol/signature string?)
 (s/def :symbol/doc string?)
 (s/def :symbol/literals (s/and string? seq))
+(s/def :symbol/body-terms (s/and string? seq))
 (s/def :symbol/search-text (s/and string? seq))
 
 (s/def :edge/id (s/and string? #(str/starts-with? % "edge:")))
@@ -206,6 +209,7 @@
                        :symbol/role :symbol/indexable?]
                  :opt [:symbol/signature :symbol/doc
                        :symbol/literals
+                       :symbol/body-terms
                        :symbol/search-text
                        :symbol/private? :symbol/macro? :symbol/arglists
                        :symbol/protocol-name
@@ -301,19 +305,39 @@
       str/lower-case
       str/trim))
 
+(defn- symbol-file-text [symbol]
+  (let [f (:symbol/file symbol)]
+    (cond
+      (map? f) (:file/path f)
+      (and (string? f) (str/starts-with? f "file:")) (subs f 5)
+      (string? f) f
+      :else (:file symbol))))
+
 (defn symbol-search-text
   "Build the deterministic full-text document stored for a symbol. Preserve
-  source spellings while also splitting camelCase, kebab-case, namespaces,
-  and punctuation so natural-language queries can match identifiers."
+  source spellings while splitting camelCase/kebab-case/namespaces and appending
+  distinct index-time stems for index/query stemming parity."
   [symbol]
-  (->> ((juxt :symbol/name :symbol/qualified-name :symbol/signature :symbol/doc
-              :symbol/literals)
-        symbol)
-       (filter #(and (string? %) (seq %)))
-       (mapcat (fn [value] [value (normalized-identifier value)]))
-       (remove str/blank?)
-       distinct
-       (str/join "\n")))
+  (let [file-path (symbol-file-text symbol)
+        raw-values (->> (concat
+                         ((juxt :symbol/name :symbol/qualified-name :symbol/signature
+                                :symbol/doc :symbol/literals :symbol/body-terms)
+                          symbol)
+                         [file-path])
+                        (filter #(and (string? %) (seq %))))
+        expanded (mapcat (fn [value] [value (normalized-identifier value)]) raw-values)
+        stems (->> raw-values
+                   (mapcat lexical/words)
+                   (remove lexical/stop-word?)
+                   (map lexical/stem)
+                   (remove str/blank?)
+                   distinct
+                   (str/join " "))]
+    (->> (cond-> (vec expanded)
+           (seq stems) (conj stems))
+         (remove str/blank?)
+         distinct
+         (str/join "\n"))))
 
 (defn symbol-search-grams
   "Return deterministic one-, two-, and three-character grams for bounded
@@ -471,6 +495,7 @@
    :symbol/signature {:db/valueType :db.type/string}
    :symbol/doc {:db/valueType :db.type/string}
    :symbol/literals {:db/valueType :db.type/string}
+   :symbol/body-terms {:db/valueType :db.type/string}
    :symbol/search-text {:db/valueType :db.type/string
                         :db/fulltext true
                         :db.fulltext/domains ["symbols"]}

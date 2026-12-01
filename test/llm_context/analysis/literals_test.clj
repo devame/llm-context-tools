@@ -62,6 +62,7 @@
         (is (= "[opts]" (:symbol/signature s)))
         (is (= "[opts]" (:symbol/arglists s)))
         (is (= "DATE_COMMAND_RULES" (:symbol/literals s)))
+        (is (str/includes? (or (:symbol/body-terms s) "") "rules"))
         (is (str/includes? search-text "DATE_COMMAND_RULES"))
         (is (str/includes? search-text "Normalize CL evaluation options"))))
     (testing "pre-param Janet docstring and signature"
@@ -111,6 +112,7 @@
              source
              [])]
     (is (= "DATE_COMMAND_RULES" (:symbol/literals fn-entity)))
+    (is (str/includes? (or (:symbol/body-terms fn-entity) "") "command"))
     (is (str/includes? (schema/symbol-search-text fn-entity) "DATE_COMMAND_RULES"))
     (is (str/includes? (get-in doc [:chunks 0 :text]) "Literals: DATE_COMMAND_RULES"))))
 
@@ -175,3 +177,28 @@
       (is (contains? toks ":date-command-rules"))
       (is (not (contains? toks ":ok")))
       (is (not (contains? toks ":id"))))))
+
+(deftest extract-body-terms-captures-callees-comments-and-respects-bounds
+  (let [filler (str/join " " (map #(format "domain-token-%02d" %) (range 80)))
+        src (str "(defn evaluate-request [input final-vars]\n"
+                 "  \"Skip DOC_UNIQUE_WORD from body extraction.\"\n"
+                 "  ; Route between standalone WASM worker and native HTTP server\n"
+                 "  (let [unused #\"REGEX_SKIP_WORD\" ch \\\" ]\n"
+                 "    (when (standalone-wasm? input)\n"
+                 "      (repeat-tag repeat-tag repeat-tag repeat-tag repeat-tag)\n"
+                 "      (worker/evaluate input final-vars)\n"
+                 "      (api/evaluate input " filler "))))")
+        extracted (literals/extract-body-terms
+                   src "Skip DOC_UNIQUE_WORD from body extraction.")
+        toks (str/split (or extracted "") #" ")
+        freqs (frequencies toks)]
+    (is (string? extracted))
+    (is (<= (count toks) 64))
+    (is (<= (get freqs "repeat" 0) 3))
+    (is (not (some #{"DOC" "UNIQUE" "doc" "unique" "REGEX" "regex"
+                     "defn" "let" "when" "with" "and"} toks)))
+    (is (some #{"standalone"} toks))
+    (is (some #{"wasm"} toks))
+    (is (< (.indexOf toks "standalone") (.indexOf toks "wasm")))
+    (is (some #{"native"} toks))
+    (is (some #{"worker"} toks))))
