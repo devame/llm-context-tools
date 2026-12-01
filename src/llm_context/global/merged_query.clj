@@ -767,11 +767,12 @@
                                                              (take 25 semantic-ids))))))
                 pref-resolved (:resolved (source-role/resolve-preference source-preference term))
                 minimum-margin (get-in config [:context :query-router :minimum-margin])
-                confident-advisory (intent/confident-advisory-shape
-                                    intent-advisory minimum-margin)
+                router-margin (if intent-rerank?
+                                minimum-margin
+                                (max 0.05 (double (or minimum-margin 0.02))))
                 router-strategy (when (or (= :auto (:requested-seed-mode plan))
                                           (and (= :hybrid mode) (query/prose-search-query? term)))
-                                  confident-advisory)
+                                  (intent/confident-advisory-shape intent-advisory router-margin))
                 aggregate-symbol-ids (when (and (= :hybrid mode) (= :set router-strategy))
                                        (set (keys (graph-read/aggregates-for-symbols db all-ids))))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids

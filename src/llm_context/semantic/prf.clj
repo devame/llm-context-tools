@@ -73,7 +73,7 @@
    (extract-feedback-terms entries query-terms corpus-stats field-token-map {}))
   ([entries query-terms corpus-stats field-token-map
     {:keys [production-only? source-role-overrides top-docs expansion-terms]
-     :or {top-docs 5 expansion-terms 5}}]
+     :or {top-docs 3 expansion-terms 4}}]
    (let [qset (set query-terms)
          pool (eligible-feedback-pool entries production-only? source-role-overrides)]
      (if (or (< (count pool) 3) (empty? qset))
@@ -132,7 +132,7 @@
   ([entries query-terms corpus-stats field-token-map]
    (feedback-scores entries query-terms corpus-stats field-token-map {}))
   ([entries query-terms corpus-stats field-token-map
-    {:keys [top-docs] :or {top-docs 5} :as opts}]
+    {:keys [top-docs] :or {top-docs 3} :as opts}]
    (let [term-weights (extract-feedback-terms
                        entries query-terms corpus-stats field-token-map opts)]
      (if (empty? term-weights)
