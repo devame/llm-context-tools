@@ -197,6 +197,52 @@
                             rows (concat ov-rows (get base-incoming sid))]
                         [sid (semantic-document/production-caller-qnames rows)])))
                all-indexable-sids)
+         raw-syms-by-id (or (:raw-symbols-by-id overlay)
+                            (into {} (map (juxt :symbol/id identity)) (:raw-symbols overlay)))
+         outgoing-callee-ids (->> (:edges overlay)
+                                  (filter #(contains? call-edge-kinds (:edge/kind %)))
+                                  (map :edge/to)
+                                  (filter #(and (string? %)
+                                                (not (contains? raw-syms-by-id %))
+                                                (not (contains? tombstone-syms %))
+                                                (not (str/starts-with? % "topic:"))))
+                                  distinct)
+         base-callees (if (and base-db (seq outgoing-callee-ids))
+                        (into {}
+                              (map (fn [[id qname doc sig]]
+                                     [id {:qualified-name qname :doc doc :signature sig}]))
+                              (d/q '[:find ?id ?qname ?doc ?sig
+                                     :in $ [?id ...]
+                                     :where
+                                     [?s :symbol/id ?id]
+                                     [?s :symbol/qualified-name ?qname]
+                                     [(get-else $ ?s :symbol/doc "") ?doc]
+                                     [(get-else $ ?s :symbol/signature "") ?sig]]
+                                   base-db (vec (distinct outgoing-callee-ids))))
+                        {})
+         callee-summaries-by-sym
+         (into {}
+               (map (fn [sid]
+                      (let [edges (get-in overlay [:edges-by-from sid])
+                            summaries (->> edges
+                                           (filter #(contains? call-edge-kinds (:edge/kind %)))
+                                           (keep (fn [e]
+                                                   (let [tid (:edge/to e)]
+                                                     (when (and (string? tid)
+                                                                (not= sid tid))
+                                                       (or (when-let [rs (get raw-syms-by-id tid)]
+                                                             {:qualified-name (:symbol/qualified-name rs)
+                                                              :doc (:symbol/doc rs)
+                                                              :signature (:symbol/signature rs)})
+                                                           (when-not (contains? tombstone-syms tid)
+                                                             (get base-callees tid)))))))
+                                           (keep semantic-document/format-callee-summary)
+                                           distinct
+                                           sort
+                                           (take 6)
+                                           vec)]
+                        [sid summaries])))
+               all-indexable-sids)
          effects-by-sym
          (into {}
                (map (fn [[sid effs]]
@@ -229,14 +275,15 @@
                             (get-in overlay [:aggregates-by-owner sid] [])
                             {:module-doc module-doc
                              :called-by (get called-by-map sid)
-                             :effects (get effects-by-sym sid)}))
+                             :effects (get effects-by-sym sid)
+                             :callee-summaries (get callee-summaries-by-sym sid)}))
                          (catch Throwable _ nil)))
                      syms)))))
        (vals (:files-by-path overlay)))))))
 
 (defn- embedding-cache-key [lateon chunk]
   [(:model-revision lateon)
-   (long (or (:document-version lateon) 4))
+   (long (or (:document-version lateon) semantic-document/current-document-version))
    (:document-hash chunk)
    (:chunk-index chunk)])
 
@@ -247,7 +294,7 @@
   [base-graph overlay settings]
   (let [lateon (get-in settings [:semantic :lateon-code])
         rev (:model-revision lateon)
-        ver (long (or (:document-version lateon) 4))
+        ver (long (or (:document-version lateon) semantic-document/current-document-version))
         base-wm-key (when base-graph
                       (let [wm (semantic-state/watermark base-graph reconcile/provider)]
                         [(:semantic.watermark/state wm)
@@ -310,7 +357,7 @@
   (let [cache-atom (:embeddings-cache overlay)
         in-mem (when cache-atom @cache-atom)
         rev (:model-revision lateon)
-        ver (long (or (:document-version lateon) 4))]
+        ver (long (or (:document-version lateon) semantic-document/current-document-version))]
     (if (and in-mem
              (= rev (:model-revision in-mem))
              (= ver (long (or (:document-version in-mem) -1))))
@@ -337,7 +384,7 @@
 
 (defn- save-cached-embeddings! [overlay lateon chunks-map]
   (let [rev (:model-revision lateon)
-        ver (long (or (:document-version lateon) 4))]
+        ver (long (or (:document-version lateon) semantic-document/current-document-version))]
     (when-let [cache-atom (:embeddings-cache overlay)]
       (reset! cache-atom
               {:model-revision rev :document-version ver :chunks chunks-map}))
@@ -387,7 +434,7 @@
       (let [{initial-ready :ready initial-missing :missing}
             (resolve-delta-embeddings pool overlay lateon delta-chunks)
             rev (:model-revision lateon)
-            ver (long (or (:document-version lateon) 4))]
+            ver (long (or (:document-version lateon) semantic-document/current-document-version))]
         (when (seq initial-missing)
           (loop [rem (partition-all delta-encode-batch-size initial-missing)
                  acc initial-ready
@@ -439,7 +486,7 @@
   [(:workspace-root overlay)
    (:fingerprint overlay)
    (:model-revision lateon)
-   (long (or (:document-version lateon) 4))])
+   (long (or (:document-version lateon) semantic-document/current-document-version))])
 
 (defn maybe-warm-async!
   "Proactively schedule single-flight background encoding for missing overlay delta chunks."
@@ -447,7 +494,7 @@
   (when (and pool overlay (seq (:raw-symbols overlay)) (reconcile/enabled? settings))
     (let [lateon (get-in settings [:semantic :lateon-code])
           warm-key [(:model-revision lateon)
-                    (long (or (:document-version lateon) 4))]
+                    (long (or (:document-version lateon) semantic-document/current-document-version))]
           warmed-atom (:semantic-warmed-key overlay)]
       (when-not (and warmed-atom (= @warmed-atom warm-key))
         (let [delta (semantic-delta base-graph overlay settings)
@@ -543,7 +590,7 @@
                      (maybe-warm-async! pool base-graph overlay settings)
                      (when-let [warmed-atom (:semantic-warmed-key overlay)]
                        (reset! warmed-atom [(:model-revision lateon)
-                                            (long (or (:document-version lateon) 4))])))
+                                            (long (or (:document-version lateon) semantic-document/current-document-version))])))
                  freshness (if (empty? final-missing) :complete :syncing)]
              (if (empty? final-ready)
                {:candidates []

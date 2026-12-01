@@ -784,7 +784,7 @@
        graph {:analyzer-name "fixture"
               :analyzer-version "1"
               :janet-catalog-version "1"
-              :semantic-document-version 4
+              :semantic-document-version 5
               :semantic-index-name "fixture-v1"})
       (d/transact! (:connection graph)
                    [{:semantic.dirty/id "dirty:copy"

@@ -190,11 +190,11 @@
       (check! (= 4 (:llm-context/graph-format (store/graph-metadata graph)))
               "Packaged graph metadata is not format 4"
               {:mode label :metadata (store/graph-metadata graph)})
-      (check! (= 4 (:llm-context/semantic-document-version
+      (check! (= 5 (:llm-context/semantic-document-version
                     (store/graph-metadata graph)))
               "Packaged graph metadata has the wrong semantic document version"
               {:mode label :metadata (store/graph-metadata graph)})
-      (check! (= "llm-context-v4"
+      (check! (= "llm-context-v5"
                  (:llm-context/semantic-index-name
                   (store/graph-metadata graph)))
               "Packaged graph metadata has the wrong semantic index name"

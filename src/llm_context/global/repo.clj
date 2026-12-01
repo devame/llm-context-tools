@@ -167,7 +167,7 @@
 (defn base-config
   "Build a config pointing store, staging, and semantic index to global paths."
   [data-dir repo-id base-sha settings]
-  (let [doc-ver (get-in settings [:semantic :lateon-code :document-version] 4)]
+  (let [doc-ver (get-in settings [:semantic :lateon-code :document-version] 5)]
     (-> settings
         (assoc-in [:store :path] (str (paths/base-db-dir data-dir repo-id base-sha)))
         (assoc-in [:analysis :staging-directory]
@@ -283,12 +283,12 @@
   [^Path data-dir repo-id base-sha ws-proj local-settings settings local-graph]
   (let [data-dir (.normalize (.toAbsolutePath data-dir))
         target-db (paths/base-db-dir data-dir repo-id base-sha)
-        doc-ver (get-in settings [:semantic :lateon-code :document-version] 4)
+        doc-ver (get-in settings [:semantic :lateon-code :document-version] 5)
         base-index-name (paths/base-index-name repo-id base-sha doc-ver)
         source-meta (store/graph-metadata local-graph)
         local-index-name (or (:llm-context/semantic-index-name source-meta)
                              (get-in local-settings [:semantic :lateon-code :index-name]
-                                     "llm-context-v4"))
+                                     "llm-context-v5"))
         local-sem-root (resolve-configured-path
                         (:root ws-proj)
                         (get-in local-settings [:semantic :lateon-code :index-path]
@@ -435,7 +435,7 @@
                   :repo-id repo-id
                   :base-sha target-sha
                   :index-name (get-in cfg [:semantic :lateon-code :index-name])
-                  :document-version (get-in cfg [:semantic :lateon-code :document-version] 4)
+                  :document-version (get-in cfg [:semantic :lateon-code :document-version] 5)
                   :created-at (System/currentTimeMillis)})
                 (update-repo-meta! data-dir repo-id @(:repo-info repo-entry))
                 {:handle (open-base-handle! registry repo-entry target-sha workspace-root settings)
