@@ -11,11 +11,75 @@
            [java.net URI]
            [java.nio.charset StandardCharsets]
            [java.nio.file Files LinkOption Path Paths]
+           [java.nio.file.attribute BasicFileAttributes]
            [java.security MessageDigest]
-           [java.util.concurrent TimeUnit]
+           [java.util.concurrent ConcurrentHashMap TimeUnit]
            [java.util.zip ZipEntry ZipInputStream]))
 
 (def ^:private git-timeout-seconds 30)
+(def ^:private racy-mtime-window-ms 1500)
+(def ^:private empty-links (make-array LinkOption 0))
+(def ^:private ^ConcurrentHashMap git-dir-cache (ConcurrentHashMap.))
+(def ^:private ^ConcurrentHashMap repo-id-cache (ConcurrentHashMap.))
+(def ^:private ^ConcurrentHashMap ancestor-cache (ConcurrentHashMap.))
+(def ^:private ^ConcurrentHashMap best-base-cache (ConcurrentHashMap.))
+(def ^:private ^ConcurrentHashMap file-hash-cache (ConcurrentHashMap.))
+
+(def ^:private ^ThreadLocal sha256-digest-tl
+  (ThreadLocal/withInitial
+   (reify java.util.function.Supplier
+     (get [_] (MessageDigest/getInstance "SHA-256")))))
+
+(defn- bounded-put! [^ConcurrentHashMap m k v max-size]
+  (when (> (.size m) (int max-size))
+    (.clear m))
+  (.put m k v)
+  v)
+
+(defn- path-stamp [^Path path]
+  (when (and path (Files/exists path empty-links))
+    (try
+      (let [attrs (Files/readAttributes path BasicFileAttributes empty-links)
+            mtime (.lastModifiedTime attrs)]
+        {:key [(.toInstant mtime) (.size attrs)]
+         :mtime-ms (.toMillis mtime)})
+      (catch Throwable _ nil))))
+
+(defn- resolve-git-dir-info [^Path root]
+  (loop [dir root]
+    (when dir
+      (let [dot-git (.resolve dir ".git")]
+        (cond
+          (Files/isDirectory dot-git empty-links)
+          {:git-dir dot-git :common-dir dot-git}
+
+          (Files/isRegularFile dot-git empty-links)
+          (let [content (try (Files/readString dot-git) (catch Throwable _ nil))
+                [_ raw-target] (when content (re-matches #"(?s)\s*gitdir:\s*([^\r\n]+).*" content))]
+            (if-let [target (some-> raw-target str/trim not-empty)]
+              (let [p (Paths/get target (make-array String 0))
+                    git-dir (.normalize (if (.isAbsolute p) p (.resolve dir p)))
+                    commondir-file (.resolve git-dir "commondir")
+                    common-dir (if (Files/isRegularFile commondir-file empty-links)
+                                 (let [raw-cd (str/trim (Files/readString commondir-file))
+                                       cd-p (Paths/get raw-cd (make-array String 0))]
+                                   (.normalize (if (.isAbsolute cd-p) cd-p (.resolve git-dir cd-p))))
+                                 git-dir)]
+                (when (Files/isDirectory git-dir empty-links)
+                  {:git-dir git-dir :common-dir common-dir}))
+              (recur (.getParent dir))))
+
+          :else
+          (recur (.getParent dir)))))))
+
+(defn- git-dir-info [workspace-root]
+  (let [root (paths/canonical-path workspace-root)
+        key (str root)
+        cached (.get git-dir-cache key)]
+    (if (and cached (Files/isDirectory ^Path (:git-dir cached) empty-links))
+      cached
+      (when-let [resolved (resolve-git-dir-info root)]
+        (bounded-put! git-dir-cache key resolved 512)))))
 
 (defn run-git-bytes
   "Run an offline git command in workspace-root, capturing stdout bytes."
@@ -56,14 +120,53 @@
         (when (re-matches #"[0-9a-fA-F]{40,64}" sha)
           (str/lower-case sha))))))
 
+(defn read-head-sha-fast
+  "Read HEAD commit SHA directly from .git/HEAD and loose ref files when
+  possible, falling back to `git rev-parse` for packed refs."
+  [workspace-root]
+  (if-let [{:keys [^Path git-dir ^Path common-dir]} (git-dir-info workspace-root)]
+    (let [head-file (.resolve git-dir "HEAD")
+          head-txt (when (Files/isRegularFile head-file empty-links)
+                     (try (str/trim (Files/readString head-file))
+                          (catch Throwable _ nil)))]
+      (cond
+        (and head-txt (re-matches #"[0-9a-fA-F]{40,64}" head-txt))
+        (str/lower-case head-txt)
+
+        (and head-txt (str/starts-with? head-txt "ref:"))
+        (let [ref-name (str/trim (subs head-txt 4))
+              ref-file (when (seq ref-name) (.resolve common-dir ref-name))
+              ref-sha (when (and ref-file (Files/isRegularFile ref-file empty-links))
+                        (try (str/trim (Files/readString ref-file))
+                             (catch Throwable _ nil)))]
+          (if (and ref-sha (re-matches #"[0-9a-fA-F]{40,64}" ref-sha))
+            (str/lower-case ref-sha)
+            (head-sha workspace-root)))
+
+        :else (head-sha workspace-root)))
+    (head-sha workspace-root)))
+
 (defn commit-exists? [workspace-root sha]
   (when (and (string? sha) (not= "working-tree" sha))
     (:ok? (run-git workspace-root ["cat-file" "-e" (str sha "^{commit}")]))))
 
 (defn ancestor? [workspace-root ancestor descendant]
-  (and (commit-exists? workspace-root ancestor)
-       (commit-exists? workspace-root descendant)
-       (:ok? (run-git workspace-root ["merge-base" "--is-ancestor" ancestor descendant]))))
+  (when (and (string? ancestor) (not= "working-tree" ancestor)
+             (string? descendant) (not= "working-tree" descendant))
+    (if (= ancestor descendant)
+      true
+      (let [scope (or (some-> (git-dir-info workspace-root) :common-dir str)
+                      (str (paths/canonical-path workspace-root)))
+            cache-key [scope ancestor descendant]
+            cached (.get ancestor-cache cache-key)]
+        (if (some? cached)
+          cached
+          (let [ans? (boolean (:ok? (run-git workspace-root
+                                             ["merge-base" "--is-ancestor" ancestor descendant])))]
+            (when (and (re-matches #"[0-9a-fA-F]{40,64}" ancestor)
+                       (re-matches #"[0-9a-fA-F]{40,64}" descendant))
+              (bounded-put! ancestor-cache cache-key ans? 4096))
+            ans?))))))
 
 (defn- strip-trailing-git [path]
   (-> path
@@ -139,6 +242,25 @@
            sort
            first))))
 
+(defn- compute-repo-id [workspace-root]
+  (let [info (git-dir-info workspace-root)
+        inside? (or (some? info) (git-repo? workspace-root))]
+    (if-let [{:keys [name url]} (when inside? (primary-remote workspace-root))]
+      (let [normalized (normalize-remote-url url)]
+        {:repo-id (str "remote-" (subs (ids/sha256 normalized) 0 16))
+         :source :remote
+         :remote-name name
+         :remote-url url
+         :canonical-name normalized})
+      (if-let [root-sha (when inside? (first-root-commit workspace-root))]
+        {:repo-id (str "root-" root-sha)
+         :source :root-commit
+         :canonical-name root-sha}
+        (let [real (str (paths/canonical-path workspace-root))]
+          {:repo-id (str "dir-" (subs (ids/sha256 real) 0 16))
+           :source :directory
+           :canonical-name real})))))
+
 (defn resolve-repo-id
   "Resolve canonical repo-id in order: explicit override, normalized remote URL,
   root commit SHA, or canonical directory realpath."
@@ -152,23 +274,23 @@
           (throw (ex-info (str "Invalid repo-id: " override)
                           {:exit-code 2 :repo-id override})))
         {:repo-id override :source :explicit :canonical-name override})
-      (if-let [{:keys [name url]} (when (git-repo? workspace-root)
-                                    (primary-remote workspace-root))]
-        (let [normalized (normalize-remote-url url)]
-          {:repo-id (str "remote-" (subs (ids/sha256 normalized) 0 16))
-           :source :remote
-           :remote-name name
-           :remote-url url
-           :canonical-name normalized})
-        (if-let [root-sha (when (git-repo? workspace-root)
-                            (first-root-commit workspace-root))]
-          {:repo-id (str "root-" root-sha)
-           :source :root-commit
-           :canonical-name root-sha}
-          (let [real (str (paths/canonical-path workspace-root))]
-            {:repo-id (str "dir-" (subs (ids/sha256 real) 0 16))
-             :source :directory
-             :canonical-name real}))))))
+      (let [root (paths/canonical-path workspace-root)
+            root-str (str root)
+            info (git-dir-info root)
+            cfg-stamp (when info
+                        (path-stamp (.resolve ^Path (:common-dir info) "config")))
+            has-head? (boolean (when info (read-head-sha-fast root)))
+            now (System/currentTimeMillis)
+            cacheable? (and (some? info)
+                            (or (nil? cfg-stamp)
+                                (>= (- now (long (:mtime-ms cfg-stamp)))
+                                    racy-mtime-window-ms)))
+            cache-key [root-str (:key cfg-stamp) has-head?]]
+        (or (when cacheable? (.get repo-id-cache cache-key))
+            (let [resolved (compute-repo-id root)]
+              (when cacheable?
+                (bounded-put! repo-id-cache cache-key resolved 512))
+              resolved))))))
 
 (defn- resolve-commit-ref [workspace-root ref]
   (let [res (run-git workspace-root ["rev-parse" "--verify" "--quiet" (str ref "^{commit}")])]
@@ -240,10 +362,11 @@
   [workspace-root base-sha config]
   (cond
     (= "working-tree" base-sha) 0
-    (not (commit-exists? workspace-root base-sha)) Long/MAX_VALUE
+    (not (string? base-sha)) Long/MAX_VALUE
     :else
-    (let [diff-res (run-git workspace-root ["diff" "--name-only" "-z" "--no-renames" "--relative" base-sha])
-          untracked-res (run-git workspace-root ["ls-files" "--others" "--exclude-standard" "-z"])]
+    (let [untracked-future (future (run-git workspace-root ["ls-files" "--others" "--exclude-standard" "-z"]))
+          diff-res (run-git workspace-root ["diff" "--name-only" "-z" "--no-renames" "--relative" base-sha])
+          untracked-res @untracked-future]
       (if-not (and (:ok? diff-res) (:ok? untracked-res))
         Long/MAX_VALUE
         (let [paths (->> (concat (split-nul (:stdout diff-res))
@@ -268,22 +391,29 @@
   2. nearest indexed ancestor within overlay-max-files minimizing changed files
   3. nearest reachable base within overlay-max-files"
   [workspace-root indexed-shas config]
-  (let [shas (vec (distinct indexed-shas))]
-    (if-not (git-repo? workspace-root)
+  (let [shas (vec (distinct indexed-shas))
+        root (paths/canonical-path workspace-root)
+        info (git-dir-info root)]
+    (if (and (nil? info) (not (git-repo? root)))
       (when (some #{"working-tree"} shas)
         {:base-sha "working-tree" :match :exact :changed-count 0})
-      (when-let [head (head-sha workspace-root)]
-        (let [shas (remove #{"working-tree"} shas)
+      (when-let [head (read-head-sha-fast root)]
+        (let [shas (vec (remove #{"working-tree"} shas))
               max-files (get-in config [:global :overlay-max-files] 200)]
           (if (some #{head} shas)
-            {:base-sha head :match :exact
-             :changed-count (changed-file-count workspace-root head config)}
-            (or (best-base-candidate workspace-root
-                                     (filter #(ancestor? workspace-root % head) shas)
-                                     :ancestor max-files config)
-                (best-base-candidate workspace-root
-                                     (filter #(commit-exists? workspace-root %) shas)
-                                     :reachable max-files config))))))))
+            {:base-sha head :match :exact}
+            (let [cache-key [(str root) head shas max-files]]
+              (or (.get best-base-cache cache-key)
+                  (let [selected
+                        (or (best-base-candidate root
+                                                 (filter #(ancestor? root % head) shas)
+                                                 :ancestor max-files config)
+                            (best-base-candidate root
+                                                 (filter #(commit-exists? root %) shas)
+                                                 :reachable max-files config))]
+                    (when selected
+                      (bounded-put! best-base-cache cache-key selected 512))
+                    selected)))))))))
 
 (defn- parse-name-status-z [stdout]
   (let [tokens (str/split (or stdout "") #"\u0000")]
@@ -312,20 +442,29 @@
                          acc))))))))))
 
 (defn- file-sha256 [^Path path]
-  (let [digest (MessageDigest/getInstance "SHA-256")
-        bytes (Files/readAllBytes path)
-        hash (.digest digest bytes)]
-    (let [sb (StringBuilder. (* 2 (alength hash)))]
-      (dotimes [i (alength hash)]
-        (.append sb (format "%02x" (bit-and 0xff (aget hash i)))))
-      (str sb))))
+  (let [path-str (str path)
+        stamp (path-stamp path)
+        now (System/currentTimeMillis)
+        cacheable? (and stamp
+                        (>= (- now (long (:mtime-ms stamp))) racy-mtime-window-ms))
+        cached (when cacheable? (.get file-hash-cache path-str))]
+    (if (and cached (= (:key stamp) (:key cached)))
+      (:sha256 cached)
+      (let [^MessageDigest digest (.get sha256-digest-tl)
+            _ (.reset digest)
+            hash (ids/hex-string (.digest digest (Files/readAllBytes path)))]
+        (when cacheable?
+          (bounded-put! file-hash-cache path-str {:key (:key stamp) :sha256 hash} 4096))
+        hash))))
 
 (defn workspace-delta
   "Compute workspace changes relative to base-sha, filtered to supported analyzable files."
   [workspace-root base-sha config]
   (let [^Path root (paths/canonical-path workspace-root)
-        max-bytes (get-in config [:analysis :max-file-bytes] 1048576)]
-    (if (or (= "working-tree" base-sha) (not (git-repo? root)))
+        max-bytes (get-in config [:analysis :max-file-bytes] 1048576)
+        info (git-dir-info root)]
+    (if (or (= "working-tree" base-sha)
+            (and (nil? info) (not (git-repo? root))))
       {:base-sha "working-tree"
        :head-sha nil
        :added []
@@ -335,9 +474,10 @@
        :parse-paths []
        :changed-count 0
        :fingerprint (ids/sha256 "working-tree\u0000clean")}
-      (let [head (head-sha root)
+      (let [head (read-head-sha-fast root)
+            untracked-future (future (run-git root ["ls-files" "--others" "--exclude-standard" "-z"]))
             diff-res (run-git root ["diff" "--name-status" "-z" "--no-renames" "--relative" base-sha])
-            untracked-res (run-git root ["ls-files" "--others" "--exclude-standard" "-z"])
+            untracked-res @untracked-future
             _ (when-not (and (:ok? diff-res) (:ok? untracked-res))
                 (throw (ex-info (str "Failed to compute git delta against " base-sha ": "
                                      (or (:stderr diff-res) (:stderr untracked-res)))

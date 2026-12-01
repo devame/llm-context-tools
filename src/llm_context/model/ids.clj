@@ -6,7 +6,7 @@
 (def ^:private ^"[C" hex-digits
   (.toCharArray "0123456789abcdef"))
 
-(defn- hex-string [^bytes bytes]
+(defn hex-string [^bytes bytes]
   (let [result (char-array (* 2 (alength bytes)))]
     (dotimes [index (alength bytes)]
       (let [value (bit-and 0xff (aget bytes index))
@@ -15,10 +15,15 @@
         (aset-char result (inc offset) (aget hex-digits (bit-and value 0x0f)))))
     (String. result)))
 
+(def ^:private ^ThreadLocal sha256-digest-tl
+  (ThreadLocal/withInitial
+   (reify java.util.function.Supplier
+     (get [_] (MessageDigest/getInstance "SHA-256")))))
+
 (defn sha256 [value]
-  (let [digest (.digest (MessageDigest/getInstance "SHA-256")
-                        (.getBytes (str value) StandardCharsets/UTF_8))]
-    (hex-string digest)))
+  (let [^MessageDigest digest (.get sha256-digest-tl)]
+    (.reset digest)
+    (hex-string (.digest digest (.getBytes (str value) StandardCharsets/UTF_8)))))
 
 (defn content-hash [content]
   (str "sha256:" (sha256 content)))

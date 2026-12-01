@@ -85,31 +85,68 @@
        (mapcat libspec-aliases)
        (into {})))
 
-(defn- reader-context [form context]
+(def ^:private temp-ns-lock (Object.))
+(def ^:private temp-ns-refs (atom {}))
+
+(defn- acquire-reader-namespace [namespace-symbol acquired]
+  (if (contains? @acquired namespace-symbol)
+    (or (find-ns namespace-symbol)
+        (locking temp-ns-lock
+          (or (find-ns namespace-symbol) (create-ns namespace-symbol))))
+    (locking temp-ns-lock
+      (if-let [existing (find-ns namespace-symbol)]
+        (do
+          (when (contains? @temp-ns-refs namespace-symbol)
+            (swap! temp-ns-refs update namespace-symbol (fnil inc 0))
+            (vswap! acquired conj namespace-symbol))
+          existing)
+        (let [created (create-ns namespace-symbol)]
+          (swap! temp-ns-refs update namespace-symbol (fnil inc 0))
+          (vswap! acquired conj namespace-symbol)
+          created)))))
+
+(defn- release-reader-namespaces! [acquired]
+  (let [syms @acquired]
+    (when (seq syms)
+      (locking temp-ns-lock
+        (doseq [sym syms]
+          (let [remaining (dec (long (get @temp-ns-refs sym 1)))]
+            (if (pos? remaining)
+              (swap! temp-ns-refs assoc sym remaining)
+              (do
+                (swap! temp-ns-refs dissoc sym)
+                (try
+                  (remove-ns sym)
+                  (catch Throwable _))))))))))
+
+(defn- reader-context [form context acquired]
   (if (namespace-form? form)
     (let [namespace-symbol (second form)]
-      {:namespace (or (find-ns namespace-symbol)
-                      (create-ns namespace-symbol))
+      {:namespace (acquire-reader-namespace namespace-symbol acquired)
        :aliases (namespace-aliases form)})
     context))
 
 (defn- top-level-forms [content language]
   (let [input (reader-types/indexing-push-back-reader content)
-        options (read-options language)]
-    (binding [reader/*read-eval* false
-              reader/*data-readers*
-              (assoc reader/*data-readers* 'js #'read-js-literal)
-              reader/*default-data-reader-fn*
-              (fn [tag value] (tagged-literal tag value))]
-      (loop [result []
-             context {:namespace *ns* :aliases {}}]
-        (let [{:keys [namespace aliases]} context
-              form (binding [*ns* namespace
-                             reader/*alias-map* aliases]
-                     (reader/read options input))]
-          (if (identical? eof form)
-            result
-            (recur (conj result form) (reader-context form context))))))))
+        options (read-options language)
+        acquired (volatile! #{})]
+    (try
+      (binding [reader/*read-eval* false
+                reader/*data-readers*
+                (assoc reader/*data-readers* 'js #'read-js-literal)
+                reader/*default-data-reader-fn*
+                (fn [tag value] (tagged-literal tag value))]
+        (loop [result []
+               context {:namespace *ns* :aliases {}}]
+          (let [{:keys [namespace aliases]} context
+                form (binding [*ns* namespace
+                               reader/*alias-map* aliases]
+                       (reader/read options input))]
+            (if (identical? eof form)
+              result
+              (recur (conj result form) (reader-context form context acquired))))))
+      (finally
+        (release-reader-namespaces! acquired)))))
 
 (defn- definition-form? [form]
   (and (seq? form)

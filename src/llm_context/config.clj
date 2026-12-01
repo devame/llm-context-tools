@@ -7,7 +7,10 @@
             [llm-context.model-packages :as model-packages]
             [llm-context.source-role :as source-role])
   (:import [java.io PushbackReader]
-           [java.nio.file FileAlreadyExistsException Files OpenOption Path StandardOpenOption]))
+           [java.nio.file FileAlreadyExistsException Files LinkOption OpenOption Path
+            Paths StandardOpenOption]
+           [java.nio.file.attribute BasicFileAttributes]
+           [java.util.concurrent ConcurrentHashMap]))
 
 (def default-resource "llm_context/default-config.edn")
 
@@ -46,8 +49,25 @@
   (with-open [reader (PushbackReader. (io/reader source))]
     (edn/read {:eof nil} reader)))
 
+(def ^:private cached-defaults
+  (delay (read-edn (io/resource default-resource))))
+
 (defn defaults []
-  (read-edn (io/resource default-resource)))
+  @cached-defaults)
+
+(def ^:private empty-link-options (make-array LinkOption 0))
+(def ^:private ^ConcurrentHashMap loaded-config-cache (ConcurrentHashMap.))
+(def ^:private max-config-cache-entries 64)
+(def ^:private racy-mtime-window-ms 1500)
+
+(defn- file-stamp [^Path path]
+  (when (and path (Files/exists path empty-link-options))
+    (try
+      (let [attrs (Files/readAttributes path BasicFileAttributes empty-link-options)
+            mtime (.lastModifiedTime attrs)]
+        {:key [(.toInstant mtime) (.size attrs)]
+         :mtime-ms (.toMillis mtime)})
+      (catch Throwable _ nil))))
 
 (defn- validation-errors [config]
   (let [lateon (get-in config [:semantic :lateon-code])
@@ -484,13 +504,31 @@
   authoritative so a repository can deliberately select another verified
   model installation."
   [{:keys [^Path config-file]}]
-  (let [user-config (when (Files/exists config-file (make-array java.nio.file.LinkOption 0))
-                      (read-edn (.toFile config-file)))
-        registry (model-packages/read-registry
-                  (System/getenv "LLM_CONTEXT_MODEL_REGISTRY"))]
-    (validate! (deep-merge (defaults)
-                           (model-packages/config-overlay registry)
-                           (or user-config {})))))
+  (let [cfg-str (some-> config-file str)
+        reg-env (System/getenv "LLM_CONTEXT_MODEL_REGISTRY")
+        reg-path (when (and reg-env (not (str/blank? reg-env)))
+                   (try (Paths/get reg-env (make-array String 0))
+                        (catch Throwable _ nil)))
+        cfg-stamp (file-stamp config-file)
+        reg-stamp (file-stamp reg-path)
+        cache-key [cfg-str (:key cfg-stamp) reg-env (:key reg-stamp)]
+        now (System/currentTimeMillis)
+        cacheable? (and (or (nil? cfg-stamp)
+                            (>= (- now (long (:mtime-ms cfg-stamp))) racy-mtime-window-ms))
+                        (or (nil? reg-stamp)
+                            (>= (- now (long (:mtime-ms reg-stamp))) racy-mtime-window-ms)))]
+    (or (when cacheable? (.get loaded-config-cache cache-key))
+        (let [user-config (when cfg-stamp
+                            (read-edn (.toFile config-file)))
+              registry (model-packages/read-registry reg-env)
+              loaded (validate! (deep-merge (defaults)
+                                            (model-packages/config-overlay registry)
+                                            (or user-config {})))]
+          (when cacheable?
+            (when (> (.size loaded-config-cache) max-config-cache-entries)
+              (.clear loaded-config-cache))
+            (.put loaded-config-cache cache-key loaded))
+          loaded))))
 
 (defn init!
   "Create the canonical project configuration without overwriting user data."

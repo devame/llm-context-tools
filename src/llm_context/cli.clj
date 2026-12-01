@@ -2125,7 +2125,8 @@
                         :predicate (str (:pred problem))})))))
 
 (defn- print-durable-health-banner! [context command]
-  (when (and (:state-dir context)
+  (when (and (nil? *in-process-global-request*)
+             (:state-dir context)
              (not (get-in context [:options :quiet?]))
              (not (contains? #{"analyze" "doctor" "semantic" "service"}
                              command))

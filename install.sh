@@ -736,7 +736,7 @@ LLM_CONTEXT_MODEL_REGISTRY="$SCRIPT_DIR/models.edn"
 export LLM_CONTEXT_INSTALL_DIR
 export LLM_CONTEXT_MODEL_REGISTRY
 JAR_PATH="$SCRIPT_DIR/llm-context.jar"
-if [ "${LLM_CONTEXT_NO_FAST_PATH:-0}" != "1" ] && [ "${LLM_CONTEXT_MODE:-}" != "local" ] && [ "${LLM_CONTEXT_DISABLE_SIDECARS:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
+if [ "${LLM_CONTEXT_NO_FAST_PATH:-0}" != "1" ] && [ "${LLM_CONTEXT_MODE:-}" != "local" ] && command -v python3 >/dev/null 2>&1; then
   exec python3 -c '
 import json, os, re, socket, sys
 
@@ -744,7 +744,7 @@ jar_path = sys.argv[1]
 args = sys.argv[2:]
 
 def fallback():
-    os.execvp("java", ["java", "--enable-native-access=ALL-UNNAMED", "-jar", jar_path, *args])
+    os.execvp("java", ["java", "--enable-native-access=ALL-UNNAMED", "-XX:TieredStopAtLevel=1", "-jar", jar_path, *args])
 
 if os.environ.get("LLM_CONTEXT_MODE", "").strip().lower() == "local":
     fallback()
@@ -791,9 +791,9 @@ if eff_cmd in ("help", "version", "query", "context", "stats", "entry-points", "
 elif eff_cmd in ("export", "summary"):
     if any(x in ("--output", "-o") or x.startswith("--output=") for x in cmd_args):
         fallback()
-elif eff_cmd == "semantic" and subcmd in ("status", "failures", "dirty"):
+elif eff_cmd == "semantic" and subcmd in (None, "status", "failures", "dirty") and "--watch" not in cmd_args:
     pass
-elif eff_cmd == "service" and subcmd == "status":
+elif eff_cmd == "service" and subcmd in (None, "status"):
     pass
 else:
     fallback()
@@ -853,6 +853,10 @@ try:
         buf.extend(chunk)
     s.close()
     resp = json.loads(buf.decode("utf-8"))
+except socket.timeout:
+    sys.stderr.write("Global daemon request timed out after 30000 ms\n")
+    sys.stderr.flush()
+    sys.exit(1)
 except Exception:
     fallback()
 
@@ -867,10 +871,13 @@ if out:
 if err:
     sys.stderr.write(err)
     sys.stderr.flush()
+elif resp.get("error"):
+    sys.stderr.write(str(resp["error"]) + "\n")
+    sys.stderr.flush()
 sys.exit(int(resp["exit-code"]))
 ' "$JAR_PATH" "$@"
 fi
-exec java --enable-native-access=ALL-UNNAMED -jar "$JAR_PATH" "$@"
+exec java --enable-native-access=ALL-UNNAMED -XX:TieredStopAtLevel=1 -jar "$JAR_PATH" "$@"
 LAUNCHER
 chmod 755 "$INSTALL_DIR/.llm-context.new"
 mv -f "$INSTALL_DIR/.llm-context.new" "$INSTALL_DIR/llm-context"

@@ -206,25 +206,45 @@
      :config-file (.resolve root "llm-context.edn")
      :source-reader source-reader}))
 
+(def ^:private ^java.util.concurrent.ConcurrentHashMap base-shas-cache
+  (java.util.concurrent.ConcurrentHashMap.))
+
 (defn- ready-base-shas-on-disk [data-dir repo-id]
   (let [bases-root (paths/bases-dir data-dir repo-id)]
-    (if-not (Files/isDirectory bases-root (make-array LinkOption 0))
+    (if-not (Files/isDirectory bases-root no-follow-links)
       []
-      (with-open [stream (Files/list bases-root)]
-        (->> (iterator-seq (.iterator stream))
-             (filter #(Files/isDirectory ^Path % (make-array LinkOption 0)))
-             (keep (fn [^Path dir]
-                     (let [sha (str (.getFileName dir))
-                           db-dir (paths/base-db-dir data-dir repo-id sha)
-                           sem-meta (read-edn-safe
-                                     (paths/base-semantic-meta-path data-dir repo-id sha))]
-                       (when (and (Files/isDirectory db-dir (make-array LinkOption 0))
-                                  (or (= :ready (:status sem-meta))
-                                      (Files/exists (.resolve db-dir "data.mdb")
-                                                    (make-array LinkOption 0))))
-                         sha))))
-             sort
-             vec)))))
+      (let [dir-mtime (try
+                        (.toInstant
+                         (.lastModifiedTime
+                          (Files/readAttributes
+                           bases-root
+                           java.nio.file.attribute.BasicFileAttributes
+                           no-follow-links)))
+                        (catch Throwable _ nil))
+            cache-key [(str data-dir) repo-id]
+            cached (.get base-shas-cache cache-key)]
+        (if (and cached dir-mtime (= dir-mtime (:mtime cached)))
+          (:shas cached)
+          (let [shas (with-open [stream (Files/list bases-root)]
+                       (->> (iterator-seq (.iterator stream))
+                            (filter #(Files/isDirectory ^Path % no-follow-links))
+                            (keep (fn [^Path dir]
+                                    (let [sha (str (.getFileName dir))
+                                          db-dir (paths/base-db-dir data-dir repo-id sha)
+                                          sem-meta (read-edn-safe
+                                                    (paths/base-semantic-meta-path data-dir repo-id sha))]
+                                      (when (and (Files/isDirectory db-dir no-follow-links)
+                                                 (or (= :ready (:status sem-meta))
+                                                     (Files/exists (.resolve db-dir "data.mdb")
+                                                                   no-follow-links)))
+                                        sha))))
+                            sort
+                            vec))]
+            (when dir-mtime
+              (when (> (.size base-shas-cache) 256)
+                (.clear base-shas-cache))
+              (.put base-shas-cache cache-key {:mtime dir-mtime :shas shas}))
+            shas))))))
 
 (defn- update-repo-meta! [data-dir repo-id repo-info]
   (let [meta-path (paths/repo-meta-path data-dir repo-id)
@@ -548,32 +568,38 @@
     :complete
     (let [graph (:graph base-handle)
           db (store/database graph)
-          provider semantic-reconcile/provider]
-      (if (or (any-semantic-dirty? db provider)
-              (any-active-semantic-job? db provider))
-        (do
-          (when-let [cache (:freshness-cache base-handle)]
-            (reset! cache nil))
-          :syncing)
-        (let [wm (semantic-state/watermark graph provider)
-              gen (some-> (:generation base-handle) deref)
-              cache-key [gen
-                         (:semantic.watermark/state wm)
-                         (:semantic.watermark/graph-revision wm)
-                         (:semantic.watermark/last-success-at wm)
-                         (:semantic.watermark/index-generation wm)]
-              cache (:freshness-cache base-handle)
-              cached (when cache @cache)]
-          (if (and cached (= cache-key (:key cached)))
-            (:value cached)
-            (let [summary (semantic-state/semantic-summary
-                           graph provider (System/currentTimeMillis))
-                  freshness (if (and (zero? (:pending summary 0))
-                                     (zero? (:leased summary 0))
-                                     (zero? (:dirty summary 0))
-                                     (= :complete (:completeness summary)))
-                              :complete
-                              :syncing)]
-              (when cache
-                (reset! cache {:key cache-key :value freshness}))
-              freshness)))))))
+          provider semantic-reconcile/provider
+          db-rev [(:max-tx db) (:max-eid db)]
+          cache (:freshness-cache base-handle)
+          cached (when cache @cache)]
+      (if (and cached (= db-rev (:db-rev cached)))
+        (:value cached)
+        (if (or (any-semantic-dirty? db provider)
+                (any-active-semantic-job? db provider))
+          (do
+            (when cache
+              (reset! cache {:db-rev db-rev :value :syncing}))
+            :syncing)
+          (let [wm (semantic-state/watermark graph provider)
+                gen (some-> (:generation base-handle) deref)
+                cache-key [gen
+                           (:semantic.watermark/state wm)
+                           (:semantic.watermark/graph-revision wm)
+                           (:semantic.watermark/last-success-at wm)
+                           (:semantic.watermark/index-generation wm)]]
+            (if (and cached (= cache-key (:key cached)))
+              (do
+                (when cache
+                  (swap! cache assoc :db-rev db-rev))
+                (:value cached))
+              (let [summary (semantic-state/semantic-summary
+                             graph provider (System/currentTimeMillis))
+                    freshness (if (and (zero? (:pending summary 0))
+                                       (zero? (:leased summary 0))
+                                       (zero? (:dirty summary 0))
+                                       (= :complete (:completeness summary)))
+                                :complete
+                                :syncing)]
+                (when cache
+                  (reset! cache {:db-rev db-rev :key cache-key :value freshness}))
+                freshness))))))))

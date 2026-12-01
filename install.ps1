@@ -214,7 +214,7 @@ try {
     Move-Item -Force $GuideDownload (Join-Path $InstallDir "USER-GUIDE.md")
 
     $Launcher = Join-Path $InstallDir "llm-context.cmd"
-    $LauncherBody = "@echo off`r`nset `"LLM_CONTEXT_INSTALL_DIR=%~dp0`"`r`nset `"LLM_CONTEXT_MODEL_REGISTRY=%~dp0models.edn`"`r`njava --enable-native-access=ALL-UNNAMED -jar `"%~dp0llm-context.jar`" %*`r`n"
+    $LauncherBody = "@echo off`r`nset `"LLM_CONTEXT_INSTALL_DIR=%~dp0`"`r`nset `"LLM_CONTEXT_MODEL_REGISTRY=%~dp0models.edn`"`r`njava --enable-native-access=ALL-UNNAMED -XX:TieredStopAtLevel=1 -jar `"%~dp0llm-context.jar`" %*`r`n"
     Set-Content -Encoding Ascii -NoNewline -Path $Launcher -Value $LauncherBody
 
     if ($InstallSemantic) {

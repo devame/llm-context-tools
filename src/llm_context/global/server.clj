@@ -10,11 +10,13 @@
             [llm-context.global.lifecycle :as lifecycle]
             [llm-context.global.merged-query :as merged-query]
             [llm-context.global.overlay :as overlay]
+            [llm-context.global.overlay-semantic :as overlay-semantic]
             [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
             [llm-context.global.semantic-pool :as semantic-pool]
             [llm-context.global.transport :as transport]
             [llm-context.intent.reranker :as learned-reranker]
+            [llm-context.intent.router :as intent-router]
             [llm-context.lexical :as lexical]
             [llm-context.project :as project]
             [llm-context.query :as query]
@@ -60,7 +62,8 @@
     (config/defaults)))
 
 (defn- resolve-workspace-state
-  [registry pool workspace-root settings {:keys [repo-id force-full? promote-base? overlay-only?]}]
+  [registry pool workspace-root settings {:keys [repo-id force-full? promote-base? overlay-only?
+                                                include-freshness?]}]
   (let [{:keys [repo-entry repo-info base-handle analysis-result]}
         (repo/resolve-base! registry workspace-root settings
                             {:repo-id-override (or repo-id (get-in settings [:service :repo-id]))
@@ -76,8 +79,7 @@
                (or (= :ready (:status (semantic-pool/sidecar-status pool)))
                    (fn? (:encode-fn pool))))
       (try
-        ((requiring-resolve 'llm-context.global.overlay-semantic/maybe-warm-async!)
-         pool (:graph base-handle) ov settings)
+        (overlay-semantic/maybe-warm-async! pool (:graph base-handle) ov settings)
         (catch Throwable _)))
     {:repo-entry repo-entry
      :repo-info repo-info
@@ -85,12 +87,13 @@
      :delta delta
      :overlay ov
      :analysis-result analysis-result
-     :meta {:repo-id (:repo-id repo-info)
-            :base-sha (:base-sha base-handle)
-            :overlay-files (:changed-count delta 0)
-            :source (if ov :base+overlay :base)
-            :semantic-freshness (repo/semantic-freshness base-handle settings)
-            :workspace-root (str (paths/canonical-path workspace-root))}}))
+     :meta (cond-> {:repo-id (:repo-id repo-info)
+                    :base-sha (:base-sha base-handle)
+                    :overlay-files (:changed-count delta 0)
+                    :source (if ov :base+overlay :base)
+                    :workspace-root (str (paths/canonical-path workspace-root))}
+             include-freshness?
+             (assoc :semantic-freshness (repo/semantic-freshness base-handle settings)))}))
 
 (defn- attach-workspace-files [workspace-root value]
   (let [ws-path (paths/canonical-path workspace-root)
@@ -112,13 +115,81 @@
 (defn- advisory-attempt [router term]
   (if router
     (try
-      ((requiring-resolve 'llm-context.intent.router/classify) router term)
+      (intent-router/classify router term)
       (catch Throwable error
         {:provider :mixedbread-32m :status :failed :detail (.getMessage error)}))
     {:provider :mixedbread-32m :status :unavailable :reason :router-not-ready}))
 
+(defn- merged-query-search
+  [base-handle overlay semantic-client pool settings args]
+  (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms explain?]}
+        (query/parse-search-args args)
+        plan (pipeline/analyze-search-plan
+              settings term {:intent-rerank? intent-rerank?})
+        sem-future (future
+                     (merged-query/retrieve-base-semantic-with-overfetch!
+                      (:graph base-handle) overlay semantic-client settings term
+                      {:mode mode
+                       :semantic-timeout-ms semantic-timeout-ms
+                       :candidate-count (:candidate-count plan)}))
+        ov-sem-future (when (and overlay (not= :fts-only mode))
+                        (let [{:keys [positive contrastive?]} (lexical/split-contrastive-query term)
+                              ov-term (if contrastive? positive term)]
+                          (future
+                            (try
+                              (overlay-semantic/search-overlay-semantic
+                               pool (:graph base-handle) overlay settings ov-term
+                               {:top-k (:candidate-count plan)
+                                :timeout-ms semantic-timeout-ms})
+                              (catch Throwable _
+                                {:candidates [] :overlay-semantic-freshness :unavailable})))))
+        adv-future (when (or intent-rerank?
+                             (and (= :hybrid mode) (pipeline/prose-search-query? term)))
+                     (future (advisory-attempt (semantic-pool/query-router pool) term)))
+        reranker (semantic-pool/candidate-reranker pool)
+        rerank-q-future (when (and (= :hybrid mode)
+                                   (learned-reranker/available? reranker)
+                                   (get-in settings [:context :candidate-reranker :enabled])
+                                   (or intent-rerank?
+                                       (and (get-in settings [:context :candidate-reranker :search-enabled] true)
+                                            (pipeline/prose-search-query? term))))
+                          (future
+                            (learned-reranker/encode-query
+                             reranker term
+                             (if intent-rerank?
+                               (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
+                               (get-in settings [:context :candidate-reranker :search-timeout-ms] 250)))))
+        lex-attempt (when (not= :lateon-only mode)
+                      (let [gen @(:generation base-handle)]
+                        {:gen gen
+                         :results (read-consistently
+                                   base-handle true
+                                   #(merged-query/intent-lexical-results
+                                     % overlay term (:candidate-count plan)
+                                     intent-rerank?))}))
+        semantic-attempt @sem-future
+        overlay-candidates (if ov-sem-future @ov-sem-future [])
+        advisory (when adv-future @adv-future)
+        rerank-q-emb (when rerank-q-future @rerank-q-future)]
+    (read-consistently
+     base-handle true
+     (fn [g]
+       (merged-query/search-explain-with-attempt
+        g overlay settings term semantic-attempt overlay-candidates
+        {:mode mode
+         :source-preference source-preference
+         :intent-rerank? intent-rerank?
+         :intent-advisory advisory
+         :candidate-reranker reranker
+         :precomputed-rerank-query rerank-q-emb
+         :seed-mode (when intent-rerank? (get-in settings [:context :intent-seed-mode]))
+         :precomputed-lexical-results
+         (when (and lex-attempt (= (:gen lex-attempt) @(:generation base-handle)))
+           (:results lex-attempt))
+         :include-features? (boolean explain?)})))))
+
 (defn- merged-query-value
-  [base-graph overlay semantic-client pool settings subcommand args]
+  [base-graph overlay _semantic-client _pool settings subcommand args]
   (let [argument (fn []
                    (or (first args)
                        (throw (ex-info (str "query " subcommand " requires an argument")
@@ -128,64 +199,6 @@
       "find-symbol" (merged-query/find-symbol base-graph overlay (argument))
       ("outline" "file-symbols") (merged-query/outline-command base-graph overlay args)
       "files" (merged-query/files-command base-graph overlay args)
-      "search"
-      (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms explain?]}
-            (query/parse-search-args args)
-            plan (pipeline/analyze-search-plan
-                  settings term {:intent-rerank? intent-rerank?})
-            sem-future (future
-                         (merged-query/retrieve-base-semantic-with-overfetch!
-                          base-graph overlay semantic-client settings term
-                          {:mode mode
-                           :semantic-timeout-ms semantic-timeout-ms
-                           :candidate-count (:candidate-count plan)}))
-            ov-sem-future (when (and overlay (not= :fts-only mode))
-                            (when-let [search-ov (requiring-resolve
-                                                  'llm-context.global.overlay-semantic/search-overlay-semantic)]
-                              (let [{:keys [positive contrastive?]} (lexical/split-contrastive-query term)
-                                    ov-term (if contrastive? positive term)]
-                                (future
-                                  (try
-                                    (search-ov pool base-graph overlay settings ov-term
-                                               {:top-k (:candidate-count plan)
-                                                :timeout-ms semantic-timeout-ms})
-                                    (catch Throwable _
-                                      {:candidates [] :overlay-semantic-freshness :unavailable}))))))
-            adv-future (when (or intent-rerank?
-                                 (and (= :hybrid mode) (pipeline/prose-search-query? term)))
-                         (future (advisory-attempt (semantic-pool/query-router pool) term)))
-            reranker (semantic-pool/candidate-reranker pool)
-            rerank-q-future (when (and (= :hybrid mode)
-                                       (learned-reranker/available? reranker)
-                                       (get-in settings [:context :candidate-reranker :enabled])
-                                       (or intent-rerank?
-                                           (and (get-in settings [:context :candidate-reranker :search-enabled] true)
-                                                (pipeline/prose-search-query? term))))
-                              (future
-                                (learned-reranker/encode-query
-                                 reranker term
-                                 (if intent-rerank?
-                                   (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
-                                   (get-in settings [:context :candidate-reranker :search-timeout-ms] 250)))))
-            lexical-results (when (not= :lateon-only mode)
-                              (merged-query/intent-lexical-results
-                               base-graph overlay term (:candidate-count plan)
-                               intent-rerank?))
-            semantic-attempt @sem-future
-            overlay-candidates (if ov-sem-future @ov-sem-future [])
-            advisory (when adv-future @adv-future)
-            rerank-q-emb (when rerank-q-future @rerank-q-future)]
-        (merged-query/search-explain-with-attempt
-         base-graph overlay settings term semantic-attempt overlay-candidates
-         {:mode mode
-          :source-preference source-preference
-          :intent-rerank? intent-rerank?
-          :intent-advisory advisory
-          :candidate-reranker reranker
-          :precomputed-rerank-query rerank-q-emb
-          :seed-mode (when intent-rerank? (get-in settings [:context :intent-seed-mode]))
-          :precomputed-lexical-results lexical-results
-          :include-features? (boolean explain?)}))
       "callers" (merged-query/callers base-graph overlay (argument))
       "callees"
       (let [source (first args)
@@ -335,7 +348,13 @@
                     {:repo-id (:repo-id request)
                      :force-full? force-full?
                      :promote-base? promote-base?
-                     :overlay-only? overlay-only?})
+                     :overlay-only? overlay-only?
+                     :include-freshness?
+                     (or (contains? #{:analyze :context :semantic-status :semantic-sync
+                                      :semantic-failures :semantic-dirty
+                                      :semantic-retry-failed}
+                                    op)
+                         (and (= :query op) (= "search" (:subcommand request))))})
           base-handle (:base-handle ws-state)
           ov (:overlay ws-state)
           sem-client (semantic-pool/client-for-base pool base-handle)
@@ -365,10 +384,12 @@
                  :semantic {:enabled? (semantic-reconcile/enabled? settings)}}))
 
             :query
-            (let [res (read-consistently
-                       base-handle true
-                       #(merged-query-value % ov sem-client pool settings
-                                            (:subcommand request) (:args request)))]
+            (let [res (if (= "search" (:subcommand request))
+                        (merged-query-search base-handle ov sem-client pool settings (:args request))
+                        (read-consistently
+                         base-handle true
+                         #(merged-query-value % ov sem-client pool settings
+                                              (:subcommand request) (:args request))))]
               (attach-workspace-files workspace-root res))
 
             :context
@@ -387,15 +408,14 @@
                                          :semantic-timeout-ms (:semantic-timeout-ms options)
                                          :candidate-count (:candidate-count plan)}))
                           ov-sem-future (when ov
-                                          (when-let [search-ov (requiring-resolve
-                                                                'llm-context.global.overlay-semantic/search-overlay-semantic)]
-                                            (future
-                                              (try
-                                                (search-ov pool (:graph base-handle) ov settings term
-                                                           {:top-k (:candidate-count plan)
-                                                            :timeout-ms (:semantic-timeout-ms options)})
-                                                (catch Throwable _
-                                                  {:candidates [] :overlay-semantic-freshness :unavailable})))))
+                                          (future
+                                            (try
+                                              (overlay-semantic/search-overlay-semantic
+                                               pool (:graph base-handle) ov settings term
+                                               {:top-k (:candidate-count plan)
+                                                :timeout-ms (:semantic-timeout-ms options)})
+                                              (catch Throwable _
+                                                {:candidates [] :overlay-semantic-freshness :unavailable}))))
                           adv-future (when (:intent-rerank? options)
                                        (future (advisory-attempt (semantic-pool/query-router pool) term)))
                           reranker (semantic-pool/candidate-reranker pool)
@@ -556,8 +576,9 @@
                    (not-any? #(or (= "--output" %) (= "-o" %)
                                   (str/starts-with? (str %) "--output="))
                              cmd-args)
-                   "semantic" (contains? #{"status" "failures" "dirty"} subcmd)
-                   "service" (= "status" subcmd)
+                   "semantic" (and (contains? #{nil "status" "failures" "dirty"} subcmd)
+                                   (not-any? #(= "--watch" %) cmd-args))
+                   "service" (contains? #{nil "status"} subcmd)
                    false))]
         {:allowed? allowed?
          :command effective-cmd

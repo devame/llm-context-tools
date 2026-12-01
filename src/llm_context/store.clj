@@ -1,10 +1,13 @@
 (ns llm-context.store
   (:require [clojure.string :as str]
             [datalevin.core :as d]
+            [datalevin.db]
             [llm-context.model.schema :as schema])
   (:import [java.io Closeable]
            [java.nio.file AtomicMoveNotSupportedException Files LinkOption Path
-            StandardCopyOption]))
+            StandardCopyOption]
+           [java.util Collections WeakHashMap]
+           [java.util.concurrent.atomic AtomicLong]))
 
 (defprotocol GraphStore
   (database [store] "Return an immutable database value for querying.")
@@ -55,23 +58,59 @@
                  attribute)))
        set))
 
+(def ^:private canonical-versions
+  (Collections/synchronizedMap (WeakHashMap.)))
+
+(defn- db-store-obj [target]
+  (cond
+    (nil? target) nil
+    (instance? datalevin.db.DB target) (.-store ^datalevin.db.DB target)
+    (satisfies? GraphStore target) (db-store-obj (database target))
+    (instance? clojure.lang.IDeref target) (db-store-obj @target)
+    :else target))
+
+(defn register-store-version!
+  "Ensure a canonical-graph mutation counter exists for `connection`."
+  [connection]
+  (when-let [store-obj (db-store-obj (d/db connection))]
+    (locking canonical-versions
+      (or (.get canonical-versions store-obj)
+          (let [counter (AtomicLong. 1)]
+            (.put canonical-versions store-obj counter)
+            counter)))))
+
+(defn bump-canonical-version!
+  "Increment the canonical-graph mutation counter for `target`. Operational
+  `:semantic.*` queue writes do not call this, preserving read caches."
+  [target]
+  (when-let [store-obj (db-store-obj target)]
+    (when-let [^AtomicLong counter (locking canonical-versions
+                                     (.get canonical-versions store-obj))]
+      (.incrementAndGet counter))))
+
+(defn canonical-version
+  "Return the canonical-graph mutation version for `db`, falling back to
+  `[max-tx max-eid]` for unregistered test connections."
+  [db]
+  (when (instance? datalevin.db.DB db)
+    (let [store-obj (.-store ^datalevin.db.DB db)
+          ^AtomicLong counter (when store-obj
+                                (locking canonical-versions
+                                  (.get canonical-versions store-obj)))]
+      (if counter
+        (.get counter)
+        [(:max-tx db) (:max-eid db)]))))
+
 (defn- existing-identity-eids
-  "Resolve a set of canonical identities with at most one indexed query per
-  identity attribute. The returned map is suitable for transaction planning."
+  "Resolve a set of canonical identities via O(1) lookup-ref point lookups."
   [db identities]
   (reduce
-   (fn [result [attribute identities]]
-     (let [values (mapv second identities)]
-       (if-not (seq values)
-         result
-         (into result
-               (map (fn [[value eid]] [[attribute value] eid]))
-               (d/q '[:find ?value ?entity
-                      :in $ ?attribute [?value ...]
-                      :where [?entity ?attribute ?value]]
-                    db attribute values)))))
+   (fn [result [attribute value :as ident]]
+     (if-let [eid (d/entid db [attribute value])]
+       (assoc result ident eid)
+       result))
    {}
-   (group-by first identities)))
+   identities))
 
 (defn- canonical-identity-index
   "Scan Datalevin's AVE indexes once and detach canonical identities from the
@@ -315,10 +354,9 @@
   [connection]
   (let [db (d/db connection)
         current-version
-        (d/q '[:find ?version .
-               :where [?meta :llm-context/meta-key "search-index"]
-                      [?meta :llm-context/search-schema-version ?version]]
-             db)
+        (when-let [eid (d/entid db [:llm-context/meta-key "search-index"])]
+          (:llm-context/search-schema-version
+           (d/pull db [:llm-context/search-schema-version] eid)))
         target-version schema/search-schema-version]
     (when (or (nil? current-version) (< (long current-version) target-version))
       (let [eids (vec (d/q '[:find [?symbol ...]
@@ -370,21 +408,18 @@
   "Return the persisted analyzer/graph compatibility contract, or nil before
   the first format-aware full analysis."
   [store]
-  (d/q '[:find (pull ?meta [*]) .
-         :in $ ?key
-         :where [?meta :llm-context/meta-key ?key]]
-       (database store) graph-metadata-key))
+  (let [db (database store)]
+    (when-let [eid (d/entid db [:llm-context/meta-key graph-metadata-key])]
+      (d/pull db '[*] eid))))
 
 (defn graph-state
   "Classify generated graph state without preventing a full rebuild from
   opening an older database."
   [store]
   (let [db (database store)
-        files? (boolean
-                (d/q '[:find ?file .
-                       :where [?file :file/id _]]
-                     db))
-        metadata (graph-metadata store)]
+        files? (pos? (long (d/count-datoms db nil :file/id nil)))
+        metadata (when-let [eid (d/entid db [:llm-context/meta-key graph-metadata-key])]
+                   (d/pull db '[*] eid))]
     (cond
       (= graph-update-analyzer-name
          (:llm-context/analyzer-name metadata)) :unavailable
@@ -430,7 +465,8 @@
    [{:llm-context/meta-key graph-metadata-key
      :llm-context/graph-format schema/graph-format-version
      :llm-context/analyzer-name graph-update-analyzer-name
-     :llm-context/replacement-strategy replacement-strategy}]))
+     :llm-context/replacement-strategy replacement-strategy}])
+  (bump-canonical-version! (:connection store)))
 
 (defn write-graph-metadata!
   [store {:keys [analyzer-name analyzer-version janet-catalog-version
@@ -452,7 +488,8 @@
              semantic-fingerprint-version)
       analyzer-configuration-fingerprint
       (assoc :llm-context/analyzer-configuration-fingerprint
-             analyzer-configuration-fingerprint))]))
+             analyzer-configuration-fingerprint))])
+  (bump-canonical-version! (:connection store)))
 
 (defn update-semantic-index-name!
   "Update only :llm-context/semantic-index-name on the analysis-format metadata
@@ -463,6 +500,7 @@
      (:connection store)
      [{:llm-context/meta-key graph-metadata-key
        :llm-context/semantic-index-name index-name}])
+    (bump-canonical-version! (:connection store))
     index-name))
 
 (defn reset-semantic-state!
@@ -535,10 +573,7 @@
      :inbound (remove #(contains? owned (first %)) inbound)}))
 
 (defn- file-eid [db file-id]
-  (d/q '[:find ?file .
-         :in $ ?file-id
-         :where [?file :file/id ?file-id]]
-       db file-id))
+  (d/entid db [:file/id file-id]))
 
 (defn- retract-owned-tx
   ([db file-id] (retract-owned-tx db file-id #{}))
@@ -560,14 +595,11 @@
   (let [ids (vec (keep :semantic.dirty/id markers))
         existing
         (if (seq ids)
-          (into {}
-                (map (fn [entity]
-                       [(:semantic.dirty/id entity) entity]))
-                (let [eids (d/q '[:find [?entity ...]
-                                  :in $ [?id ...]
-                                  :where [?entity :semantic.dirty/id ?id]]
-                                db ids)]
-                  (if (seq eids) (d/pull-many db '[*] eids) [])))
+          (let [eids (keep #(d/entid db [:semantic.dirty/id %]) ids)]
+            (into {}
+                  (map (fn [entity]
+                         [(:semantic.dirty/id entity) entity]))
+                  (if (seq eids) (d/pull-many db '[*] (vec eids)) [])))
           {})]
     (mapcat
      (fn [marker]
@@ -872,6 +904,7 @@
     (validate-relationships! (d/db connection) entities false)
     (when (seq entities)
       (d/transact! connection (entities->tx (d/db connection) entities #{}))
+      (bump-canonical-version! connection)
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-all! [this entities]
@@ -910,6 +943,7 @@
                         existing-identity-index)]
         (transact-stale-cleanup-batches! connection stale batch-size
                                          before-transaction on-progress))
+      (bump-canonical-version! connection)
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-file! [this file entities]
@@ -932,6 +966,7 @@
           _ (validate-relationships! db all-entities false old-symbol-ids)
           tx (file-replacement-tx db file entities)]
       (d/transact! connection tx)
+      (bump-canonical-version! connection)
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-file-and-mark! [this file entities dirty-markers]
@@ -956,6 +991,7 @@
           markers (dirty-marker-tx db dirty-markers)]
       (d/transact! connection
                    (vec (concat graph-tx markers)))
+      (bump-canonical-version! connection)
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (delete-file! [this file-id]
@@ -966,6 +1002,7 @@
                file (conj [:db/retractEntity file]))]
       (when (seq tx)
         (d/transact! connection tx)
+        (bump-canonical-version! connection)
         (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
 
   (delete-file-and-mark! [this file-id dirty-markers]
@@ -978,6 +1015,7 @@
           tx (vec (concat graph-tx marker-tx))]
       (when (seq tx)
         (d/transact! connection tx)
+        (bump-canonical-version! connection)
         (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
 
   (prune-orphan-topics! [_]
@@ -994,7 +1032,8 @@
           topics (remove referenced topics)]
       (when (seq topics)
         (d/transact! connection
-                     (mapv (fn [topic] [:db/retractEntity topic]) topics)))
+                     (mapv (fn [topic] [:db/retractEntity topic]) topics))
+        (bump-canonical-version! connection))
       (count topics)))
 
   (query [_ query-form inputs]
@@ -1016,7 +1055,7 @@
 (defn- identity-counts [db]
   (into (sorted-map)
         (map (fn [attribute]
-               [attribute (count (d/datoms db :ave attribute))]))
+               [attribute (long (d/count-datoms db nil attribute nil))]))
         verification-identity-attributes))
 
 (defn- write-artifact-marker! [^Path artifact suffix payload]
@@ -1203,6 +1242,7 @@
     (let [connection (open-compatible-conn path)]
       (try
         (backfill-symbol-search-index! connection)
+        (register-store-version! connection)
         (assoc (->DatalevinStore connection path)
                :corpus-stats-cache (atom nil))
         (catch Throwable error

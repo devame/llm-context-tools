@@ -291,24 +291,16 @@
            suppressed-refs (:suppressed-reference-ids overlay)
            source-tombstoned? (contains? tombstone-syms source)
            base-rows (when-not source-tombstoned?
-                       (->> (query/callees base-graph source opts)
+                       (->> (query/callees base-graph source
+                                           (cond-> opts
+                                             (and include-external? (seq suppressed-refs))
+                                             (assoc :include-ref-id? true)))
                             (remove (fn [row]
                                       (if (:id row)
                                         (contains? removed-syms (:id row))
-                                        false)))))
-           ;; Also remove suppressed external refs from base if include-external?
-           base-rows (if (and base-rows include-external? (seq suppressed-refs))
-                       (let [sup-targets
-                             (set (d/q '[:find [?t ...]
-                                         :in $ [?rid ...]
-                                         :where
-                                         [?r :reference/id ?rid]
-                                         [?r :reference/target-text ?t]]
-                                       base-db (vec suppressed-refs)))]
-                         (remove #(and (= :external (:classification %))
-                                       (contains? sup-targets (:target %)))
-                                 base-rows))
-                       base-rows)
+                                        (and (= :external (:classification row))
+                                             (contains? suppressed-refs (:reference-id row))))))
+                            (map #(dissoc % :reference-id))))
            ov-edges (->> (get-in overlay [:edges-by-from source])
                          (filter #(= :resolution/exact (:edge/resolution %)))
                          (keep (fn [edge]
@@ -371,20 +363,15 @@
      (let [classifications (if (set? classification) classification #{classification})
            tombstone-syms (:tombstone-symbol-ids overlay)
            suppressed (:suppressed-reference-ids overlay)
-           base-db (store/database base-graph)
-           sup-ids-filter (when (seq suppressed)
-                            (set (d/q '[:find [?t ...]
-                                        :in $ [?rid ...]
-                                        :where
-                                        [?r :reference/id ?rid]
-                                        [?r :reference/target-text ?t]]
-                                      base-db (vec suppressed))))
            base-rows (when-not (and file (contains? (:tombstone-paths overlay) file))
-                       (->> (query/unresolved base-graph opts)
+                       (->> (query/unresolved base-graph
+                                              (cond-> opts
+                                                (seq suppressed) (assoc :include-ref-id? true)))
                             (remove (fn [row]
                                       (or (contains? tombstone-syms (:from-id row))
-                                          (and sup-ids-filter
-                                               (contains? sup-ids-filter (:target row))))))))
+                                          (and (seq suppressed)
+                                               (contains? suppressed (:reference-id row))))))
+                            (map #(dissoc % :reference-id))))
            ov-rows (->> (:references overlay)
                         (keep (fn [r]
                                 (let [sym (get-in overlay [:symbols-by-id (:reference/symbol r)])

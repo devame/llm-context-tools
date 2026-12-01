@@ -350,14 +350,16 @@
       (str/replace #"^(?:\./)+" "")))
 
 (defn- resolve-file-path [db target]
-  (let [paths (->> (graph-read/files-by-path db) keys sort vec)
-        path-set (set paths)
-        norm (normalize-file-arg target)]
+  (let [norm (normalize-file-arg target)]
     (when (str/blank? norm)
       (throw (ex-info "query outline requires a file path" {:exit-code 2})))
-    (cond
-      (contains? path-set norm)
+    (if (graph-read/exact-file-path? db norm)
       norm
+      (let [paths (->> (graph-read/files-by-path db) keys sort vec)
+            path-set (set paths)]
+        (cond
+          (contains? path-set norm)
+          norm
 
       (str/starts-with? norm "/")
       (let [abs-matches (filterv #(str/ends-with? norm (str "/" %)) paths)]
@@ -712,10 +714,13 @@
   [db target]
   (let [sym (graph-read/symbol-by-id db target)]
     (if (and sym (str/ends-with? (str (:file sym)) ".cljc"))
-      (let [siblings (->> (graph-read/file-symbols db (:file sym))
-                          (filter #(and (= (:qualified-name %) (:qualified-name sym))
-                                        (= (:kind %) (:kind sym))))
-                          (map :id))
+      (let [siblings (if (satisfies? graph-read/OverlayReadable db)
+                       (->> (graph-read/file-symbols db (:file sym))
+                            (filter #(and (= (:qualified-name %) (:qualified-name sym))
+                                          (= (:kind %) (:kind sym))))
+                            (map :id))
+                       (graph-read/cljc-sibling-symbol-ids
+                        db (:file sym) (:qualified-name sym) (:kind sym)))
             ids (->> (cons target siblings) distinct vec)]
         {:ids ids :platform (:platform sym)})
       {:ids [target] :platform (:platform sym)})))
@@ -766,7 +771,7 @@
 
 (defn callees
   ([graph source] (callees graph source {}))
-  ([graph source {:keys [include-external?]}]
+  ([graph source {:keys [include-external? include-ref-id?]}]
    (let [exact
          (store/query
           graph
@@ -790,18 +795,32 @@
          (when include-external?
            (store/query
             graph
-            '[:find ?target ?line ?kind ?evidence
-              :in $ ?source
-              :where
-              [?caller :symbol/id ?source]
-              [?reference :reference/symbol ?caller]
-              [?reference :reference/classification :external]
-              [?reference :reference/target-text ?target]
-              [?reference :reference/kind ?kind]
-              [?reference :reference/evidence ?evidence]
-              [(get-else $ ?reference :source/start-line 1) ?line]
-              :order-by [?target :asc ?line :asc]
-              :limit 100]
+            (if include-ref-id?
+              '[:find ?target ?line ?kind ?evidence ?ref-id
+                :in $ ?source
+                :where
+                [?caller :symbol/id ?source]
+                [?reference :reference/symbol ?caller]
+                [?reference :reference/classification :external]
+                [?reference :reference/id ?ref-id]
+                [?reference :reference/target-text ?target]
+                [?reference :reference/kind ?kind]
+                [?reference :reference/evidence ?evidence]
+                [(get-else $ ?reference :source/start-line 1) ?line]
+                :order-by [?target :asc ?line :asc]
+                :limit 100]
+              '[:find ?target ?line ?kind ?evidence
+                :in $ ?source
+                :where
+                [?caller :symbol/id ?source]
+                [?reference :reference/symbol ?caller]
+                [?reference :reference/classification :external]
+                [?reference :reference/target-text ?target]
+                [?reference :reference/kind ?kind]
+                [?reference :reference/evidence ?evidence]
+                [(get-else $ ?reference :source/start-line 1) ?line]
+                :order-by [?target :asc ?line :asc]
+                :limit 100])
             [source]))]
      (vec
       (concat
@@ -809,9 +828,10 @@
               {:id id :name name :line line :platform platform
                :kind kind :evidence evidence})
             exact)
-       (map (fn [[target line kind evidence]]
-              {:target target :line line :kind kind :evidence evidence
-               :classification :external})
+       (map (fn [[target line kind evidence ref-id]]
+              (cond-> {:target target :line line :kind kind :evidence evidence
+                       :classification :external}
+                include-ref-id? (assoc :reference-id ref-id)))
             external))))))
 
 (defn callees-command [graph args]
@@ -845,7 +865,7 @@
 
 (defn unresolved
   ([graph] (unresolved graph {}))
-  ([graph {:keys [file platform kind classification]
+  ([graph {:keys [file platform kind classification include-ref-id?]
            :or {classification #{:unresolved :ambiguous}}}]
    (let [classifications (if (set? classification)
                            classification #{classification})
@@ -889,6 +909,8 @@
            (if kind
              ['[?reference :reference/kind ?kind-filter]]
              ['[?reference :reference/kind ?kind]])
+           (when include-ref-id?
+             ['[?reference :reference/id ?ref-id]])
            ['[?reference :reference/target-text ?target]
             '[?reference :reference/evidence ?evidence]
             '[?from :symbol/id ?from-id]
@@ -897,13 +919,14 @@
          query-form
          (vec
           (concat
-           [:find (if kind '?kind-filter '?kind)
-            '?target '?from-id '?from-name
-            (if file '?file-filter '?path)
-            '?line
-            (if (and platform (not file)) '?platform-filter '?platform)
-            '?classification '?evidence
-            :in]
+           (cond-> [:find (if kind '?kind-filter '?kind)
+                    '?target '?from-id '?from-name
+                    (if file '?file-filter '?path)
+                    '?line
+                    (if (and platform (not file)) '?platform-filter '?platform)
+                    '?classification '?evidence]
+             include-ref-id? (conj '?ref-id)
+             true (conj :in))
            in-syms
            [:where]
            where-clauses
@@ -912,10 +935,11 @@
                         ['?path :asc '?line :asc '?target :asc])
             :limit 500]))
          rows (store/query graph query-form in-vals)]
-     (mapv (fn [[k target id name path line plat cls evidence]]
-             {:kind k :target target :from-id id :from name
-              :file path :line line :platform plat
-              :classification cls :evidence evidence})
+     (mapv (fn [[k target id name path line plat cls evidence ref-id]]
+             (cond-> {:kind k :target target :from-id id :from name
+                      :file path :line line :platform plat
+                      :classification cls :evidence evidence}
+               include-ref-id? (assoc :reference-id ref-id)))
            rows))))
 
 (defn- option-pairs [args]

@@ -519,7 +519,17 @@
    (ensure-overlay! registry repo-entry base-handle workspace-root settings delta {}))
   ([registry repo-entry base-handle workspace-root settings delta {:keys [force-refresh?]}]
    (if (zero? (:changed-count delta 0))
-     (clear-overlay-slot! registry repo-entry workspace-root)
+     (let [data-dir (:data-dir registry)
+           repo-id (:repo-id repo-entry)
+           ws-root (paths/canonical-path workspace-root)
+           slot (get @(:overlays repo-entry) (str ws-root))]
+       (when (or (some-> slot :state deref)
+                 (Files/exists (paths/overlay-meta-path data-dir repo-id ws-root)
+                               (make-array LinkOption 0))
+                 (Files/exists (paths/overlay-data-path data-dir repo-id ws-root)
+                               (make-array LinkOption 0)))
+         (clear-overlay-slot! registry repo-entry ws-root))
+       nil)
      (let [data-dir (:data-dir registry)
            repo-id (:repo-id repo-entry)
            ws-root (paths/canonical-path workspace-root)

@@ -323,14 +323,16 @@
         suppressed (:suppressed-reference-ids overlay)
         surviving-ids (remove #(contains? tombstoned %) symbol-ids)
         base-rows (if (seq surviving-ids)
-                    (d/q '[:find ?rid ?cls
-                           :in $ [?sid ...]
-                           :where
-                           [?s :symbol/id ?sid]
-                           [?r :reference/symbol ?s]
-                           [?r :reference/id ?rid]
-                           [?r :reference/classification ?cls]]
-                         base-db (vec surviving-ids))
+                    (graph-read/prepared-q
+                     base-db
+                     '[:find ?rid ?cls
+                       :in $ [?sid ...]
+                       :where
+                       [?s :symbol/id ?sid]
+                       [?r :reference/symbol ?s]
+                       [?r :reference/id ?rid]
+                       [?r :reference/classification ?cls]]
+                     (vec surviving-ids))
                     [])
         base-freqs (frequencies (keep (fn [[rid cls]]
                                         (when-not (contains? suppressed rid) cls))
@@ -341,50 +343,61 @@
                                       symbol-ids))]
     (into (sorted-map) (merge-with + base-freqs ov-freqs))))
 
-(defn- has-incoming-call? [base-db overlay sym-id]
-  (or (boolean (some #(= :edge.kind/calls (:edge/kind %))
-                     (get-in overlay [:edges-by-to sym-id])))
-      (let [tombstone-syms (:tombstone-symbol-ids overlay)
-            callers (d/q '[:find [?from-id ...]
-                           :in $ ?tid
-                           :where
-                           [?t :symbol/id ?tid]
-                           [?e :edge/to ?t]
-                           [?e :edge/kind :edge.kind/calls]
-                           [?e :edge/from ?f]
-                           [?f :symbol/id ?from-id]]
-                         base-db sym-id)]
-        (boolean (some #(not (contains? tombstone-syms %)) callers)))))
+(defn- called-symbol-ids [base-db overlay]
+  (let [tombstone-syms (:tombstone-symbol-ids overlay)
+        base-call-rows (graph-read/prepared-q
+                        base-db
+                        '[:find ?from-id ?to-id
+                          :where
+                          [?e :edge/kind :edge.kind/calls]
+                          [?e :edge/from ?f]
+                          [?f :symbol/id ?from-id]
+                          [?e :edge/to ?t]
+                          [?t :symbol/id ?to-id]])
+        base-called (reduce (fn [s [from-id to-id]]
+                              (if (contains? tombstone-syms from-id)
+                                s
+                                (conj s to-id)))
+                            #{}
+                            base-call-rows)]
+    (reduce (fn [s [to-id edges]]
+              (if (some #(= :edge.kind/calls (:edge/kind %)) edges)
+                (conj s to-id)
+                s))
+            base-called
+            (:edges-by-to overlay))))
 
 (defn- merged-entry-points [base-db overlay]
   (let [tombstoned-files (:tombstone-file-ids overlay)
+        called-ids (called-symbol-ids base-db overlay)
         ov-syms (filter #(contains? #{:symbol.kind/function :symbol.kind/method}
                                     (:kind %))
                         (vals (:symbols-by-id overlay)))
         ov-entries (->> ov-syms
-                        (remove #(has-incoming-call? base-db overlay (:id %)))
+                        (remove #(contains? called-ids (:id %)))
                         (map (fn [s]
                                {:id (:id s) :name (:name s)
                                 :qualified-name (:qualified-name s)
                                 :kind (:kind s) :file (:file s) :line (:line s)})))
-        base-candidates (d/q '[:find ?id ?name ?qualified ?kind ?path ?line ?fid
-                               :in $ ?kinds
-                               :where
-                               [?symbol :symbol/id ?id]
-                               [?symbol :symbol/name ?name]
-                               [?symbol :symbol/qualified-name ?qualified]
-                               [?symbol :symbol/kind ?kind]
-                               [(contains? ?kinds ?kind)]
-                               [?symbol :symbol/file ?file]
-                               [?file :file/id ?fid]
-                               [?file :file/path ?path]
-                               [?symbol :source/start-line ?line]]
-                             base-db #{:symbol.kind/function :symbol.kind/method})
+        base-candidates (graph-read/prepared-q
+                         base-db
+                         '[:find ?id ?name ?qualified ?kind ?path ?line ?fid
+                           :in $ [?kind ...]
+                           :where
+                           [?symbol :symbol/id ?id]
+                           [?symbol :symbol/name ?name]
+                           [?symbol :symbol/qualified-name ?qualified]
+                           [?symbol :symbol/kind ?kind]
+                           [?symbol :symbol/file ?file]
+                           [?file :file/id ?fid]
+                           [?file :file/path ?path]
+                           [(get-else $ ?symbol :source/start-line 1) ?line]]
+                         [:symbol.kind/function :symbol.kind/method])
         base-entries (->> base-candidates
                           (remove (fn [[id _ _ _ _ _ fid]]
                                     (or (contains? tombstoned-files fid)
                                         (overlay-symbol? overlay id)
-                                        (has-incoming-call? base-db overlay id))))
+                                        (contains? called-ids id))))
                           (map (fn [[id name qualified kind path line]]
                                  {:id id :name name :qualified-name qualified
                                   :kind kind :file path :line line})))]
@@ -513,16 +526,22 @@
 
   (-summary-effects [_]
     (let [tombstoned (:tombstone-symbol-ids overlay)
-          base-rows (->> (d/q '[:find ?kind ?symbol-name ?path ?line ?sid
-                                :where
-                                [?effect :effect/kind ?kind]
-                                [?effect :effect/symbol ?symbol]
-                                [?symbol :symbol/id ?sid]
-                                [?symbol :symbol/qualified-name ?symbol-name]
-                                [?symbol :symbol/file ?file]
-                                [?file :file/path ?path]
-                                [?effect :source/start-line ?line]]
-                              base-db)
+          base-limit (+ 20 (count tombstoned))
+          base-rows (->> (graph-read/prepared-q
+                          base-db
+                          '[:find ?kind ?symbol-name ?path ?line ?sid
+                            :in $ ?limit
+                            :where
+                            [?effect :effect/kind ?kind]
+                            [?effect :effect/symbol ?symbol]
+                            [?symbol :symbol/id ?sid]
+                            [?symbol :symbol/qualified-name ?symbol-name]
+                            [?symbol :symbol/file ?file]
+                            [?file :file/path ?path]
+                            [(get-else $ ?effect :source/start-line 1) ?line]
+                            :order-by [?symbol-name :asc ?line :asc ?kind :asc]
+                            :limit ?limit]
+                          base-limit)
                          (remove #(contains? tombstoned (nth % 4)))
                          (map (fn [[kind sym file line]]
                                 {:kind kind :symbol sym :file file :line line})))

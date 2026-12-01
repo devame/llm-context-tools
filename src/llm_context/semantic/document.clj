@@ -432,11 +432,7 @@
               [?symbol :symbol/indexable? true]]
             db)))
 
-(defn graph-revision
-  "Return a deterministic revision of graph inputs that affect semantic
-  documents. File semantic hashes cover analyzer-derived facts while content
-  hashes cover the exact source ranges embedded in documents."
-  [db]
+(defn- compute-graph-revision [db]
   (let [semantic-hashes
         (into {}
               (d/q '[:find ?id ?semantic
@@ -454,6 +450,13 @@
                   db))]
     (canonical-hash/hash-values
      (canonical-hash/order-by first rows))))
+
+(defn graph-revision
+  "Return a deterministic revision of graph inputs that affect semantic
+  documents. File semantic hashes cover analyzer-derived facts while content
+  hashes cover the exact source ranges embedded in documents."
+  [db]
+  (graph-read/cached-graph-revision db compute-graph-revision))
 
 (defn- relationships-for-symbols [db symbol-ids]
   (if-not (seq symbol-ids)

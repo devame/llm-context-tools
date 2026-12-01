@@ -4,7 +4,8 @@
   (:require [llm-context.global.paths :as paths])
   (:import [java.io Closeable IOException InputStream OutputStream]
            [java.lang ProcessHandle]
-           [java.lang.foreign Arena FunctionDescriptor Linker MemorySegment ValueLayout]
+           [java.lang.foreign Arena FunctionDescriptor Linker Linker$Option
+            MemoryLayout$PathElement MemorySegment StructLayout ValueLayout]
            [java.lang.invoke MethodHandle]
            [java.net InetAddress ServerSocket Socket StandardProtocolFamily
             UnixDomainSocketAddress]
@@ -35,45 +36,64 @@
   (.close ^Closeable connection))
 
 ;; Lazy FFM bindings to POSIX socket syscalls for systemd LISTEN_FDS adoption.
+(def ^:private eintr-errno 4)
+(def ^:private fd-buffer-bytes 65536)
+(def ^:private ^StructLayout capture-state-layout (Linker/captureStateLayout))
+(def ^:private ^long errno-offset
+  (.byteOffset capture-state-layout
+               (into-array MemoryLayout$PathElement
+                           [(MemoryLayout$PathElement/groupElement "errno")])))
+
 (def ^:private libc-handles
   (delay
     (let [linker (Linker/nativeLinker)
           lookup (.defaultLookup linker)
-          find-sym (fn [sym desc]
+          errno-opts (into-array Linker$Option
+                                 [(Linker$Option/captureCallState
+                                   (into-array String ["errno"]))])
+          no-opts (make-array Linker$Option 0)
+          find-sym (fn [sym desc opts]
                      (let [addr (.orElse (.find lookup sym) nil)]
                        (when-not addr
                          (throw (ex-info (str "Missing native symbol: " sym) {:symbol sym})))
-                       (.downcallHandle linker addr desc
-                                        (make-array java.lang.foreign.Linker$Option 0))))]
+                       (.downcallHandle linker addr desc opts)))]
       {:accept (find-sym "accept"
                          (FunctionDescriptor/of ValueLayout/JAVA_INT
                                                 (into-array java.lang.foreign.MemoryLayout
                                                             [ValueLayout/JAVA_INT
                                                              ValueLayout/ADDRESS
-                                                             ValueLayout/ADDRESS])))
+                                                             ValueLayout/ADDRESS]))
+                         errno-opts)
        :read (find-sym "read"
                        (FunctionDescriptor/of ValueLayout/JAVA_LONG
                                               (into-array java.lang.foreign.MemoryLayout
                                                           [ValueLayout/JAVA_INT
                                                            ValueLayout/ADDRESS
-                                                           ValueLayout/JAVA_LONG])))
+                                                           ValueLayout/JAVA_LONG]))
+                       errno-opts)
        :write (find-sym "write"
                         (FunctionDescriptor/of ValueLayout/JAVA_LONG
                                                (into-array java.lang.foreign.MemoryLayout
                                                            [ValueLayout/JAVA_INT
                                                             ValueLayout/ADDRESS
-                                                            ValueLayout/JAVA_LONG])))
+                                                            ValueLayout/JAVA_LONG]))
+                        errno-opts)
        :shutdown (find-sym "shutdown"
                            (FunctionDescriptor/of ValueLayout/JAVA_INT
                                                   (into-array java.lang.foreign.MemoryLayout
                                                               [ValueLayout/JAVA_INT
-                                                               ValueLayout/JAVA_INT])))
+                                                               ValueLayout/JAVA_INT]))
+                           no-opts)
        :close (find-sym "close"
                         (FunctionDescriptor/of ValueLayout/JAVA_INT
                                                (into-array java.lang.foreign.MemoryLayout
-                                                           [ValueLayout/JAVA_INT])))})))
+                                                           [ValueLayout/JAVA_INT]))
+                        no-opts)})))
 
-(defn- fd-input-stream [^long client-fd]
+(defn- read-errno ^long [^MemorySegment state]
+  (long (.get state ValueLayout/JAVA_INT errno-offset)))
+
+(defn- fd-input-stream [^long client-fd ^MemorySegment read-buf ^MemorySegment errno-state]
   (let [^MethodHandle read-fn (:read @libc-handles)]
     (proxy [InputStream] []
       (read
@@ -85,19 +105,22 @@
          (cond
            (zero? len) 0
            :else
-           (with-open [arena (Arena/ofConfined)]
-             (let [seg (.allocate arena (long len))]
-               (loop []
-                 (let [n (long (.invokeWithArguments read-fn (object-array [(int client-fd) seg (long len)])))]
-                   (cond
-                     (pos? n)
-                     (do
-                       (MemorySegment/copy seg ValueLayout/JAVA_BYTE 0 buf (int off) (int n))
-                       (int n))
-                     (zero? n) -1
-                     :else (throw (IOException. "Native socket read failed")))))))))))))
+           (let [chunk-len (min (int len) (int fd-buffer-bytes))]
+             (loop []
+               (let [n (long (.invokeWithArguments
+                              read-fn
+                              (object-array [errno-state (int client-fd) read-buf (long chunk-len)])))]
+                 (cond
+                   (pos? n)
+                   (do
+                     (MemorySegment/copy read-buf ValueLayout/JAVA_BYTE 0 buf (int off) (int n))
+                     (int n))
+                   (zero? n) -1
+                   (= eintr-errno (read-errno errno-state)) (recur)
+                   :else (throw (IOException. (str "Native socket read failed (errno "
+                                                   (read-errno errno-state) ")")))))))))))))
 
-(defn- fd-output-stream [^long client-fd]
+(defn- fd-output-stream [^long client-fd ^MemorySegment write-buf ^MemorySegment errno-state]
   (let [^MethodHandle write-fn (:write @libc-handles)]
     (proxy [OutputStream] []
       (write
@@ -109,23 +132,39 @@
            (.write ^OutputStream this ^bytes b 0 (alength ^bytes b))))
         ([^bytes buf off len]
          (when (pos? len)
-           (with-open [arena (Arena/ofConfined)]
-             (let [seg (.allocate arena (long len))]
-               (MemorySegment/copy buf (int off) seg ValueLayout/JAVA_BYTE 0 (int len))
-               (loop [written 0]
-                 (when (< written len)
-                   (let [slice (if (zero? written) seg (.asSlice seg (long written)))
-                         n (long (.invokeWithArguments write-fn
-                                                       (object-array [(int client-fd) slice (long (- len written))])))]
-                     (if (pos? n)
-                       (recur (+ written (int n)))
-                       (throw (IOException. "Native socket write failed"))))))))))))))
+           (loop [total-written 0]
+             (when (< total-written len)
+               (let [chunk-len (min (int (- len total-written)) (int fd-buffer-bytes))]
+                 (MemorySegment/copy buf (int (+ off total-written))
+                                     write-buf ValueLayout/JAVA_BYTE 0 chunk-len)
+                 (let [wrote
+                       (loop [written 0]
+                         (if (< written chunk-len)
+                           (let [slice (if (zero? written)
+                                         write-buf
+                                         (.asSlice write-buf (long written)))
+                                 n (long (.invokeWithArguments
+                                          write-fn
+                                          (object-array [errno-state (int client-fd)
+                                                         slice (long (- chunk-len written))])))]
+                             (cond
+                               (pos? n) (recur (+ written (int n)))
+                               (and (neg? n) (= eintr-errno (read-errno errno-state)))
+                               (recur written)
+                               :else
+                               (throw (IOException. (str "Native socket write failed (errno "
+                                                         (read-errno errno-state) ")")))))
+                           written))]
+                   (recur (+ total-written wrote))))))))))))
 
-(defrecord FdConnection [^int fd ^InputStream input-stream ^OutputStream output-stream]
+(defrecord FdConnection [^int fd ^Arena arena ^InputStream input-stream ^OutputStream output-stream]
   Closeable
   (close [_]
-    (let [^MethodHandle close-fn (:close @libc-handles)]
-      (.invokeWithArguments close-fn (object-array [(int fd)])))))
+    (try
+      (let [^MethodHandle close-fn (:close @libc-handles)]
+        (.invokeWithArguments close-fn (object-array [(int fd)])))
+      (finally
+        (.close arena)))))
 
 (defn- systemd-listen-fd []
   (let [listen-pid (some-> (System/getenv "LISTEN_PID") parse-long)
@@ -140,24 +179,41 @@
         ^MethodHandle accept-fn (:accept @libc-handles)
         ^MethodHandle shutdown-fn (:shutdown @libc-handles)
         ^MethodHandle close-fn (:close @libc-handles)
+        accept-arena (Arena/ofShared)
+        accept-errno (.allocate accept-arena capture-state-layout)
         resource (reify Closeable
                    (close [_]
                      (when (compare-and-set! closed? false true)
                        (try (.invokeWithArguments shutdown-fn (object-array [(int listen-fd) (int 2)]))
                             (catch Throwable _))
-                       (.invokeWithArguments close-fn (object-array [(int listen-fd)])))))]
+                       (try (.invokeWithArguments close-fn (object-array [(int listen-fd)]))
+                            (finally
+                              (.close accept-arena))))))]
     (->Listener
      resource
      (fn []
-       (let [client-fd (int (.invokeWithArguments accept-fn
-                                                  (object-array [(int listen-fd)
-                                                                 MemorySegment/NULL
-                                                                 MemorySegment/NULL])))]
-         (when (neg? client-fd)
-           (if @closed?
-             (throw (java.nio.channels.AsynchronousCloseException.))
-             (throw (IOException. "accept failed on systemd socket FD"))))
-         (->FdConnection client-fd (fd-input-stream client-fd) (fd-output-stream client-fd))))
+       (let [client-fd
+             (loop []
+               (let [fd (int (.invokeWithArguments
+                              accept-fn
+                              (object-array [accept-errno (int listen-fd)
+                                             MemorySegment/NULL MemorySegment/NULL])))]
+                 (if (neg? fd)
+                   (cond
+                     @closed? (throw (java.nio.channels.AsynchronousCloseException.))
+                     (= eintr-errno (read-errno accept-errno)) (recur)
+                     :else (throw (IOException. (str "accept failed on systemd socket FD (errno "
+                                                     (read-errno accept-errno) ")"))))
+                   fd)))
+             conn-arena (Arena/ofShared)
+             read-buf (.allocate conn-arena (long fd-buffer-bytes) 8)
+             write-buf (.allocate conn-arena (long fd-buffer-bytes) 8)
+             read-errno-seg (.allocate conn-arena capture-state-layout)
+             write-errno-seg (.allocate conn-arena capture-state-layout)]
+         (->FdConnection client-fd
+                         conn-arena
+                         (fd-input-stream client-fd read-buf read-errno-seg)
+                         (fd-output-stream client-fd write-buf write-errno-seg))))
      {:transport :unix
       :socket (str sock-path)
       :socket-path (str sock-path)

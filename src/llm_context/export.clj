@@ -27,7 +27,7 @@
    :entity.type/edge
    (into [:entity/type :edge/id :edge/kind :edge/target-text
           :edge/resolution :edge/confidence
-          {:edge/from [:symbol/id]} {:edge/to [:symbol/id]}]
+          {:edge/from [:symbol/id]} {:edge/to [:symbol/id :topic/id]}]
          source-pattern)
 
    :entity.type/effect
@@ -35,23 +35,24 @@
           :effect/confidence {:effect/symbol [:symbol/id]}]
          source-pattern)})
 
-(defn- flatten-reference [entity reference output-key identity-key]
-  (let [target (get entity reference)]
+(defn- flatten-reference [entity reference output-key identity-keys]
+  (let [target (get entity reference)
+        resolved (when target (some #(get target %) identity-keys))]
     (cond-> (dissoc entity reference)
-      target (assoc output-key (get target identity-key)))))
+      resolved (assoc output-key resolved))))
 
 (defn- export-record [entity]
   (case (:entity/type entity)
     :entity.type/symbol
-    (flatten-reference entity :symbol/file :symbol/file :file/id)
+    (flatten-reference entity :symbol/file :symbol/file [:file/id])
 
     :entity.type/edge
     (-> entity
-        (flatten-reference :edge/from :edge/from :symbol/id)
-        (flatten-reference :edge/to :edge/to :symbol/id))
+        (flatten-reference :edge/from :edge/from [:symbol/id])
+        (flatten-reference :edge/to :edge/to [:symbol/id :topic/id]))
 
     :entity.type/effect
-    (flatten-reference entity :effect/symbol :effect/symbol :symbol/id)
+    (flatten-reference entity :effect/symbol :effect/symbol [:symbol/id])
 
     entity))
 
@@ -93,7 +94,8 @@
         stats (query/stats graph)
         entries (graph-read/summary-entry-points db)
         effects (graph-read/summary-effects db)
-        unresolved-count (graph-read/unresolved-reference-count db)]
+        unresolved-count (+ (long (get-in stats [:reference-classification :unresolved] 0))
+                            (long (get-in stats [:reference-classification :ambiguous] 0)))]
     (str "# Semantic graph summary\n\n"
          "Generated from the Datalevin graph; no claims are inferred beyond stored facts.\n\n"
          "## Counts\n\n"
@@ -122,8 +124,9 @@
 
 (defn render [graph format]
   (case format
-    :edn (with-out-str (pprint/pprint {:schema/version schema-version
-                                      :entities (entities graph)}))
+    :edn (str (pr-str {:schema/version schema-version
+                       :entities (entities graph)})
+              "\n")
     :json (json/write-str (json-ready {:schema/version schema-version
                                        :entities (entities graph)}))
     :jsonl (str (str/join "\n" (map #(json/write-str (json-ready %))
