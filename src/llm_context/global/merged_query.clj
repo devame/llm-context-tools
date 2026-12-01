@@ -651,47 +651,16 @@
 
 (defn calibrate-overlay-semantic-scores
   "Calibrate exact float32 overlay MaxSim scores onto quantized NextPlaid base
-  scores. Applies the empirically measured ~0.878 quantization scale when both
-  pools are present, and full affine alignment only when both pools have >= 5
-  non-flat scores whose medians diverge by > 15%."
+  scores using the empirically measured ~0.878 multiplicative quantization ratio
+  when both pools are non-empty, preserving relative ordering cleanly."
   ([fresh-base ov-cands]
    (calibrate-overlay-semantic-scores fresh-base ov-cands {}))
   ([fresh-base ov-cands {:keys [quantization-scale] :or {quantization-scale 0.878}}]
    (if (or (empty? fresh-base) (empty? ov-cands))
      (vec ov-cands)
-     (let [base-scores (sort (mapv #(double (:score %)) fresh-base))
-           ov-scores (sort (mapv #(double (:score %)) ov-cands))
-           mean-sd (fn [xs]
-                     (let [n (double (count xs))
-                           mu (/ (reduce + 0.0 xs) n)
-                           sd (Math/sqrt (/ (reduce + 0.0 (map #(let [d (- % mu)] (* d d)) xs)) n))]
-                       [mu sd]))
-           median (fn [sorted-xs]
-                    (let [n (count sorted-xs)
-                          mid (quot n 2)]
-                      (if (odd? n)
-                        (double (nth sorted-xs mid))
-                        (* 0.5 (+ (double (nth sorted-xs (dec mid)))
-                                  (double (nth sorted-xs mid)))))))
-           [mu-b sd-b] (mean-sd base-scores)
-           [mu-o sd-o] (mean-sd ov-scores)
-           med-b (median base-scores)
-           med-o (median ov-scores)
-           ratio (when (and (pos? med-b) (pos? med-o))
-                   (/ med-b med-o))]
-       (if (and (>= (count base-scores) 5)
-                (>= (count ov-scores) 5)
-                (> sd-b 1.0e-4)
-                (> sd-o 1.0e-4)
-                ratio
-                (or (< ratio 0.85) (> ratio 1.15)))
-         (mapv (fn [c]
-                 (let [z (max -3.0 (min 3.5 (/ (- (double (:score c)) mu-o) sd-o)))]
-                   (assoc c :score (+ mu-b (* z sd-b)))))
-               ov-cands)
-         (let [scale (double quantization-scale)]
-           (mapv (fn [c] (assoc c :score (* (double (:score c)) scale)))
-                 ov-cands)))))))
+     (let [scale (double quantization-scale)]
+       (mapv (fn [c] (assoc c :score (* (double (:score c)) scale)))
+             ov-cands)))))
 
 (defn- fuse-merged-search
   [base-graph overlay config term semantic-attempt overlay-candidates

@@ -147,8 +147,10 @@
   (cond
     (nil? sem-raw) 0.0
     (and (>= sem-count 3) (> sem-sigma 1.0e-4))
-    (let [z (clamp (/ (- (double sem-raw) sem-mean) sem-sigma) -3.0 3.0)]
-      (sigmoid (* 1.2 (- z 0.75))))
+    (let [z (clamp (/ (- (double sem-raw) sem-mean) sem-sigma) -2.0 3.0)
+          lo (sigmoid -2.0)
+          hi (sigmoid 3.0)]
+      (clamp (/ (- (sigmoid z) lo) (- hi lo)) 0.0 1.0))
     (> sem-max sem-min) (/ (- (double sem-raw) sem-min) (- sem-max sem-min))
     (pos? sem-max) (/ (double sem-raw) sem-max)
     :else 0.0))
@@ -396,7 +398,7 @@
                               (reduce max 0.0))
                          0.0)
           prf-res (if (and score-aware? prose-query? (>= (count tier2-entries) 3)
-                           (< max-top3-cov 0.65))
+                           (< max-top3-cov 0.55))
                     (prf/feedback-scores
                      stage1-entries terms corpus-stats field-token-map
                      {:production-only? (get opts :production-only? true)
