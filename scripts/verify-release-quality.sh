@@ -114,4 +114,21 @@ java --enable-native-access=ALL-UNNAMED -cp "$JAR_PATH" clojure.main \
   "$INCREMENTAL_PROJECT" "$FULL_PROJECT" \
   "$TEMP_DIR/incremental.edn" "$TEMP_DIR/full.edn"
 
+java --enable-native-access=ALL-UNNAMED \
+  -Dllm.context.corpus.path="$ROOT_DIR/bench/retrieval-corpus/queries.edn" \
+  -cp "$JAR_PATH" clojure.main -e '
+    (require (quote llm-context.config)
+             (quote llm-context.semantic.evaluation))
+    (let [defaults (llm-context.config/defaults)
+          _ (llm-context.config/validate! defaults)
+          corpus (llm-context.semantic.evaluation/read-corpus-data
+                   (System/getProperty "llm.context.corpus.path"))]
+      (when (contains? (:semantic defaults) :visibility-finalizer)
+        (throw (ex-info "Deprecated :visibility-finalizer present in default config" {})))
+      (when (contains? (get-in defaults [:context :candidate-reranker]) :mode)
+        (throw (ex-info "Deprecated :candidate-reranker/:mode present in default config" {})))
+      (when (not= 2 (:corpus/version corpus))
+        (throw (ex-info "Expected corpus v2 in bench/retrieval-corpus/queries.edn"
+                        {:version (:corpus/version corpus)}))))'
+
 echo "Release quality gate passed for llm-context $EXPECTED_VERSION, graph format $EXPECTED_GRAPH_FORMAT"

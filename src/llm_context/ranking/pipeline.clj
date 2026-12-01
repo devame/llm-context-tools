@@ -7,6 +7,7 @@
             [llm-context.intent :as intent]
             [llm-context.intent.reranker :as learned-reranker]
             [llm-context.lexical :as lexical]
+            [llm-context.ranking.constants :as constants]
             [llm-context.semantic.hybrid :as hybrid]
             [llm-context.source-role :as source-role]))
 
@@ -42,14 +43,11 @@
 (defn router-strategy-for-search
   "Select a confident router advisory shape (:lookup, :flow, :set) when
   automatic multi-seed planning or hybrid prose retrieval is active."
-  [config term plan mode intent-advisory intent-rerank?]
-  (let [minimum-margin (get-in config [:context :query-router :minimum-margin])
-        router-margin (if intent-rerank?
-                        minimum-margin
-                        (max 0.05 (double (or minimum-margin 0.02))))]
+  [config term plan mode intent-advisory]
+  (let [minimum-margin (get-in config [:context :query-router :minimum-margin])]
     (when (or (= :auto (:requested-seed-mode plan))
               (and (= :hybrid mode) (prose-search-query? term)))
-      (intent/confident-advisory-shape intent-advisory router-margin))))
+      (intent/confident-advisory-shape intent-advisory minimum-margin))))
 
 (defn rank-lexical-candidates
   "Score lexical candidates with corpus-IDF BM25F and caller-supplied auxiliary
@@ -57,15 +55,15 @@
   alias damping on non-exact hits, collapse dual platforms, and bound to `limit`."
   [term candidates {:keys [corpus-stats query-terms field-tokens-fn aux-score-fn
                            blend-fn exact-ids limit strip-keys
-                           lit-cov-weight lit-aux-weight bm25f-weight aux-weight]
-                    :or {lit-cov-weight 0.90
-                         lit-aux-weight 0.10
-                         bm25f-weight 0.85
-                         aux-weight 0.15}}]
+                           lit-cov-weight lit-aux-weight bm25f-weight aux-weight]}]
   (let [candidates (vec candidates)]
     (if (empty? candidates)
       []
-      (let [{:keys [positive contrastive?]} (lexical/split-contrastive-query term)
+      (let [lit-cov-weight (or lit-cov-weight constants/lexical-lit-coverage-weight)
+            lit-aux-weight (or lit-aux-weight constants/lexical-lit-aux-weight)
+            bm25f-weight (or bm25f-weight constants/lexical-bm25f-weight)
+            aux-weight (or aux-weight constants/lexical-aux-weight)
+            {:keys [positive contrastive?]} (lexical/split-contrastive-query term)
             pos-term (if contrastive? positive term)
             terms (vec (or query-terms (lexical/query-terms pos-term)))
             idf-weights (lexical/corpus-idf corpus-stats terms)
@@ -102,9 +100,11 @@
                                        (/ (double bm25f) max-bm25f)
                                        0.0)
                           shape-bonus (lexical/intent-shape-bonus term cand)
-                          lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
+                          lit-bonus (+ (* constants/lexical-lit-repeat-step
+                                          (min constants/lexical-lit-repeat-cap
+                                               (max 0 (dec lit-count))))
                                        (if (and lit? (lexical/verbatim-literal-match? term cand))
-                                         0.08
+                                         constants/lexical-verbatim-lit-bonus
                                          0.0))
                           flat-cov (if lit?
                                      (lexical/corpus-flat-coverage terms idf-weights ft)
@@ -306,9 +306,9 @@
                   :reranker (select-keys
                              reranked
                              [:provider :status :reason :detail :model
-                              :model-revision :mode :candidate-count
+                              :model-revision :candidate-count
                               :cache-hits :cache-misses :latency-ms
-                              :would-reorder? :reordered?])
+                              :reordered?])
                   :structural-qualification
                   {:provider (:provider qualified)
                    :status (:status qualified)

@@ -1,5 +1,6 @@
 (ns llm-context.ltr-test
   (:require [clojure.test :refer [deftest is testing]]
+            [llm-context.ablation :as ablation]
             [llm-context.ltr :as ltr]
             [llm-context.semantic.hybrid :as hybrid]))
 
@@ -106,3 +107,40 @@
     (is (= cv-1 cv-2))
     (is (= ["app/tier0-exact" "app/tier1-lit" "app/tier2-huge"]
            (mapv :id ranked-tiers)))))
+
+(deftest ablation-identifies-informative-and-zero-impact-signals
+  (let [mk-cand (fn [id lex-rrf cal-sem norm-bm25f]
+                  {:id id
+                   :qualified-name id
+                   :score lex-rrf
+                   :features {:tier 2
+                              :score-aware? true
+                              :prose-query? true
+                              :lex-rrf lex-rrf
+                              :sem-rrf (* 0.5 lex-rrf)
+                              :lit-bonus 0.0
+                              :cal-sem cal-sem
+                              :norm-bm25f norm-bm25f
+                              :field-cov 0.5
+                              :shape-bonus 0.0
+                              :ppr 0.0 :hub 0.0 :prf 0.0
+                              :prod-callers 0 :caller-centrality 0.0
+                              :has-caller-counts? true
+                              :private? false :container? false :alias? false
+                              :contrastive-penalty? false :set-eligible? false
+                              :lookup-strategy? false :flow-strategy? false
+                              :term-count 4}})
+        dataset [{:id :q1
+                  :query "find semantic signal handler"
+                  :relevance [{:qualified-name "q1/pos" :grade 3}]
+                  :hard-negatives [{:qualified-name "q1/neg"}]
+                  :candidates [(mk-cand "q1/pos" 0.055 1.0 0.0)
+                               (mk-cand "q1/neg" 0.045 0.0 0.8)]}]
+        res (ablation/ablate-dataset dataset)
+        zero-set (set (:zero-impact-groups res))
+        top-drop (first (:ablations res))]
+    (is (= 1.0 (get-in res [:baseline :ndcg])))
+    (is (= :semantic (:group top-drop)))
+    (is (neg? (:delta-ndcg top-drop)))
+    (is (not (contains? zero-set :semantic)))
+    (is (every? zero-set [:ppr :hub :prf :set-bonus :alias-damping :contrastive-damping]))))

@@ -181,9 +181,6 @@
     (not (boolean? (:enabled reranker)))
     (conj ":context/:candidate-reranker/:enabled must be true or false")
 
-    (not (contains? #{:shadow :blend :enforce} (:mode reranker)))
-    (conj ":context/:candidate-reranker/:mode must be :shadow, :blend, or :enforce")
-
     (not (and (number? (:blend-weight reranker))
               (<= 0.0 (double (:blend-weight reranker)) 1.0)))
     (conj ":context/:candidate-reranker/:blend-weight must be between 0.0 and 1.0")

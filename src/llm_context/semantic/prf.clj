@@ -2,6 +2,7 @@
   "In-memory RM3/Bo1 pseudo-relevance feedback expansion over Stage-1 candidates."
   (:require [clojure.string :as str]
             [llm-context.lexical :as lexical]
+            [llm-context.ranking.constants :as constants]
             [llm-context.source-role :as source-role]))
 
 (def ^:private container-kinds
@@ -25,7 +26,7 @@
 
 (defn- candidate-term? [query-term-set t]
   (and (string? t)
-       (>= (count t) 3)
+       (>= (count t) constants/prf-min-term-length)
        (not (re-matches #"\d+" t))
        (not (contains? query-term-set t))
        (not (contains? code-boilerplate-terms t))
@@ -40,7 +41,7 @@
       (let [mean (/ (reduce + 0.0 scores) (double n))
             var (/ (reduce + 0.0 (map #(let [d (- (double %) mean)] (* d d)) scores))
                    (double n))
-            temp (max 0.02 (Math/sqrt var))
+            temp (max constants/prf-softmax-temp-floor (Math/sqrt var))
             max-s (reduce max Double/NEGATIVE_INFINITY scores)
             exps (mapv #(Math/exp (max -20.0 (min 0.0 (/ (- (double %) max-s) temp)))) scores)
             total (double (reduce + 0.0 exps))]
@@ -72,9 +73,10 @@
   ([entries query-terms corpus-stats field-token-map]
    (extract-feedback-terms entries query-terms corpus-stats field-token-map {}))
   ([entries query-terms corpus-stats field-token-map
-    {:keys [production-only? source-role-overrides top-docs expansion-terms]
-     :or {top-docs 3 expansion-terms 4}}]
-   (let [qset (set query-terms)
+    {:keys [production-only? source-role-overrides top-docs expansion-terms]}]
+   (let [top-docs (or top-docs constants/prf-default-top-docs)
+         expansion-terms (or expansion-terms constants/prf-default-expansion-terms)
+         qset (set query-terms)
          pool (eligible-feedback-pool entries production-only? source-role-overrides)]
      (if (or (< (count pool) 3) (empty? qset))
        {}
@@ -104,7 +106,8 @@
                      (if (pos? doc-count)
                        (let [df (long (get df-map t 0))]
                          (when (and (or (< doc-count 10) (>= df 2))
-                                    (or (< doc-count 4) (<= df (* 0.25 (double doc-count)))))
+                                    (or (< doc-count 4)
+                                        (<= df (* constants/prf-max-df-fraction (double doc-count)))))
                            t))
                        t))
                    rm1-raw)
@@ -131,9 +134,9 @@
   [0, 1] for Stage-1 candidates plus compact telemetry."
   ([entries query-terms corpus-stats field-token-map]
    (feedback-scores entries query-terms corpus-stats field-token-map {}))
-  ([entries query-terms corpus-stats field-token-map
-    {:keys [top-docs] :or {top-docs 3} :as opts}]
-   (let [term-weights (extract-feedback-terms
+  ([entries query-terms corpus-stats field-token-map {:keys [top-docs] :as opts}]
+   (let [top-docs (or top-docs constants/prf-default-top-docs)
+         term-weights (extract-feedback-terms
                        entries query-terms corpus-stats field-token-map opts)]
      (if (empty? term-weights)
        {:scores {}

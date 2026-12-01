@@ -4,6 +4,7 @@
             [clojure.string :as str]
             [llm-context.graph.read :as graph-read]
             [llm-context.lexical :as lexical]
+            [llm-context.ranking.constants :as constants]
             [llm-context.semantic.document :as document]
             [llm-context.semantic.graph-propagation :as graph-propagation]
             [llm-context.semantic.index :as index]
@@ -16,7 +17,7 @@
 
 ;; Smaller k keeps top-ranked single-channel hits ahead of noisy tail hits
 ;; that appear near rank 30+ in both FTS and LateOn.
-(def rrf-k 8.0)
+(def rrf-k constants/rrf-k)
 
 (def collapse-platforms lexical/collapse-platforms)
 
@@ -71,7 +72,8 @@
                     s1 (double (or (:score top) 0.0))
                     s2 (double (or (:score second-cand) 0.0))]
                 (if (and second-cand (pos? s1) (pos? s2))
-                  (assoc top :score (* s1 (+ 1.0 (* 0.04 (min 1.0 (/ s2 s1))))))
+                  (assoc top :score (* s1 (+ 1.0 (* constants/chunk-secondary-boost
+                                                    (min 1.0 (/ s2 s1))))))
                   top))))
        (sort-by (juxt (comp - #(double (or (:score %) 0.0)))
                       (comp :symbol-id candidate-metadata)))
@@ -95,21 +97,7 @@
 (def default-ranking-weights
   "Centralized Tier-2 linear, propagation, and damping weights exposed for
   coordinate-ascent LTR tuning and `--explain` diagnostics."
-  {:sem-scale-prose 0.040
-   :sem-scale-short 0.025
-   :bm25f-weight 0.035
-   :field-cov-weight 0.020
-   :shape-weight 0.15
-   :ppr-weight 0.030
-   :hub-weight 0.025
-   :prf-weight 0.018
-   :set-bonus-weight 0.015
-   :centrality-scale 0.03
-   :private-mult 0.98
-   :container-damp-prose 0.70
-   :container-damp-short 0.85
-   :alias-damp 0.72
-   :contrastive-damp 0.85})
+  constants/default-ranking-weights)
 
 (defn- caller-multipliers
   [rw score-aware? exact? lit? has-caller-counts? private? caller-centrality]
@@ -140,7 +128,8 @@
             field-cov (double (or (:field-cov features) 0.0))
             lex-factor (double (or (:lex-factor features)
                                    (if prose-query?
-                                     (min 1.0 (+ 0.25 (* 1.5 field-cov)))
+                                     (min 1.0 (+ constants/prose-lex-factor-base
+                                                 (* constants/prose-lex-factor-slope field-cov)))
                                      1.0)))
             {:keys [priv-mult centrality-mult]}
             (caller-multipliers rw true false false
@@ -149,8 +138,12 @@
                                 (:caller-centrality features))
             base-bm25f-w (double (:bm25f-weight rw))
             base-cov-w (double (:field-cov-weight rw))
-            bm25f-w (if lookup-strategy? (* 1.08 base-bm25f-w) base-bm25f-w)
-            cov-w (if lookup-strategy? (* 1.08 base-cov-w) base-cov-w)
+            bm25f-w (if lookup-strategy?
+                      (* constants/lookup-lexical-boost base-bm25f-w)
+                      base-bm25f-w)
+            cov-w (if lookup-strategy?
+                    (* constants/lookup-lexical-boost base-cov-w)
+                    base-cov-w)
             sem-scale (if prose-query?
                         (double (:sem-scale-prose rw))
                         (double (:sem-scale-short rw)))
@@ -197,7 +190,7 @@
             ppr-score (double (or (:ppr features) 0.0))
             hub-score (double (or (:hub features) 0.0))
             prf-score (double (or (:prf features) 0.0))
-            prop-mult (if flow-strategy? 1.20 1.0)
+            prop-mult (if flow-strategy? constants/flow-propagation-multiplier 1.0)
             prop-bonus (if score-aware?
                          (* priv-mult centrality-mult prop-mult
                             (+ (* (double (:ppr-weight rw)) ppr-score)
@@ -307,25 +300,25 @@
   "Estimate post-retrieval channel confidence from shift-invariant top-k margin
   and top-1 standardized peakedness over positive scores."
   [scores]
-  (let [top20 (->> scores
-                   (keep (fn [x]
-                           (when (number? x)
-                             (let [d (double x)]
-                               (when (pos? d) d)))))
-                   (sort >)
-                   (take 20)
-                   vec)
-        n (count top20)]
+  (let [top-scores (->> scores
+                        (keep (fn [x]
+                                (when (number? x)
+                                  (let [d (double x)]
+                                    (when (pos? d) d)))))
+                        (sort >)
+                        (take constants/qpp-top-k)
+                        vec)
+        n (count top-scores)]
     (when (>= n 2)
-      (let [{:keys [mean sigma]} (mean-and-sigma top20)
-            s1 (double (first top20))
-            sk (double (nth top20 (dec (min 5 n))))
+      (let [{:keys [mean sigma]} (mean-and-sigma top-scores)
+            s1 (double (first top-scores))
+            sk (double (nth top-scores (dec (min 5 n))))
             denom (max 1.0e-6 sigma)
             top1-z (/ (- s1 mean) denom)
             margin (/ (- s1 sk) denom)
             conf (clamp (+ (* 0.60 (sigmoid (- margin 1.0)))
                            (* 0.40 (sigmoid (- top1-z 1.5))))
-                        0.20
+                        constants/qpp-conf-floor
                         0.95)]
         {:top1-z top1-z :margin margin :conf conf :sample-size n}))))
 
@@ -443,19 +436,28 @@
           sem-qpp (when (and score-aware? prose-query?)
                     (channel-qpp sem-values))
           qpp-ratio (when (and lex-qpp sem-qpp)
-                      (clamp (/ (:conf sem-qpp) (max 0.20 (:conf lex-qpp))) 0.80 1.25))
+                      (clamp (/ (:conf sem-qpp)
+                                (max constants/qpp-conf-floor (:conf lex-qpp)))
+                             constants/qpp-ratio-min
+                             constants/qpp-ratio-max))
           base-sem-weight (if (and (seq lex-keys) (seq sem-keys) prose-query?)
                             (if qpp-ratio
-                              (clamp (* 1.60 (Math/sqrt qpp-ratio)) 1.40 1.85)
-                              1.60)
+                              (clamp (* constants/prose-sem-weight-base (Math/sqrt qpp-ratio))
+                                     constants/prose-sem-weight-min
+                                     constants/prose-sem-weight-max)
+                              constants/prose-sem-weight-base)
                             1.0)
           base-lex-weight (if (and (seq lex-keys) (seq sem-keys) prose-query? qpp-ratio)
-                            (clamp (/ 1.0 (Math/sqrt qpp-ratio)) 0.85 1.15)
+                            (clamp (/ 1.0 (Math/sqrt qpp-ratio))
+                                   constants/prose-lex-weight-min
+                                   constants/prose-lex-weight-max)
                             1.0)
           lookup-strategy? (and score-aware? prose-query? (= :lookup router-strategy))
           flow-strategy? (and score-aware? prose-query? (= :flow router-strategy))
           set-strategy? (and score-aware? prose-query? (= :set router-strategy))
-          semantic-weight (if lookup-strategy? (* 0.94 base-sem-weight) base-sem-weight)
+          semantic-weight (if lookup-strategy?
+                            (* constants/lookup-sem-weight-multiplier base-sem-weight)
+                            base-sem-weight)
           stage1-entries
           (mapv
            (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
@@ -469,17 +471,20 @@
                    verbatim-lit? (and lit?
                                       (boolean (some #(lexical/verbatim-literal-match? term %)
                                                      syms-for-k)))
-                   verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
+                   verbatim-lit-bonus (if verbatim-lit? constants/hybrid-verbatim-lit-bonus 0.0)
                    lit-spec-bonus (if lit?
-                                    (* 0.25 (lexical/literal-specificity lit-count enriched))
+                                    (* constants/hybrid-lit-specificity-weight
+                                       (lexical/literal-specificity lit-count enriched))
                                     0.0)
-                   lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
+                   lit-bonus (+ (* constants/hybrid-lit-repeat-step
+                                   (min constants/hybrid-lit-repeat-cap
+                                        (max 0 (dec lit-count))))
                                 verbatim-lit-bonus
                                 lit-spec-bonus)
                    lit-lex-priority? (and lit? single-token-query?
                                           (seq lex-keys) (seq sem-keys))
-                   lex-weight (if lit-lex-priority? 1.8 base-lex-weight)
-                   sem-weight (if lit-lex-priority? 0.25 semantic-weight)
+                   lex-weight (if lit-lex-priority? constants/lit-lex-priority-weight base-lex-weight)
+                   sem-weight (if lit-lex-priority? constants/lit-sem-priority-weight semantic-weight)
                    lex-rrf (* lex-weight (get lex-scores k 0.0))
                    sem-rrf (* sem-weight (get sem-scores k 0.0))
                    has-caller-counts? (boolean caller-counts)
@@ -487,7 +492,7 @@
                                   (long (reduce max 0 (map #(long (get caller-counts % 0)) ids-for-k)))
                                   0)
                    caller-centrality (if (and score-aware? (not exact?) (not lit?) has-caller-counts?)
-                                       (min 2.5 (Math/log1p (double prod-callers)))
+                                       (min constants/caller-centrality-cap (Math/log1p (double prod-callers)))
                                        0.0)
                    {:keys [priv-mult centrality-mult]}
                    (caller-multipliers rw score-aware? exact? lit? has-caller-counts?
@@ -506,7 +511,8 @@
                                 0.0)
                    lex-factor (if (and score-aware? (not exact?) (not lit?))
                                 (if prose-query?
-                                  (min 1.0 (+ 0.25 (* 1.5 field-cov)))
+                                  (min 1.0 (+ constants/prose-lex-factor-base
+                                              (* constants/prose-lex-factor-slope field-cov)))
                                   1.0)
                                 0.0)
                    cal-sem (if (and score-aware? (not exact?) (not lit?))
@@ -569,7 +575,7 @@
                               (reduce max 0.0))
                          0.0)
           prf-res (if (and score-aware? prose-query? (>= (count tier2-entries) 3)
-                           (< max-top3-cov 0.55))
+                           (< max-top3-cov constants/prf-max-top3-coverage))
                     (prf/feedback-scores
                      stage1-entries terms corpus-stats field-token-map
                      {:production-only? (get opts :production-only? true)
@@ -590,7 +596,8 @@
                         set-eligible? (boolean
                                        (and set-strategy? (not exact?) (not lit?)
                                             (or (some #(contains? aggregate-symbol-ids %) ids-for-k)
-                                                (and (>= hub-score 0.4) (pos? (double shape-bonus))))))
+                                                (and (>= hub-score constants/set-hub-threshold)
+                                                     (pos? (double shape-bonus))))))
                         contrastive-penalty? (boolean
                                               (and apply-contrastive? (= 2 tier)
                                                    (let [ft (get field-token-map k)]

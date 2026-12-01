@@ -3,7 +3,8 @@
   light suffix stemming, full-text query expansion, and a term-coverage score
   that is comparable across the base index and workspace overlays."
   (:require [clojure.set :as set]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [llm-context.ranking.constants :as constants]))
 
 (def ^:private stop-words
   #{"a" "an" "and" "are" "as" "at" "be" "by" "can" "do" "does" "for" "from"
@@ -307,16 +308,9 @@
       (/ (double lit-count) (+ 4.0 (double total)))
       0.0)))
 
-(def bm25f-field-specs
-  [[:name 4.0 0.50]
-   [:qname 2.5 0.50]
-   [:doc 2.0 0.75]
-   [:lits 1.8 0.75]
-   [:file 1.5 0.50]
-   [:sig 1.2 0.50]
-   [:body 1.2 0.75]])
+(def bm25f-field-specs constants/bm25f-field-specs)
 
-(def bm25f-k1 1.2)
+(def bm25f-k1 constants/bm25f-k1)
 
 (defn- symbol-file-str [symbol]
   (let [file-v (or (:file symbol) (:symbol/file symbol))]
@@ -443,7 +437,7 @@
                          den (+ df 0.5)
                          idf (Math/log (+ 1.0 (/ num den)))
                          adj (if (and downweight-meta? (contains? meta-query-terms t))
-                               (* 0.25 idf)
+                               (* constants/meta-term-idf-multiplier idf)
                                idf)]
                      [t adj])))
             terms))))
@@ -458,7 +452,7 @@
       (if (>= i n)
         false
         (let [tok (nth tokens i)]
-          (if (and (= tok b) (pos? (- i last-a)) (<= (- i last-a) 2))
+          (if (and (= tok b) (pos? (- i last-a)) (<= (- i last-a) constants/bigram-window))
             true
             (recur (inc i) (if (= tok a) i last-a))))))))
 
@@ -472,12 +466,14 @@
           (reduce (fn [acc [a b]]
                     (if (some #(ordered-pair-present? (get field-tokens %) a b)
                               bigram-fields)
-                      (+ acc (* 0.25 (* 0.5 (+ (double (get idf-weights a 1.0))
-                                               (double (get idf-weights b 1.0))))))
+                      (+ acc (* constants/bigram-weight
+                                (* 0.5 (+ (double (get idf-weights a 1.0))
+                                          (double (get idf-weights b 1.0))))))
                       acc))
                   0.0
                   (partition 2 1 terms))
-          cap (* 0.5 (reduce + 0.0 (map #(double (get idf-weights % 1.0)) terms)))]
+          cap (* constants/bigram-cap-fraction
+                 (reduce + 0.0 (map #(double (get idf-weights % 1.0)) terms)))]
       (min cap raw-bonus))))
 
 (defn bm25f-score
@@ -509,7 +505,7 @@
                                         (let [exact-tf (long (get freqs t 0))
                                               tf (cond
                                                    (pos? exact-tf) (double exact-tf)
-                                                   (and long-t? (some #(str/starts-with? % t) toks)) 0.4
+                                                   (and long-t? (some #(str/starts-with? % t) toks)) constants/prefix-bm25f-tf
                                                    :else 0.0)]
                                           (if (pos? tf)
                                             (+ ptf (/ (* weight tf) norm))
@@ -527,13 +523,7 @@
           (+ term-sum (bigram-bonus terms idf-weights field-tokens)))))))
 
 (def ^:private coverage-field-weights
-  [[:name 1.0]
-   [:qname 0.80]
-   [:doc 0.75]
-   [:file 0.60]
-   [:body 0.55]
-   [:sig 0.50]
-   [:lits 0.45]])
+  constants/coverage-field-weights)
 
 (defn corpus-idf-coverage
   "Corpus-IDF-weighted fraction of query `terms` matched across symbol fields
@@ -560,7 +550,8 @@
                                 (cond
                                   (<= fw best) best
                                   (contains? fset t) fw
-                                  (and long-t? (some #(str/starts-with? % t) fset)) (* 0.8 fw)
+                                  (and long-t? (some #(str/starts-with? % t) fset))
+                                  (* constants/prefix-coverage-multiplier fw)
                                   :else best)))
                             0.0
                             coverage-field-weights)]
@@ -585,7 +576,8 @@
                 long-t? (>= (count t) 5)
                 hit (cond
                       (contains? all-stems t) 1.0
-                      (and long-t? (some #(str/starts-with? % t) all-stems)) 0.8
+                      (and long-t? (some #(str/starts-with? % t) all-stems))
+                      constants/prefix-coverage-multiplier
                       :else 0.0)]
             (recur (rest remaining)
                    (+ matched (* w hit))
@@ -611,15 +603,15 @@
       (cond-> 0.0
         (and (str/ends-with? sym-name "?")
              (boolean (re-find predicate-intent-pattern q)))
-        (+ 0.06)
+        (+ constants/shape-bonus-predicate)
 
         (and (str/ends-with? sym-name "!")
              (boolean (re-find mutation-intent-pattern q)))
-        (+ 0.04)
+        (+ constants/shape-bonus-mutation)
 
         (and (str/includes? sym-name "->")
              (boolean (re-find conversion-intent-pattern q)))
-        (+ 0.04)))))
+        (+ constants/shape-bonus-conversion)))))
 
 (defn coverage
   "Fraction of `terms` (from `query-terms`) that occur as a word prefix in the

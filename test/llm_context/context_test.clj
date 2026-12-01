@@ -581,7 +581,7 @@
                    :requested-source-preference :production
                    :resolved-source-preference :production
                    :source-preference-reason :explicit-preference
-                   :reranker {:provider :mixedbread :status :shadow :latency-ms 12
+                   :reranker {:provider :mixedbread :status :applied :latency-ms 12
                               :candidate-count 5 :cache-hits 1 :cache-misses 4}
                    :query-plan {:shape :adaptive :seed-mode :multi :max-seeds 4
                                 :planning-authority :shape-neutral-fallback

@@ -2,13 +2,11 @@
   "Query-conditioned 1-2 hop Personalized PageRank (PPR) and HITS Hub-Authority
   scoring over bounded Stage-1 candidate subgraphs."
   (:require [llm-context.lexical :as lexical]
+            [llm-context.ranking.constants :as constants]
             [llm-context.source-role :as source-role]))
 
 (def edge-kind-weights
-  {:edge.kind/calls 1.0
-   :edge.kind/macro-invokes 0.9
-   :edge.kind/references 0.5
-   :edge.kind/topic-bridge 0.7})
+  constants/edge-kind-weights)
 
 (def ^:private direct-edge-kinds
   #{:edge.kind/calls :edge.kind/macro-invokes :edge.kind/references})
@@ -21,10 +19,6 @@
 
 (def ^:private container-kinds
   #{:symbol.kind/namespace :symbol.kind/module})
-
-(def ^:private ppr-alpha 0.55)
-(def ^:private max-topic-bridge-fanout 24)
-(def ^:private max-ppr-seeds 20)
 
 (defn- entry-key [entry]
   (or (:k entry) (lexical/canonical-key (or (:enriched entry) entry))))
@@ -47,13 +41,13 @@
   (let [w (double weight)]
     (-> adj
         (update-in [from-k to-k] (fnil + 0.0) w)
-        (update-in [to-k from-k] (fnil + 0.0) (* 0.65 w)))))
+        (update-in [to-k from-k] (fnil + 0.0) (* constants/ppr-reverse-edge-weight w)))))
 
 (defn- seed-distribution [eligible]
   (let [top-seeds (->> eligible
                        (sort-by (juxt (comp - #(double (or (:stage1-score %) 0.0)))
                                       #(str (entry-key %))))
-                       (take max-ppr-seeds)
+                       (take constants/max-ppr-seeds)
                        vec)]
     (if (empty? top-seeds)
       {}
@@ -72,12 +66,13 @@
             (into {} (map (fn [e] [(entry-key e) u])) top-seeds)))))))
 
 (defn- ppr-step [p0 out-adj out-degrees dist]
-  (let [acc (reduce-kv
+  (let [alpha constants/ppr-alpha
+        acc (reduce-kv
              (fn [m u r-u]
                (if (pos? (double r-u))
                  (if-let [nbrs (get out-adj u)]
-                   (let [denom (+ (double (get out-degrees u 0.0)) 2.0)
-                         scale (/ (* (- 1.0 ppr-alpha) (double r-u)) denom)]
+                   (let [denom (+ (double (get out-degrees u 0.0)) constants/ppr-degree-smoothing)
+                         scale (/ (* (- 1.0 alpha) (double r-u)) denom)]
                      (reduce-kv (fn [inner v w]
                                   (assoc inner v (+ (double (get inner v 0.0))
                                                     (* scale (double w)))))
@@ -88,7 +83,7 @@
              {}
              dist)]
     (reduce-kv (fn [m k p]
-                 (assoc m k (+ (double (get m k 0.0)) (* ppr-alpha (double p)))))
+                 (assoc m k (+ (double (get m k 0.0)) (* alpha (double p)))))
                acc
                p0)))
 
@@ -139,7 +134,7 @@
              (reduce-kv
               (fn [adj _ members]
                 (let [ks (vec members)]
-                  (if (or (< (count ks) 2) (> (count ks) max-topic-bridge-fanout))
+                  (if (or (< (count ks) 2) (> (count ks) constants/max-topic-bridge-fanout))
                     adj
                     (reduce (fn [a u]
                               (reduce (fn [inner v]
@@ -173,7 +168,7 @@
                    (keep (fn [e]
                            (let [k (entry-key e)
                                  gain (max 0.0 (- (double (get r2 k 0.0))
-                                                  (* ppr-alpha (double (get p0 k 0.0)))))]
+                                                  (* constants/ppr-alpha (double (get p0 k 0.0)))))]
                              (when (pos? gain)
                                [k gain]))))
                    eligible)

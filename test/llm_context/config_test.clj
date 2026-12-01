@@ -42,7 +42,7 @@
     (is (true? (get-in loaded [:context :intent-rerank])))
     (is (= 100 (get-in loaded [:context :intent-candidate-count])))
     (is (true? (get-in loaded [:context :candidate-reranker :enabled])))
-    (is (= :blend (get-in loaded [:context :candidate-reranker :mode])))
+    (is (not (contains? (get-in loaded [:context :candidate-reranker]) :mode)))
     (is (= 0.22 (get-in loaded [:context :candidate-reranker :blend-weight])))
     (is (true? (get-in loaded [:context :candidate-reranker :search-enabled])))
     (is (= 15 (get-in loaded [:context :candidate-reranker

@@ -11,6 +11,7 @@
             [llm-context.global.overlay-semantic :as overlay-semantic]
             [llm-context.graph.read :as graph-read]
             [llm-context.query :as query]
+            [llm-context.ranking.constants :as constants]
             [llm-context.ranking.pipeline :as pipeline]
             [llm-context.semantic.document :as document]
             [llm-context.semantic.hybrid :as hybrid]
@@ -164,7 +165,7 @@
          :aux-score-fn #(/ 1.0 (inc (double (::rank %))))
          :strip-keys [::rank]
          :lit-cov-weight 1.0
-         :lit-aux-weight 0.15
+         :lit-aux-weight constants/lexical-merged-lit-aux-weight
          :limit limit})))))
 
 (defn symbol-suggestions [base-graph overlay term]
@@ -553,10 +554,10 @@
   preserving relative ordering cleanly."
   ([fresh-base ov-cands]
    (calibrate-overlay-semantic-scores fresh-base ov-cands {}))
-  ([fresh-base ov-cands {:keys [quantization-scale] :or {quantization-scale 0.99}}]
+  ([fresh-base ov-cands {:keys [quantization-scale]}]
    (if (or (empty? fresh-base) (empty? ov-cands))
      (vec ov-cands)
-     (let [scale (double quantization-scale)]
+     (let [scale (double (or quantization-scale constants/overlay-semantic-quantization-scale))]
        (mapv (fn [c] (assoc c :score (* (double (:score c)) scale)))
              ov-cands)))))
 
@@ -645,7 +646,7 @@
                                                              (take 25 semantic-ids))))))
                 pref-resolved (:resolved (source-role/resolve-preference source-preference term))
                 router-strategy (pipeline/router-strategy-for-search
-                                 config term plan mode intent-advisory intent-rerank?)
+                                 config term plan mode intent-advisory)
                 agg-for-all (when (and (= :hybrid mode) (= :set router-strategy))
                               (graph-read/aggregates-for-symbols db all-ids))
                 aggregate-symbol-ids (when agg-for-all (set (keys agg-for-all)))

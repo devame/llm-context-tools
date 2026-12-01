@@ -99,7 +99,6 @@
   :intent-candidate-count 100
   :candidate-reranker
   {:enabled true
-   :mode :blend
    :blend-weight 0.22
    :candidate-count 30
    :query-timeout-ms 5000

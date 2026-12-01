@@ -3,6 +3,7 @@
   ordering is model-owned; deterministic structural checks happen later."
   (:require [clojure.string :as str]
             [llm-context.lexical :as lexical]
+            [llm-context.ranking.constants :as constants]
             [llm-context.semantic.next-plaid :as next-plaid])
   (:import [java.util LinkedHashMap Map]))
 
@@ -176,51 +177,47 @@
 (defn- sigmoid [z]
   (/ 1.0 (+ 1.0 (Math/exp (- (double z))))))
 
-(def ^:private learned-sigma-floor 0.012)
-
 (defn- z-sigmoid-probs
-  ([xs] (z-sigmoid-probs xs 1.0e-4))
+  ([xs] (z-sigmoid-probs xs constants/reranker-sigma-epsilon))
   ([xs sigma-floor]
    (let [{:keys [mean sigma]} (z-stats xs)]
-     (if (<= sigma 1.0e-4)
+     (if (<= sigma constants/reranker-sigma-epsilon)
        (vec (repeat (count xs) 0.5))
-       (let [eff-sigma (max sigma (double sigma-floor))]
+       (let [eff-sigma (max sigma (double sigma-floor))
+             z-clip constants/reranker-z-clip]
          (mapv (fn [x]
-                 (let [z (max -3.0 (min 3.0 (/ (- (double x) mean) eff-sigma)))]
+                 (let [z (max (- z-clip) (min z-clip (/ (- (double x) mean) eff-sigma)))]
                    (sigmoid z)))
                xs))))))
 
-(defn- order-group [group mode blend-w]
+(defn- order-group [group blend-w]
   (let [learned-vals (mapv #(double (:learned-score % 0.0)) group)
         {:keys [mean sigma]} (z-stats learned-vals)
-        eff-sigma (if (> sigma 1.0e-4) (max sigma learned-sigma-floor) 0.0)
+        sigma-floor constants/reranker-learned-sigma-floor
+        eps constants/reranker-sigma-epsilon
+        eff-sigma (if (> sigma eps) (max sigma sigma-floor) 0.0)
         with-z (mapv (fn [c]
-                       (let [z (if (> eff-sigma 1.0e-4)
+                       (let [z (if (> eff-sigma eps)
                                  (/ (- (double (:learned-score c 0.0)) mean) eff-sigma)
                                  0.0)]
                          (assoc c :rerank-z-score z)))
                      group)]
-    (cond
-      (and (= :blend mode)
-           (>= (count with-z) 2)
-           (every? #(number? (:score %)) with-z))
+    (if (and (>= (count with-z) 2)
+             (every? #(number? (:score %)) with-z))
       (let [p-learned (z-sigmoid-probs (mapv #(double (:learned-score % 0.0)) with-z)
-                                       learned-sigma-floor)
+                                       sigma-floor)
             p-stage1 (z-sigmoid-probs (mapv #(double (:score % 0.0)) with-z)
-                                      1.0e-4)
+                                      eps)
             w (max 0.0 (min 1.0 (double blend-w)))
             blended (mapv (fn [c pl ps]
                             (assoc c :blended-score (+ (* (- 1.0 w) (double ps))
                                                        (* w (double pl)))))
                           with-z p-learned p-stage1)]
         (vec (sort-by (juxt (comp - :blended-score) :pre-rerank-rank) blended)))
-
-      :else
       (vec (sort-by (juxt (comp - :learned-score) :pre-rerank-rank) with-z)))))
 
 (defn- order-scored-prefix [query scored settings]
-  (let [mode (:mode settings :enforce)
-        blend-w (:blend-weight settings 0.22)
+  (let [blend-w (or (:blend-weight settings) constants/reranker-default-blend-weight)
         preferred-role (:preferred-role settings)
         role-constrained? (contains? #{:production :test} preferred-role)
         strata
@@ -241,7 +238,7 @@
                    (let [group (get strata k)]
                      (if (zero? tier-sub)
                        (sort-by :pre-rerank-rank group)
-                       (order-group group mode blend-w)))))
+                       (order-group group blend-w)))))
          vec)))
 
 (defrecord NextPlaidCandidateReranker
@@ -284,39 +281,21 @@
                         :pre-rerank-rank rank
                         :learned-score (max-sim query-embedding embedding)))
                (range 1 (inc limit)) prefix embeddings)
-              mode (:mode settings :enforce)
               ordered-prefix (order-scored-prefix query scored settings)
-              model-ordered (vec (concat ordered-prefix suffix))
-              apply? (contains? #{:enforce :blend} mode)
-              scored-by-id (into {} (map (juxt :id identity) ordered-prefix))
-              shadow-order
-              (mapv (fn [rank candidate]
-                      (let [s (get scored-by-id (:id candidate))]
-                        (cond-> (assoc candidate
-                                       :pre-rerank-rank rank
-                                       :post-rerank-rank rank)
-                          s (assoc :learned-score (:learned-score s)
-                                   :rerank-z-score (:rerank-z-score s)))))
-                    (range 1 (inc (count ranked-candidates)))
-                    ranked-candidates)
-              ordered (if apply? model-ordered shadow-order)
+              ordered (vec (concat ordered-prefix suffix))
               results (mapv #(assoc %1 :post-rerank-rank %2)
                             ordered (range 1 (inc (count ordered))))]
           {:results results
            :provider :mixedbread-32m
-           :status (if apply? :applied :shadowed)
-           :mode mode
+           :status :applied
            :model model
            :model-revision model-revision
            :candidate-count limit
            :cache-hits cache-hits
            :cache-misses cache-misses
            :latency-ms (long (/ (- (System/nanoTime) started) 1000000))
-           :would-reorder?
-           (not= (mapv :id candidates) (mapv :id model-ordered))
-           :reordered? (and apply?
-                            (not= (mapv :id candidates)
-                                  (mapv :id results)))})))))
+           :reordered? (not= (mapv :id candidates)
+                             (mapv :id results))})))))
 
 (defn create-with-encoder
   "Construct a reranker from the exported encoding contract. This is also the
@@ -402,7 +381,7 @@
      (let [started (System/nanoTime)
            overrides (when (map? opts)
                        (into {} (filter (comp some? val))
-                             (select-keys opts [:mode :blend-weight
+                             (select-keys opts [:blend-weight
                                                 :candidate-count :query-timeout-ms
                                                 :preferred-role
                                                 :precomputed-query-embedding])))

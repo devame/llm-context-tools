@@ -20,6 +20,9 @@
   :ltr {:extra-paths ["bench"]
         :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
         :main-opts ["-m" "llm-context.ltr"]}
+  :ablation {:extra-paths ["bench"]
+             :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+             :main-opts ["-m" "llm-context.ablation"]}
   :semantic-bench
   {:extra-paths ["bench"]
    :jvm-opts ["--enable-native-access=ALL-UNNAMED"]

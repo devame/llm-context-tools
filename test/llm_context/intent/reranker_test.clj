@@ -10,7 +10,7 @@
    :model-revision "bb13a29ec9b1e7edd4ba8f7a0776c48b55cbad66"})
 
 (def reranker-settings
-  {:mode :enforce :candidate-count 2
+  {:candidate-count 2
    :query-timeout-ms 2000 :document-cache-size 8})
 
 (deftest learned-max-sim-reorders-only-the-bounded-prefix-and-caches-documents
@@ -47,22 +47,6 @@
     (is (= 1 (count (filter #(= :document
                                 (get-in % [:options :input-type]))
                             @calls))))))
-
-(deftest shadow-mode-exposes-scores-without-changing-order
-  (let [encode-fn (fn [_ {:keys [input-type]}]
-                    (if (= :query input-type)
-                      [(embedding 1.0 0.0)]
-                      [(embedding 0.0 1.0) (embedding 1.0 0.0)]))
-        provider (reranker/create-with-encoder
-                  encode-fn model-settings (assoc reranker-settings
-                                                  :mode :shadow))
-        result (reranker/safely-rerank
-                provider "question" [{:id "a"} {:id "b"}])]
-    (is (= ["a" "b"] (mapv :id (:results result))))
-    (is (= :shadowed (:status result)))
-    (is (:would-reorder? result))
-    (is (false? (:reordered? result)))
-    (is (every? number? (map :learned-score (:results result))))))
 
 (deftest provider-failure-and-identity-mismatch-preserve-input-order
   (let [candidates [{:id "a"} {:id "b"}]
@@ -162,7 +146,7 @@
       (is (not (clojure.string/includes? bare-doc "literals:")))
       (is (not (clojure.string/includes? bare-doc "calls:"))))))
 
-(deftest workspace-options-override-shared-provider-mode-and-enabled
+(deftest workspace-options-override-shared-provider-blend-weight-and-enabled
   (let [encode-calls (atom 0)
         encode-fn (fn [texts {:keys [input-type]}]
                     (swap! encode-calls inc)
@@ -173,28 +157,32 @@
                                (embedding 0.0 1.0))
                             texts)))
         provider (reranker/create-with-encoder
-                  encode-fn model-settings (assoc reranker-settings
-                                                  :mode :shadow))
-        candidates [{:id "a" :qualified-name "app/a"}
-                    {:id "b" :qualified-name "app/b"}]
+                  encode-fn model-settings
+                  (assoc reranker-settings :blend-weight 0.22))
+        candidates [{:id "a" :qualified-name "app/a" :score 0.90}
+                    {:id "b" :qualified-name "app/b" :score 0.10}]
         disabled (reranker/safely-rerank
                   provider "question" candidates {:enabled false})
-        enforced (reranker/safely-rerank
-                  provider "question" candidates {:mode :enforce})
+        stage1-only (reranker/safely-rerank
+                     provider "question" candidates {:blend-weight 0.0})
+        learned-only (reranker/safely-rerank
+                      provider "question" candidates {:blend-weight 1.0})
         with-nil (reranker/safely-rerank
-                  provider "question" candidates {:mode nil})]
+                  provider "question" candidates {:blend-weight nil})]
     (is (= :disabled (:status disabled)))
     (is (= :disabled-by-config (:reason disabled)))
     (is (false? (:reordered? disabled)))
     (is (= ["a" "b"] (mapv :id (:results disabled))))
-    (is (= :applied (:status enforced)))
-    (is (= :enforce (:mode enforced)))
-    (is (true? (:reordered? enforced)))
-    (is (= ["b" "a"] (mapv :id (:results enforced))))
-    (is (= :shadowed (:status with-nil)))
-    (is (= :shadow (:mode with-nil)))
+    (is (= :applied (:status stage1-only)))
+    (is (false? (:reordered? stage1-only)))
+    (is (= ["a" "b"] (mapv :id (:results stage1-only))))
+    (is (= :applied (:status learned-only)))
+    (is (true? (:reordered? learned-only)))
+    (is (= ["b" "a"] (mapv :id (:results learned-only))))
+    (is (= :applied (:status with-nil)))
     (is (false? (:reordered? with-nil)))
-    (is (= 3 @encode-calls))))
+    (is (= ["a" "b"] (mapv :id (:results with-nil))))
+    (is (= 4 @encode-calls))))
 
 (deftest blend-mode-preserves-tier0-tier1-and-source-strata-and-uses-precomputed-query
   (let [encode-calls (atom 0)
@@ -212,7 +200,7 @@
                                 texts))))
         provider (reranker/create-with-encoder
                   encode-fn model-settings
-                  {:mode :blend :blend-weight 0.50 :candidate-count 10
+                  {:blend-weight 0.50 :candidate-count 10
                    :query-timeout-ms 2000 :document-cache-size 16})
         candidates [{:id "lit" :name "opt-holder" :qualified-name "app/opt-holder"
                      :literals ":my-flag" :source-role :production :score 0.25}
@@ -238,7 +226,6 @@
                    provider "app/target-fn" exact-cands
                    {:preferred-role :production})]
     (is (= :applied (:status res)))
-    (is (= :blend (:mode res)))
     ;; Precomputed query embedding avoided query encoding call on first call.
     (is (= 1 calls-after-res))
     (is (some #(clojure.string/includes? % "body-terms: parse worker evaluation") @captured))
@@ -264,7 +251,7 @@
                             texts)))
         provider (reranker/create-with-encoder
                   encode-fn model-settings
-                  {:mode :blend :blend-weight 0.22 :candidate-count 10
+                  {:blend-weight 0.22 :candidate-count 10
                    :query-timeout-ms 2000 :document-cache-size 16})
         candidates [{:id "strong-stage1" :name "alpha" :qualified-name "app/alpha"
                      :source-role :production :score 0.28}

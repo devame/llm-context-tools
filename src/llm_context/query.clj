@@ -3,6 +3,7 @@
             [clojure.string :as str]
             [llm-context.graph.read :as graph-read]
             [llm-context.lexical :as lexical]
+            [llm-context.ranking.constants :as constants]
             [llm-context.ranking.pipeline :as pipeline]
             [llm-context.semantic.hybrid :as hybrid]
             [llm-context.semantic.mode :as retrieval-mode]
@@ -204,7 +205,7 @@
                m
            (reduce (fn [scores [id score]]
                      (update scores id (fnil max Double/NEGATIVE_INFINITY)
-                             (* 0.75 (double score))))
+                             (* constants/fts-rescue-score-discount (double score))))
                    m (or rescue-rows [])))
          fulltext-ids (->> fulltext-scores
                            (sort-by (fn [[id score]] [(- score) id]))
@@ -652,7 +653,7 @@
                                   graph term candidate-limit intent-rerank?))
          db (store/database graph)
          router-strategy (pipeline/router-strategy-for-search
-                          config term plan mode intent-advisory intent-rerank?)
+                          config term plan mode intent-advisory)
          response
          (case mode
            :fts-only (hybrid/fts-explain lexical-results)
