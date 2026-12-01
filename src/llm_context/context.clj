@@ -365,7 +365,7 @@
                                     (long (* max-tokens 0.10)))}))
           :symbols
           (mapv (fn [entry]
-                  (let [sym (dissoc (get catalog (:id entry)) :literals)
+                  (let [sym (dissoc (get catalog (:id entry)) :literals :body-terms)
                         doc (:doc sym)]
                     (if (>= compact-level 3)
                       (assoc (select-keys sym [:id :name :qualified-name :kind :file :line :signature])

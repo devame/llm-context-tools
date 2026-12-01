@@ -427,7 +427,9 @@
          corpus-stats (when (= :hybrid retrieval-mode-value)
                         (graph-read/base-corpus-stats graph))
          candidate-edges (when (= :hybrid retrieval-mode-value)
-                           (graph-read/candidate-subgraph-edges db (take 50 candidate-ids)))
+                           (graph-read/candidate-subgraph-edges
+                            db (vec (distinct (concat (take 25 lexical-ids)
+                                                      (take 25 semantic-ids))))))
          pref-resolved (:resolved (source-role/resolve-preference
                                    (or (:source-preference opts) :auto) term))
          results (fuse-ranked-ids symbols term lexical-ids semantic-ids

@@ -43,13 +43,13 @@
     (is (= 100 (get-in loaded [:context :intent-candidate-count])))
     (is (true? (get-in loaded [:context :candidate-reranker :enabled])))
     (is (= :blend (get-in loaded [:context :candidate-reranker :mode])))
-    (is (= 0.35 (get-in loaded [:context :candidate-reranker :blend-weight])))
+    (is (= 0.22 (get-in loaded [:context :candidate-reranker :blend-weight])))
     (is (true? (get-in loaded [:context :candidate-reranker :search-enabled])))
-    (is (= 25 (get-in loaded [:context :candidate-reranker
+    (is (= 15 (get-in loaded [:context :candidate-reranker
                               :search-candidate-count])))
     (is (= 250 (get-in loaded [:context :candidate-reranker
                                :search-timeout-ms])))
-    (is (= 50 (get-in loaded [:context :candidate-reranker
+    (is (= 30 (get-in loaded [:context :candidate-reranker
                               :candidate-count])))
     (is (= 5000 (get-in loaded [:context :candidate-reranker
                                 :query-timeout-ms])))

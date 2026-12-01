@@ -465,26 +465,26 @@
 (defn effects-for-symbols [db symbol-ids]
   (if (satisfies? OverlayReadable db)
     (-effects-for-symbols db symbol-ids)
-    (if-not (seq symbol-ids)
-      []
-      (->> (d/q '[:find ?kind ?symbol-id ?detail ?confidence ?path ?line
-                  :in $ ?selected
-                  :where
-                  [?symbol :symbol/id ?symbol-id]
-                  [(contains? ?selected ?symbol-id)]
-                  [?effect :effect/symbol ?symbol]
-                  [?effect :effect/kind ?kind]
-                  [?effect :effect/detail ?detail]
-                  [?effect :effect/confidence ?confidence]
-                  [?symbol :symbol/file ?file]
-                  [?file :file/path ?path]
-                  [?effect :source/start-line ?line]]
-                db (set symbol-ids))
-           (map (fn [[kind symbol-id detail confidence file line]]
-                  {:kind kind :symbol-id symbol-id :detail detail
-                   :confidence confidence :file file :line line}))
-           (sort-by (juxt :symbol-id :line :kind))
-           vec))))
+    (let [ids (vec (distinct (remove nil? symbol-ids)))]
+      (if (empty? ids)
+        []
+        (->> (d/q '[:find ?kind ?symbol-id ?detail ?confidence ?path ?line
+                    :in $ [?symbol-id ...]
+                    :where
+                    [?symbol :symbol/id ?symbol-id]
+                    [?effect :effect/symbol ?symbol]
+                    [?effect :effect/kind ?kind]
+                    [?effect :effect/detail ?detail]
+                    [?effect :effect/confidence ?confidence]
+                    [?symbol :symbol/file ?file]
+                    [?file :file/path ?path]
+                    [?effect :source/start-line ?line]]
+                  db ids)
+             (map (fn [[kind symbol-id detail confidence file line]]
+                    {:kind kind :symbol-id symbol-id :detail detail
+                     :confidence confidence :file file :line line}))
+             (sort-by (juxt :symbol-id :line :kind))
+             vec)))))
 
 (defn production-caller-counts
   "Return {symbol-id distinct-production-caller-count} for exact calls and
@@ -849,54 +849,98 @@
       (adjacent-exact db ids
                       {:directions #{:outgoing}
                        :edge-kinds candidate-subgraph-edge-kinds
-                       :limit 2000}))))
+                       :limit 1200}))))
 
 (defn reranker-context-for-symbols
   "Hydrate bounded {:calls :called-by :effects} metadata for candidate reranking
-  using adjacent-exact, symbols-by-ids, and effects-for-symbols."
+  using indexed queries on concrete Datalevin DBs and bounded adjacency on overlays."
   [db symbol-ids]
   (let [ids (->> symbol-ids (remove nil?) distinct vec)]
     (if (empty? ids)
       {}
-      (let [adj (adjacent-exact db ids
-                                {:directions #{:outgoing :incoming}
-                                 :edge-kinds #{:edge.kind/calls :edge.kind/macro-invokes}
-                                 :limit 4000})
-            id-set (set ids)
-            neighbor-ids (->> adj
-                              (keep (fn [{:keys [direction from to]}]
-                                      (let [nid (if (= :outgoing direction) to from)]
-                                        (when (and (string? nid)
-                                                   (not (str/starts-with? nid "topic:"))
-                                                   (not (contains? id-set nid)))
-                                          nid))))
-                              distinct
-                              vec)
-            all-sym-ids (->> (concat ids neighbor-ids) distinct vec)
-            sym-map (symbols-by-ids db all-sym-ids)
-            outgoing-by-id (reduce (fn [m {:keys [direction from to]}]
-                                     (if (and (= :outgoing direction)
-                                              (contains? id-set from)
-                                              (not= from to))
-                                       (if-let [qn (get-in sym-map [to :qualified-name])]
-                                         (update m from (fnil conj []) qn)
+      (let [[outgoing-by-id incoming-by-id]
+            (if (not (satisfies? OverlayReadable db))
+              (let [out-rows
+                    (d/q '[:find ?from-id ?to-qname
+                           :in $ [?from-id ...]
+                           :where
+                           [?from :symbol/id ?from-id]
+                           [?edge :edge/from ?from]
+                           [?edge :edge/kind ?k]
+                           [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                           [?edge :edge/resolution :resolution/exact]
+                           [?edge :edge/to ?to]
+                           [?to :symbol/qualified-name ?to-qname]]
+                         db ids)
+                    in-rows
+                    (d/q '[:find ?to-id ?from-qname ?from-path
+                           :in $ [?to-id ...]
+                           :where
+                           [?to :symbol/id ?to-id]
+                           [?edge :edge/to ?to]
+                           [?edge :edge/kind ?k]
+                           [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                           [?edge :edge/resolution :resolution/exact]
+                           [?edge :edge/from ?from]
+                           [?from :symbol/qualified-name ?from-qname]
+                           [?from :symbol/file ?ff]
+                           [?ff :file/path ?from-path]]
+                         db ids)
+                    out-m (reduce (fn [m [from-id to-qname]]
+                                    (if (seq to-qname)
+                                      (update m from-id (fnil conj []) to-qname)
+                                      m))
+                                  {}
+                                  out-rows)
+                    in-m (reduce (fn [m [to-id from-qname from-path]]
+                                   (if (and (seq from-qname)
+                                            (= :production (source-role/classify from-path)))
+                                     (update m to-id (fnil conj []) from-qname)
+                                     m))
+                                 {}
+                                 in-rows)]
+                [out-m in-m])
+              (let [adj (adjacent-exact db ids
+                                        {:directions #{:outgoing :incoming}
+                                         :edge-kinds #{:edge.kind/calls :edge.kind/macro-invokes}
+                                         :limit 500})
+                    id-set (set ids)
+                    neighbor-ids (->> adj
+                                      (keep (fn [{:keys [direction from to]}]
+                                              (let [nid (if (= :outgoing direction) to from)]
+                                                (when (and (string? nid)
+                                                           (not (str/starts-with? nid "topic:"))
+                                                           (not (contains? id-set nid)))
+                                                  nid))))
+                                      distinct
+                                      (take 64)
+                                      vec)
+                    all-sym-ids (->> (concat ids neighbor-ids) distinct vec)
+                    sym-map (symbols-by-ids db all-sym-ids)
+                    out-m (reduce (fn [m {:keys [direction from to]}]
+                                    (if (and (= :outgoing direction)
+                                             (contains? id-set from)
+                                             (not= from to))
+                                      (if-let [qn (get-in sym-map [to :qualified-name])]
+                                        (update m from (fnil conj []) qn)
+                                        m)
+                                      m))
+                                  {}
+                                  adj)
+                    in-m (reduce (fn [m {:keys [direction from to]}]
+                                   (if (and (= :incoming direction)
+                                            (contains? id-set to)
+                                            (not= from to))
+                                     (if-let [caller (get sym-map from)]
+                                       (if (and (:qualified-name caller)
+                                                (= :production (source-role/classify (:file caller))))
+                                         (update m to (fnil conj []) (:qualified-name caller))
                                          m)
-                                       m))
-                                   {}
-                                   adj)
-            incoming-by-id (reduce (fn [m {:keys [direction from to]}]
-                                     (if (and (= :incoming direction)
-                                              (contains? id-set to)
-                                              (not= from to))
-                                       (if-let [caller (get sym-map from)]
-                                         (if (and (:qualified-name caller)
-                                                  (= :production (source-role/classify (:file caller))))
-                                           (update m to (fnil conj []) (:qualified-name caller))
-                                           m)
-                                         m)
-                                       m))
-                                   {}
-                                   adj)
+                                       m)
+                                     m))
+                                 {}
+                                 adj)]
+                [out-m in-m]))
             effects-by-id (reduce (fn [m {:keys [symbol-id kind]}]
                                     (if kind
                                       (update m symbol-id (fnil conj []) kind)

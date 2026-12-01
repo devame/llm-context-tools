@@ -106,11 +106,11 @@
   :candidate-reranker
   {:enabled true
    :mode :blend
-   :blend-weight 0.35
-   :candidate-count 50
+   :blend-weight 0.22
+   :candidate-count 30
    :query-timeout-ms 5000
    :search-enabled true
-   :search-candidate-count 25
+   :search-candidate-count 15
    :search-timeout-ms 250
    :document-cache-size 2048}
   :query-router
