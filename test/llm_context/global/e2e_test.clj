@@ -1005,10 +1005,13 @@
                      [3.5 3.4 3.3 3.2 3.1])
         small-ov [{:score 4.0 :metadata {:llm_symbol_id "o1"}}]
         scaled-small (merged-query/calibrate-overlay-semantic-scores base-5 small-ov)
-        divergent-ov (mapv (fn [s] {:score s :metadata {:llm_symbol_id (str "o" s)}})
-                           [7.0 6.8 6.6 6.4 6.2])
-        aligned-large (merged-query/calibrate-overlay-semantic-scores base-5 divergent-ov)]
+        large-ov (mapv (fn [s] {:score s :metadata {:llm_symbol_id (str "o" s)}})
+                       [7.0 5.0 3.0 2.0 1.0])
+        scaled-large (merged-query/calibrate-overlay-semantic-scores base-5 large-ov)
+        custom-scaled (merged-query/calibrate-overlay-semantic-scores
+                       base-5 small-ov {:quantization-scale 0.75})]
     (is (< (Math/abs (- (* 4.0 0.878) (:score (first scaled-small)))) 1e-6))
-    (is (< (Math/abs (- 3.5 (:score (first aligned-large)))) 1e-4))
-    (is (< (Math/abs (- 3.3 (:score (nth aligned-large 2)))) 1e-4))
+    (is (< (Math/abs (- (* 7.0 0.878) (:score (first scaled-large)))) 1e-6))
+    (is (< (Math/abs (- (* 1.0 0.878) (:score (last scaled-large)))) 1e-6))
+    (is (< (Math/abs (- 3.0 (:score (first custom-scaled)))) 1e-6))
     (is (= small-ov (merged-query/calibrate-overlay-semantic-scores [] small-ov)))))
