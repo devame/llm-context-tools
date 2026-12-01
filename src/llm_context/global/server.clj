@@ -14,11 +14,11 @@
             [llm-context.global.repo :as repo]
             [llm-context.global.semantic-pool :as semantic-pool]
             [llm-context.global.transport :as transport]
-            [llm-context.intent :as intent]
             [llm-context.intent.reranker :as learned-reranker]
             [llm-context.lexical :as lexical]
             [llm-context.project :as project]
             [llm-context.query :as query]
+            [llm-context.ranking.pipeline :as pipeline]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.state :as semantic-state]
             [llm-context.service.contract :as contract]
@@ -131,13 +131,8 @@
       "search"
       (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms explain?]}
             (query/parse-search-args args)
-            plan (intent/analyze
-                  term {:seed-mode (if intent-rerank?
-                                     (get-in settings [:context :intent-seed-mode])
-                                     :single)
-                        :default-max-seeds (get-in settings [:context :intent-max-seeds])
-                        :default-candidate-count (get-in settings [:semantic :lateon-code :candidate-count])
-                        :multi-candidate-count (get-in settings [:context :intent-candidate-count])})
+            plan (pipeline/analyze-search-plan
+                  settings term {:intent-rerank? intent-rerank?})
             sem-future (future
                          (merged-query/retrieve-base-semantic-with-overfetch!
                           base-graph overlay semantic-client settings term
@@ -157,7 +152,7 @@
                                     (catch Throwable _
                                       {:candidates [] :overlay-semantic-freshness :unavailable}))))))
             adv-future (when (or intent-rerank?
-                                 (and (= :hybrid mode) (query/prose-search-query? term)))
+                                 (and (= :hybrid mode) (pipeline/prose-search-query? term)))
                          (future (advisory-attempt (semantic-pool/query-router pool) term)))
             reranker (semantic-pool/candidate-reranker pool)
             rerank-q-future (when (and (= :hybrid mode)
@@ -165,7 +160,7 @@
                                        (get-in settings [:context :candidate-reranker :enabled])
                                        (or intent-rerank?
                                            (and (get-in settings [:context :candidate-reranker :search-enabled] true)
-                                                (query/prose-search-query? term))))
+                                                (pipeline/prose-search-query? term))))
                               (future
                                 (learned-reranker/encode-query
                                  reranker term
@@ -381,12 +376,10 @@
                   packet
                   (if (:intent? options)
                     (let [term (:focus options)
-                          plan (intent/analyze
-                                term {:seed-mode (:seed-mode options)
-                                      :max-seeds (:max-seeds options)
-                                      :default-max-seeds (get-in settings [:context :intent-max-seeds])
-                                      :default-candidate-count (get-in settings [:semantic :lateon-code :candidate-count])
-                                      :multi-candidate-count (get-in settings [:context :intent-candidate-count])})
+                          plan (pipeline/analyze-search-plan
+                                settings term {:intent? true
+                                               :seed-mode (:seed-mode options)
+                                               :max-seeds (:max-seeds options)})
                           sem-future (future
                                        (merged-query/retrieve-base-semantic-with-overfetch!
                                         (:graph base-handle) ov sem-client settings term

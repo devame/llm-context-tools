@@ -6,10 +6,10 @@
             [llm-context.context :as context]
             [llm-context.export :as export]
             [llm-context.health :as health]
-            [llm-context.intent :as intent]
             [llm-context.intent.reranker :as candidate-reranker]
             [llm-context.intent.router :as intent-router]
             [llm-context.query :as query]
+            [llm-context.ranking.pipeline :as pipeline]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.runtime :as semantic-runtime]
             [llm-context.semantic.state :as semantic-state]
@@ -306,18 +306,8 @@
       (let [{:keys [term mode source-preference intent-rerank?
                     semantic-timeout-ms explain?]}
             (query-search-options (:args request))
-            plan (intent/analyze
-                  term {:seed-mode (if intent-rerank?
-                                     (get-in settings [:context
-                                                       :intent-seed-mode])
-                                     :single)
-                        :default-max-seeds
-                        (get-in settings [:context :intent-max-seeds])
-                        :default-candidate-count
-                        (get-in settings [:semantic :lateon-code
-                                          :candidate-count])
-                        :multi-candidate-count
-                        (get-in settings [:context :intent-candidate-count])})
+            plan (pipeline/analyze-search-plan
+                  settings term {:intent-rerank? intent-rerank?})
             semantic-future
             (future
               (if (and (= :hybrid mode) (not intent-rerank?)
@@ -331,7 +321,7 @@
                   :candidate-count (:candidate-count plan)})))
             advisory-future
             (when (or intent-rerank?
-                      (and (= :hybrid mode) (query/prose-search-query? term)))
+                      (and (= :hybrid mode) (pipeline/prose-search-query? term)))
               (future (advisory-attempt (:query-router runtime) term)))
             reranker (:candidate-reranker runtime)
             rerank-q-future
@@ -340,7 +330,7 @@
                        (get-in settings [:context :candidate-reranker :enabled])
                        (or intent-rerank?
                            (and (get-in settings [:context :candidate-reranker :search-enabled] true)
-                                (query/prose-search-query? term))))
+                                (pipeline/prose-search-query? term))))
               (future
                 (candidate-reranker/encode-query
                  reranker term
@@ -401,17 +391,10 @@
           packet
           (if (:intent? options)
             (let [term (:focus options)
-                  plan (intent/analyze
-                        term {:seed-mode (:seed-mode options)
-                              :max-seeds (:max-seeds options)
-                              :default-max-seeds
-                              (get-in settings [:context :intent-max-seeds])
-                              :default-candidate-count
-                              (get-in settings [:semantic :lateon-code
-                                                :candidate-count])
-                              :multi-candidate-count
-                              (get-in settings [:context
-                                                :intent-candidate-count])})
+                  plan (pipeline/analyze-search-plan
+                        settings term {:intent? true
+                                       :seed-mode (:seed-mode options)
+                                       :max-seeds (:max-seeds options)})
                   semantic-future
                   (future
                     (query/semantic-search-attempt

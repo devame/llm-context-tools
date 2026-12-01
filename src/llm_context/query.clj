@@ -2,9 +2,8 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [llm-context.graph.read :as graph-read]
-            [llm-context.intent :as intent]
-            [llm-context.intent.reranker :as learned-reranker]
             [llm-context.lexical :as lexical]
+            [llm-context.ranking.pipeline :as pipeline]
             [llm-context.semantic.hybrid :as hybrid]
             [llm-context.semantic.mode :as retrieval-mode]
             [llm-context.source-role :as source-role]
@@ -233,68 +232,21 @@
                              (concat primary-ids substring-ids))
          candidates (graph-read/symbols-by-ids db candidate-ids)
          candidate-recs (keep #(get candidates %) candidate-ids)
-         scored-prelim
-         (mapv (fn [symbol]
-                 (let [ft (graph-read/symbol-field-tokens-cached db symbol)
-                       bm25f (lexical/bm25f-score terms corpus-stats idf-weights ft)]
-                   {:symbol symbol :ft ft :bm25f bm25f}))
-               candidate-recs)
-         max-bm25f (reduce max 0.0 (map :bm25f scored-prelim))
          max-fts (reduce max 0.0
                          (filter #(Double/isFinite (double %))
                                  (vals fulltext-scores)))]
-     (->> scored-prelim
-          (map (fn [{:keys [symbol ft bm25f]}]
-                 (let [id (:id symbol)
-                       exact? (or (contains? exact-ids id)
-                                  (lexical/exact-identifier-match? term symbol))
-                       lit-count (lexical/exact-literal-match-count term symbol)
-                       lit? (pos? lit-count)
-                       norm-sub? (and single-token?
-                                      (not exact?)
-                                      (or (str/includes?
-                                           (lexical/normalize-identifier (:name symbol))
-                                           norm-needle)
-                                          (str/includes?
-                                           (lexical/normalize-identifier (:qualified-name symbol))
-                                           norm-needle)))
-                       tier (cond exact? 0 lit? 1 norm-sub? 2 :else 3)
-                       norm-bm25f (if (pos? max-bm25f)
-                                    (/ (double bm25f) (double max-bm25f))
-                                    0.0)
-                       shape-bonus (lexical/intent-shape-bonus term symbol)
-                       raw-fts (get fulltext-scores id 0.0)
-                       norm-fts (if (and (pos? max-fts)
-                                         (Double/isFinite (double raw-fts)))
-                                  (/ (double raw-fts) max-fts)
-                                  0.0)
-                       lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
-                                    (if (and lit? (lexical/verbatim-literal-match? term symbol))
-                                      0.08
-                                      0.0))
-                       blended (if lit?
-                                 (+ (* 0.90 (lexical/corpus-flat-coverage terms idf-weights ft))
-                                    (* 0.10 norm-fts)
-                                    lit-bonus
-                                    shape-bonus)
-                                 (+ (* 0.85 norm-bm25f)
-                                    (* 0.15 norm-fts)
-                                    shape-bonus))
-                       score (if (or exact? lit?)
-                               blended
-                               (->> blended
-                                    (hybrid/container-damping term false symbol)
-                                    (hybrid/alias-damping false symbol)))]
-                   (assoc symbol
-                          ::tier tier
-                          ::score score))))
-          (sort-by (juxt ::tier
-                         (comp - ::score)
-                         :qualified-name))
-          (mapv #(dissoc % ::tier ::score))
-          hybrid/collapse-platforms
-          (take candidate-limit)
-          vec))))
+     (pipeline/rank-lexical-candidates
+      term candidate-recs
+      {:corpus-stats corpus-stats
+       :query-terms terms
+       :field-tokens-fn #(graph-read/symbol-field-tokens-cached db %)
+       :aux-score-fn (fn [symbol]
+                       (let [raw (double (get fulltext-scores (:id symbol) 0.0))]
+                         (if (and (pos? max-fts) (Double/isFinite raw))
+                           (/ raw max-fts)
+                           0.0)))
+       :exact-ids exact-ids
+       :limit candidate-limit}))))
 
 (defn aggregate-symbols
   "Find canonical owner symbols through the independent aggregate full-text
@@ -646,114 +598,29 @@
          (take limit)
          vec)))
 
-(def ^:private flow-edge-kinds
-  #{:edge.kind/calls :edge.kind/macro-invokes})
-
-(defn- exact-relationship-count
-  "Count exact execution edges among structurally qualified candidates.
-  Generic containment, imports, implementation, and reference edges do not
-  establish an ordered flow."
-  [graph candidates]
-  (let [ids (->> candidates
-                 (filter #(and (:structurally-qualified? %)
-                               (pos? (double (:intent-score % 0.0)))))
-                 (take 12) (map :id) distinct vec)]
-    (if (< (count ids) 2)
-      0
-      (or (some-> (store/query
-                   graph
-                   '[:find (count ?edge)
-                     :in $ [?from-id ...] [?to-id ...] [?kind ...]
-                     :where
-                     [?from :symbol/id ?from-id]
-                     [?to :symbol/id ?to-id]
-                     [?edge :edge/from ?from]
-                     [?edge :edge/to ?to]
-                     [?edge :edge/kind ?kind]
-                     [?edge :edge/resolution :resolution/exact]]
-                   [ids ids (vec flow-edge-kinds)])
-                  ffirst long)
-          0))))
-
 (defn prose-search-query?
   "True when `term` is a multi-word query with more than 2 content stems."
   [term]
-  (let [trimmed (str/trim (or term ""))]
-    (and (str/includes? trimmed " ")
-         (> (count (lexical/query-terms trimmed)) 2))))
+  (pipeline/prose-search-query? term))
 
 (defn hydrate-reranker-candidates
   "Hydrate {:calls :called-by :effects} onto the bounded prefix of `candidates`
   passed to the learned reranker, preserving any pre-populated fields."
   [db candidates limit]
-  (let [candidates (vec candidates)
-        n (min (count candidates) (max 0 (long (or limit 0))))]
-    (if (zero? n)
-      candidates
-      (let [prefix-ids (mapv :id (subvec candidates 0 n))
-            ctx-by-id (graph-read/reranker-context-for-symbols db prefix-ids)]
-        (into (mapv (fn [c]
-                      (if-let [ctx (get ctx-by-id (:id c))]
-                        (cond-> c
-                          (and (empty? (:calls c)) (seq (:calls ctx)))
-                          (assoc :calls (:calls ctx))
-                          (and (empty? (:called-by c)) (seq (:called-by ctx)))
-                          (assoc :called-by (:called-by ctx))
-                          (and (empty? (:effects c)) (seq (:effects ctx)))
-                          (assoc :effects (:effects ctx)))
-                        c))
-                    (subvec candidates 0 n))
-              (subvec candidates n))))))
+  (pipeline/hydrate-reranker-candidates db candidates limit))
 
 (defn should-rerank-search?
   "True when normal `query search` should run calibrated learned reranking:
   multi-word prose :hybrid queries when reranking is available and enabled, and
   neither a Tier-0 exact identifier nor a Tier-1 literal match holds rank 1."
   [config candidate-reranker mode term candidates]
-  (let [reranker-cfg (get-in config [:context :candidate-reranker])]
-    (and (= :hybrid mode)
-         (true? (:enabled reranker-cfg))
-         (true? (:search-enabled reranker-cfg true))
-         (learned-reranker/available? candidate-reranker)
-         (prose-search-query? term)
-         (let [top (first candidates)]
-           (not (and top
-                     (or (lexical/exact-identifier-match? term top)
-                         (lexical/exact-literal-match? term top))))))))
+  (pipeline/should-rerank-search? config candidate-reranker mode term candidates))
 
 (defn apply-reranker
   "Apply learned candidate reranking for `--intent` flows or eligible prose
   hybrid searches, hydrating graph context only for the scored prefix."
-  [db config candidate-reranker term candidates
-   {:keys [mode intent-rerank? resolved-source-preference precomputed-query-embedding]}]
-  (let [reranker-cfg (get-in config [:context :candidate-reranker])
-        search-rerank? (and (not intent-rerank?)
-                            (should-rerank-search? config candidate-reranker mode term candidates))]
-    (if-not (or intent-rerank? search-rerank?)
-      {:results (vec candidates)
-       :provider :none :status :not-requested
-       :candidate-count 0 :cache-hits 0 :cache-misses 0
-       :latency-ms 0 :reordered? false}
-      (let [cand-limit (if intent-rerank?
-                         (or (:candidate-count reranker-cfg) 50)
-                         (or (:search-candidate-count reranker-cfg) 25))
-            timeout-ms (if intent-rerank?
-                         (or (:query-timeout-ms reranker-cfg) 5000)
-                         (or (:search-timeout-ms reranker-cfg) 250))
-            preferred-role (when (contains? #{:production :test} resolved-source-preference)
-                             resolved-source-preference)
-            hydrated (if (and (:enabled reranker-cfg true)
-                              (learned-reranker/available? candidate-reranker))
-                       (hydrate-reranker-candidates db candidates cand-limit)
-                       (vec candidates))]
-        (learned-reranker/safely-rerank
-         candidate-reranker term hydrated
-         (cond-> (assoc reranker-cfg
-                        :candidate-count cand-limit
-                        :query-timeout-ms timeout-ms)
-           preferred-role (assoc :preferred-role preferred-role)
-           precomputed-query-embedding
-           (assoc :precomputed-query-embedding precomputed-query-embedding)))))))
+  [db config candidate-reranker term candidates opts]
+  (pipeline/apply-reranker db config candidate-reranker term candidates opts))
 
 (defn search-explain-with-attempt
   "Fuse a completed semantic attempt with current lexical and graph state."
@@ -771,22 +638,10 @@
                (or mode (:mode semantic-attempt) retrieval-mode/default))
          source-preference (source-role/normalize-preference
                             (or source-preference :none))
-         plan (intent/analyze
-               term {:seed-mode (if intent-rerank?
-                                  (or seed-mode
-                                      (get-in config [:context
-                                                      :intent-seed-mode]))
-                                  :single)
-                     :max-seeds (or max-seeds
-                                    (get-in config [:context :intent-max-seeds]))
-                     :default-max-seeds
-                     (get-in config [:context :intent-max-seeds])
-                     :default-candidate-count
-                     (get-in config [:semantic :lateon-code :candidate-count])
-                     :semantic-candidate-count
-                     (get-in config [:semantic :lateon-code :candidate-count])
-                     :multi-candidate-count
-                     (get-in config [:context :intent-candidate-count])})
+         plan (pipeline/analyze-search-plan
+               config term {:intent-rerank? intent-rerank?
+                            :seed-mode seed-mode
+                            :max-seeds max-seeds})
          candidate-limit (or (:candidate-count plan)
                              (get-in config [:semantic :lateon-code :candidate-count])
                              100)
@@ -796,15 +651,8 @@
                            :else (intent-lexical-results
                                   graph term candidate-limit intent-rerank?))
          db (store/database graph)
-         minimum-margin (get-in config [:context :query-router :minimum-margin])
-         confident-advisory (intent/confident-advisory-shape
-                             intent-advisory minimum-margin)
-         router-margin (if intent-rerank?
-                         minimum-margin
-                         (max 0.05 (double (or minimum-margin 0.02))))
-         router-strategy (when (or (= :auto (:requested-seed-mode plan))
-                                   (and (= :hybrid mode) (prose-search-query? term)))
-                           (intent/confident-advisory-shape intent-advisory router-margin))
+         router-strategy (pipeline/router-strategy-for-search
+                          config term plan mode intent-advisory intent-rerank?)
          response
          (case mode
            :fts-only (hybrid/fts-explain lexical-results)
@@ -815,84 +663,19 @@
                     (cond-> {:source-preference source-preference
                              :router-strategy router-strategy
                              :include-features? (boolean include-features?)}
-                      ranking-weights (assoc :ranking-weights ranking-weights))))
-         aggregate-evidence
-         (graph-read/aggregates-for-symbols
-          db (mapv :id (:results response)))
-         response
-         (update response :results
-                 (fn [results]
-                   (mapv (fn [candidate]
-                           (if-let [aggregates
-                                    (seq (get aggregate-evidence
-                                              (:id candidate)))]
-                             (assoc candidate
-                                    :aggregates (vec aggregates)
-                                    :retrieval-classes
-                                    (conj (set (:retrieval-classes candidate))
-                                          :aggregate))
-                             candidate))
-                         results)))
-         preferred
-         (source-role/prefer
-          (:results response) term source-preference
-          (get-in config [:context :source-role-overrides]))
-         {:keys [requested resolved reason]} (:resolution preferred)
-         reranked (apply-reranker
-                   db config candidate-reranker term (:results preferred)
-                   {:mode mode
-                    :intent-rerank? intent-rerank?
-                    :resolved-source-preference resolved
-                    :precomputed-query-embedding precomputed-rerank-query})
-         advisory-shape (when (= :auto (:requested-seed-mode plan))
-                          confident-advisory)
-         qualification-plan
-         (cond-> plan
-           advisory-shape (assoc :advisory-shape advisory-shape))
-         qualified (if intent-rerank?
-                     (intent/qualify term (:results reranked)
-                                     qualification-plan)
-                     {:results (:results reranked)
-                      :provider :none :status :not-requested
-                      :reordered? false})
-         resolved-plan
-         (if intent-rerank?
-           (intent/resolve-plan
-            plan (:results qualified)
-            {:advisory (or intent-advisory
-                           {:provider :none :status :not-requested})
-             :minimum-advisory-margin minimum-margin
-             :exact-relationship-count
-             (exact-relationship-count graph (:results qualified))})
-           plan)]
-     (assoc response
-            :results (cond-> (:results qualified)
-                       include-features?
-                       (->> (mapv (fn [c]
-                                    (if (map? (:features c))
-                                      (assoc-in c [:features :z-reranker]
-                                                (double (or (:rerank-z-score c) 0.0)))
-                                      c)))))
-            :retrieval
-            (assoc (:retrieval response)
-                   :requested-source-preference requested
-                   :resolved-source-preference resolved
-                   :source-preference-reason reason
-                   :source-role-counts (:role-counts preferred)
-                   :source-preference-reordered? (:reordered? preferred)
-                   :query-plan (dissoc resolved-plan :query-terms)
-                   :reranker (select-keys
-                              reranked
-                              [:provider :status :reason :detail :model
-                               :model-revision :mode :candidate-count
-                               :cache-hits :cache-misses :latency-ms
-                               :would-reorder? :reordered?])
-                   :structural-qualification
-                   {:provider (:provider qualified)
-                    :status (:status qualified)
-                    :reordered? false})))))
+                      ranking-weights (assoc :ranking-weights ranking-weights))))]
+     (pipeline/finalize-search-response
+      db config term plan response
+      {:mode mode
+       :source-preference source-preference
+       :intent-rerank? intent-rerank?
+       :intent-advisory intent-advisory
+       :candidate-reranker candidate-reranker
+       :precomputed-rerank-query precomputed-rerank-query
+       :include-features? (boolean include-features?)}))))
 
 (defn search-explain
+  "Run semantic retrieval (when enabled) and fuse with lexical and graph state."
   ([graph semantic-client config term]
    (search-explain graph semantic-client config term {}))
   ([graph semantic-client config term {:keys [mode source-preference
@@ -905,22 +688,10 @@
                                        :or {mode retrieval-mode/default
                                             source-preference :none}}]
    (let [mode (retrieval-mode/normalize mode)
-         plan (intent/analyze
-               term {:seed-mode (if intent-rerank?
-                                  (or seed-mode
-                                      (get-in config [:context
-                                                      :intent-seed-mode]))
-                                  :single)
-                     :max-seeds (or max-seeds
-                                    (get-in config [:context :intent-max-seeds]))
-                     :default-max-seeds
-                     (get-in config [:context :intent-max-seeds])
-                     :default-candidate-count
-                     (get-in config [:semantic :lateon-code :candidate-count])
-                     :semantic-candidate-count
-                     (get-in config [:semantic :lateon-code :candidate-count])
-                     :multi-candidate-count
-                     (get-in config [:context :intent-candidate-count])})]
+         plan (pipeline/analyze-search-plan
+               config term {:intent-rerank? intent-rerank?
+                            :seed-mode seed-mode
+                            :max-seeds max-seeds})]
      (search-explain-with-attempt
       graph config term
       (semantic-search-attempt

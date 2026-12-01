@@ -47,86 +47,32 @@
       (let [tier (long (or (:tier features) 2))]
         (if (or (zero? tier) (= 1 tier))
           (double (or (:stage1-score features) (:score candidate) 0.0))
-          (let [rw (merge hybrid/default-ranking-weights weights)
-                score-aware? (if (contains? features :score-aware?)
-                               (boolean (:score-aware? features))
-                               true)
-                prose-query? (boolean (:prose-query? features))
-                lookup-strategy? (boolean (:lookup-strategy? features))
-                flow-strategy? (boolean (:flow-strategy? features))
-                has-caller-counts? (if (contains? features :has-caller-counts?)
-                                     (boolean (:has-caller-counts? features))
-                                     (boolean (or (some? (:prod-callers features))
-                                                  (some? (:caller-centrality features)))))
-                priv-mult (if (and score-aware? has-caller-counts? (:private? features))
-                            (double (:private-mult rw))
-                            1.0)
-                caller-centrality (double (or (:caller-centrality features)
-                                              (when-let [pc (:prod-callers features)]
-                                                (min 2.5 (Math/log1p (double pc))))
-                                              0.0))
-                centrality-mult (if (and score-aware? has-caller-counts?)
-                                  (+ 1.0 (* (double (:centrality-scale rw)) caller-centrality))
-                                  1.0)
+          (let [prose-query? (boolean (:prose-query? features))
                 field-cov (double (or (:field-cov features) 0.0))
-                lex-rrf (double (or (:lex-rrf features) 0.0))
-                sem-rrf (double (or (:sem-rrf features) 0.0))
-                lit-bonus (double (or (:lit-bonus features) 0.0))
-                lex-factor (double (or (:lex-factor features)
-                                       (if prose-query?
-                                         (min 1.0 (+ 0.25 (* 1.5 field-cov)))
-                                         1.0)))
-                base-bm25f-w (double (:bm25f-weight rw))
-                base-cov-w (double (:field-cov-weight rw))
-                bm25f-w (if lookup-strategy? (* 1.08 base-bm25f-w) base-bm25f-w)
-                cov-w (if lookup-strategy? (* 1.08 base-cov-w) base-cov-w)
-                sem-scale (if prose-query?
-                            (double (:sem-scale-prose rw))
-                            (double (:sem-scale-short rw)))
-                cal-sem (double (or (:cal-sem features) 0.0))
-                norm-bm25f (double (or (:norm-bm25f features) 0.0))
-                shape-bonus (double (or (:shape-bonus features) 0.0))
-                stage1-score (if score-aware?
-                               (* priv-mult
-                                  centrality-mult
-                                  (+ (* lex-factor lex-rrf)
-                                     sem-rrf
-                                     lit-bonus
-                                     (* sem-scale cal-sem)
-                                     (* bm25f-w norm-bm25f)
-                                     (* cov-w field-cov)
-                                     (* (double (:shape-weight rw)) shape-bonus)))
-                               (double (or (:stage1-score features)
-                                           (+ lex-rrf sem-rrf lit-bonus))))
-                ppr-score (double (or (:ppr features) 0.0))
-                hub-score (double (or (:hub features) 0.0))
-                prf-score (double (or (:prf features) 0.0))
-                prop-mult (if flow-strategy? 1.20 1.0)
-                prop-bonus (if score-aware?
-                             (* priv-mult centrality-mult prop-mult
-                                (+ (* (double (:ppr-weight rw)) ppr-score)
-                                   (* (double (:hub-weight rw)) hub-score)))
-                             0.0)
-                prf-bonus (if score-aware?
-                            (* priv-mult centrality-mult (double (:prf-weight rw)) prf-score)
-                            0.0)
-                set-bonus (if (and score-aware? (:set-eligible? features))
-                            (* priv-mult centrality-mult (double (:set-bonus-weight rw)))
-                            0.0)
-                contrastive-mult (if (and score-aware? (:contrastive-penalty? features))
-                                   (double (:contrastive-damp rw))
-                                   1.0)
-                augmented (* contrastive-mult (+ stage1-score prop-bonus prf-bonus set-bonus))
-                term-count (long (or (:term-count features) (if prose-query? 3 1)))
-                container-mult (if (and (:container? features) (> term-count 1))
-                                 (double (if (> term-count 2)
-                                           (:container-damp-prose rw)
-                                           (:container-damp-short rw)))
-                                 1.0)
-                alias-mult (if (:alias? features)
-                             (double (:alias-damp rw))
-                             1.0)]
-            (* alias-mult container-mult augmented)))))))
+                normalized
+                (assoc features
+                       :score-aware? (if (contains? features :score-aware?)
+                                       (boolean (:score-aware? features))
+                                       true)
+                       :has-caller-counts?
+                       (if (contains? features :has-caller-counts?)
+                         (boolean (:has-caller-counts? features))
+                         (boolean (or (some? (:prod-callers features))
+                                      (some? (:caller-centrality features)))))
+                       :caller-centrality
+                       (double (or (:caller-centrality features)
+                                   (when-let [pc (:prod-callers features)]
+                                     (min 2.5 (Math/log1p (double pc))))
+                                   0.0))
+                       :lex-factor
+                       (double (or (:lex-factor features)
+                                   (if prose-query?
+                                     (min 1.0 (+ 0.25 (* 1.5 field-cov)))
+                                     1.0)))
+                       :term-count
+                       (long (or (:term-count features)
+                                 (if prose-query? 3 1))))]
+            (hybrid/score-tier2-features weights normalized)))))))
 
 (defn rank-candidates
   "Rank candidate maps under `weights`, preserving strict Tier-0 < Tier-1 <

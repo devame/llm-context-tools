@@ -7,7 +7,7 @@
 
 (def seed-modes #{:auto :single :multi})
 
-(def ^:private stop-terms
+(def ^:private intent-stop-words
   #{"a" "an" "and" "are" "before" "code" "does" "for" "from" "how"
     "in" "is" "it" "of" "or" "repository" "the" "to" "what"
     "where" "which" "with"})
@@ -23,16 +23,7 @@
       (throw (ex-info "Seed mode must be auto, single, or multi"
                       {:exit-code 2 :seed-mode value})))))
 
-(defn- split-identifiers [value]
-  (some-> value
-          str
-          (str/replace #"([a-z0-9])([A-Z])" "$1 $2")
-          str/lower-case
-          (str/replace #"[^a-z0-9]+" " ")
-          (str/split #"\s+")
-          (->> (remove str/blank?))))
-
-(defn- singular [term]
+(defn- short-singular [term]
   (cond
     (and (> (count term) 4) (str/ends-with? term "ies"))
     (str (subs term 0 (- (count term) 3)) "y")
@@ -42,11 +33,13 @@
     :else term))
 
 (defn terms [value]
-  (->> (split-identifiers value)
-       (mapcat (juxt identity singular lexical/stem))
-       (remove stop-terms)
-       (remove lexical/stop-word?)
-       set))
+  (if (nil? value)
+    #{}
+    (->> (lexical/words (str value))
+         (mapcat (juxt identity short-singular lexical/stem))
+         (remove intent-stop-words)
+         (remove lexical/stop-word?)
+         set)))
 
 (defn analyze
   "Create the retrieval-stage query plan. Automatic planning is deliberately
