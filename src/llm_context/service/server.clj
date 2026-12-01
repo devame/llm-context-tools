@@ -329,7 +329,8 @@
                  {:mode mode :semantic-timeout-ms semantic-timeout-ms
                   :candidate-count (:candidate-count plan)})))
             advisory-future
-            (when intent-rerank?
+            (when (or intent-rerank?
+                      (and (= :hybrid mode) (query/prose-search-query? term)))
               (future (advisory-attempt (:query-router runtime) term)))
             reranker (:candidate-reranker runtime)
             rerank-q-future

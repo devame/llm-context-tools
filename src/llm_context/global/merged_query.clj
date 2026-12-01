@@ -199,7 +199,9 @@
            trimmed (str/trim (or term ""))
            single-token? (and (not (str/blank? trimmed))
                               (not (re-find #"\s" trimmed)))
-           terms (lexical/query-terms term)
+           {:keys [positive contrastive?]} (lexical/split-contrastive-query term)
+           pos-term (if contrastive? positive term)
+           terms (lexical/query-terms pos-term)
            ranked (fn [hits] (map-indexed (fn [i h] (assoc h ::rank i)) hits))
            combined (vec (concat (ranked ov-hits) (ranked base-hits)))
            weights (lexical/corpus-idf corpus-stats terms)
@@ -647,6 +649,50 @@
            (take candidate-limit)
            vec))))
 
+(defn calibrate-overlay-semantic-scores
+  "Calibrate exact float32 overlay MaxSim scores onto quantized NextPlaid base
+  scores. Applies the empirically measured ~0.878 quantization scale when both
+  pools are present, and full affine alignment only when both pools have >= 5
+  non-flat scores whose medians diverge by > 15%."
+  ([fresh-base ov-cands]
+   (calibrate-overlay-semantic-scores fresh-base ov-cands {}))
+  ([fresh-base ov-cands {:keys [quantization-scale] :or {quantization-scale 0.878}}]
+   (if (or (empty? fresh-base) (empty? ov-cands))
+     (vec ov-cands)
+     (let [base-scores (sort (mapv #(double (:score %)) fresh-base))
+           ov-scores (sort (mapv #(double (:score %)) ov-cands))
+           mean-sd (fn [xs]
+                     (let [n (double (count xs))
+                           mu (/ (reduce + 0.0 xs) n)
+                           sd (Math/sqrt (/ (reduce + 0.0 (map #(let [d (- % mu)] (* d d)) xs)) n))]
+                       [mu sd]))
+           median (fn [sorted-xs]
+                    (let [n (count sorted-xs)
+                          mid (quot n 2)]
+                      (if (odd? n)
+                        (double (nth sorted-xs mid))
+                        (* 0.5 (+ (double (nth sorted-xs (dec mid)))
+                                  (double (nth sorted-xs mid)))))))
+           [mu-b sd-b] (mean-sd base-scores)
+           [mu-o sd-o] (mean-sd ov-scores)
+           med-b (median base-scores)
+           med-o (median ov-scores)
+           ratio (when (and (pos? med-b) (pos? med-o))
+                   (/ med-b med-o))]
+       (if (and (>= (count base-scores) 5)
+                (>= (count ov-scores) 5)
+                (> sd-b 1.0e-4)
+                (> sd-o 1.0e-4)
+                ratio
+                (or (< ratio 0.85) (> ratio 1.15)))
+         (mapv (fn [c]
+                 (let [z (max -3.0 (min 3.5 (/ (- (double (:score c)) mu-o) sd-o)))]
+                   (assoc c :score (+ mu-b (* z sd-b)))))
+               ov-cands)
+         (let [scale (double quantization-scale)]
+           (mapv (fn [c] (assoc c :score (* (double (:score c)) scale)))
+                 ov-cands)))))))
+
 (defn- fuse-merged-search
   [base-graph overlay config term semantic-attempt overlay-candidates
    {:keys [mode source-preference intent-rerank? seed-mode max-seeds
@@ -699,7 +745,8 @@
                 current-pred @(ns-resolve 'llm-context.semantic.hybrid 'current-candidate?)
                 collapse-fn @(ns-resolve 'llm-context.semantic.hybrid 'collapse-chunks)
                 fresh-base (vec (filter #(current-pred lateon base-syms op-state %) surviving-base))
-                all-semantic (->> (concat fresh-base ov-cands)
+                calibrated-ov (calibrate-overlay-semantic-scores fresh-base ov-cands)
+                all-semantic (->> (concat fresh-base calibrated-ov)
                                   collapse-fn)
                 semantic-ids (mapv #(get-in % [:metadata :llm_symbol_id]) all-semantic)
                 sem-score-by-id (into {}
@@ -719,14 +766,25 @@
                                    db (vec (distinct (concat (take 25 lexical-ids)
                                                              (take 25 semantic-ids))))))
                 pref-resolved (:resolved (source-role/resolve-preference source-preference term))
+                minimum-margin (get-in config [:context :query-router :minimum-margin])
+                confident-advisory (intent/confident-advisory-shape
+                                    intent-advisory minimum-margin)
+                router-strategy (when (or (= :auto (:requested-seed-mode plan))
+                                          (and (= :hybrid mode) (query/prose-search-query? term)))
+                                  confident-advisory)
+                aggregate-symbol-ids (when (and (= :hybrid mode) (= :set router-strategy))
+                                       (set (keys (graph-read/aggregates-for-symbols db all-ids))))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)
                                                   {:semantic-score-by-id sem-score-by-id
                                                    :caller-counts caller-counts
                                                    :corpus-stats corpus-stats
                                                    :candidate-edges candidate-edges
+                                                   :router-strategy router-strategy
+                                                   :aggregate-symbol-ids aggregate-symbol-ids
                                                    :production-only? (= :production pref-resolved)
                                                    :source-role-overrides (get-in config [:context :source-role-overrides])}))
+                telemetry (::hybrid/telemetry (meta results))
                 raw-count (+ (count raw-base) (count ov-cands))
                 accepted-count (count all-semantic)
                 rejected-count (max 0 (- (count raw-base) (count fresh-base)))
@@ -758,6 +816,10 @@
                                  :overlay-encoded-chunks (if ov-map?
                                                            (or (:delta-chunks-encoded overlay-candidates) (count ov-cands))
                                                            (count ov-cands))}
+                          (:qpp telemetry) (assoc :qpp (:qpp telemetry))
+                          (:prf telemetry) (assoc :prf (:prf telemetry))
+                          (:router-strategy telemetry) (assoc :router-strategy (:router-strategy telemetry))
+                          (:contrastive telemetry) (assoc :contrastive? true)
                           (:overfetched? semantic-attempt)
                           (assoc :base-overfetched? true
                                  :base-overfetch-candidate-count (:overfetch-candidate-count semantic-attempt))

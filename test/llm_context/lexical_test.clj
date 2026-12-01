@@ -160,3 +160,24 @@
                   flat-terms flat-weights (lexical/symbol-field-tokens name-only))))
       (is (= 1.0 (lexical/corpus-flat-coverage
                   flat-terms flat-weights (lexical/symbol-field-tokens lits-only)))))))
+
+(deftest contrastive-query-splitting-guards-positive-clause-and-preserves-without
+  (let [rather (lexical/split-contrastive-query
+                "Where does evaluator execute step rather than merely parsing command text?")
+        instead (lexical/split-contrastive-query
+                 "persist batch record instead of dropping failed items")
+        without-q (lexical/split-contrastive-query
+                   "evaluate CL program without modifying host files")
+        short-pos (lexical/split-contrastive-query
+                   "evaluate instead of parsing")]
+    (is (true? (:contrastive? rather)))
+    (is (= "Where does evaluator execute step" (:positive rather)))
+    (is (some #{"pars"} (:negative-terms rather)))
+    (is (not-any? #{"pars"} (lexical/query-terms (:positive rather))))
+    (is (not (str/includes? (lexical/fulltext-query
+                             "Where does evaluator execute step rather than merely parsing command text?")
+                            "parsing")))
+    (is (true? (:contrastive? instead)))
+    (is (some #{"drop"} (:negative-terms instead)))
+    (is (false? (:contrastive? without-q)))
+    (is (false? (:contrastive? short-pos)))))

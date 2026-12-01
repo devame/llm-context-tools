@@ -141,13 +141,41 @@
          distinct
          vec)))
 
+(def ^:private contrastive-connector-pattern
+  #"(?i)\b(?:rather\s+than|instead\s+of|as\s+opposed\s+to|not\s+merely|not\s+just)\b")
+
+(defn split-contrastive-query
+  "Split contrastive or negation clauses (e.g. 'X rather than Y') into positive
+  and negative spans when the positive prefix retains at least 2 content stems.
+  Preserves 'without' clauses intact so domain qualifiers are not dropped."
+  [term]
+  (let [raw (str/trim (or term ""))
+        matcher (re-matcher contrastive-connector-pattern raw)]
+    (if-not (.find matcher)
+      {:positive (or term "") :negative nil :contrastive? false :negative-terms []}
+      (let [before (str/trim (subs raw 0 (.start matcher)))
+            after (str/trim (subs raw (.end matcher)))
+            pos-terms (query-terms before)]
+        (if (< (count pos-terms) 2)
+          {:positive (or term "") :negative nil :contrastive? false :negative-terms []}
+          (let [pos-set (set pos-terms)
+                neg-terms (->> (query-terms after)
+                               (remove #(contains? pos-set %))
+                               vec)]
+            {:positive before
+             :negative (when (seq after) after)
+             :contrastive? true
+             :negative-terms neg-terms}))))))
+
 (defn fulltext-query
   "Normalize whitespace-delimited query tokens so Datalevin FTS matches
   underscore identifiers against hyphenated definitions and inflected terms in
-  multi-word queries (stripping stop words and meta-query noise when specific
-  terms exist), without splitting standalone hyphenated identifiers."
+  multi-word queries (stripping stop words, meta-query noise, and contrastive
+  negated clauses when specific positive terms exist), without splitting
+  standalone hyphenated identifiers."
   [term]
-  (let [raw (or term "")
+  (let [raw (let [{:keys [positive contrastive?]} (split-contrastive-query term)]
+              (if contrastive? positive (or term "")))
         ws-tokens (->> (str/split (str/trim raw) #"\s+")
                        (remove str/blank?))
         single-id? (and (= 1 (count ws-tokens))

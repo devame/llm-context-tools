@@ -8,6 +8,7 @@
             [llm-context.semantic.graph-propagation :as graph-propagation]
             [llm-context.semantic.index :as index]
             [llm-context.semantic.mode :as retrieval-mode]
+            [llm-context.semantic.prf :as prf]
             [llm-context.semantic.reconcile :as reconcile]
             [llm-context.semantic.state :as state]
             [llm-context.source-role :as source-role]
@@ -127,10 +128,78 @@
    {:seen #{} :ordered-keys [] :key->ids {}}
    ids))
 
+(defn- clamp [x lo hi]
+  (max (double lo) (min (double hi) (double x))))
+
+(defn- sigmoid [z]
+  (/ 1.0 (+ 1.0 (Math/exp (- (double z))))))
+
+(defn- mean-and-sigma [xs]
+  (let [n (count xs)]
+    (if (< n 2)
+      {:mean (double (or (first xs) 0.0)) :sigma 0.0}
+      (let [mean (/ (reduce + 0.0 xs) (double n))
+            var (/ (reduce + 0.0 (map #(let [d (- (double %) mean)] (* d d)) xs))
+                   (double n))]
+        {:mean mean :sigma (Math/sqrt var)}))))
+
+(defn- calibrate-sem-score [sem-raw sem-mean sem-sigma sem-min sem-max sem-count]
+  (cond
+    (nil? sem-raw) 0.0
+    (and (>= sem-count 3) (> sem-sigma 1.0e-4))
+    (sigmoid (clamp (/ (- (double sem-raw) sem-mean) sem-sigma) -3.0 3.0))
+    (> sem-max sem-min) (/ (- (double sem-raw) sem-min) (- sem-max sem-min))
+    (pos? sem-max) (/ (double sem-raw) sem-max)
+    :else 0.0))
+
+(defn channel-qpp
+  "Estimate post-retrieval channel confidence from normalized query clarity
+  (NQC) and top-k score margin over positive scores."
+  [scores]
+  (let [top20 (->> scores
+                   (keep (fn [x]
+                           (when (number? x)
+                             (let [d (double x)]
+                               (when (pos? d) d)))))
+                   (sort >)
+                   (take 20)
+                   vec)
+        n (count top20)]
+    (when (>= n 2)
+      (let [{:keys [mean sigma]} (mean-and-sigma top20)
+            s1 (double (first top20))
+            sk (double (nth top20 (dec (min 5 n))))
+            nqc (/ sigma (max 1.0e-6 (Math/abs mean)))
+            margin (/ (- s1 sk) (max 1.0e-6 sigma))
+            conf (clamp (+ (* 0.5 (sigmoid (- margin 0.8)))
+                           (* 0.5 (min 1.0 (/ nqc 0.25))))
+                        0.15
+                        0.95)]
+        {:nqc nqc :margin margin :conf conf :sample-size n}))))
+
+(defn- matches-negative-term? [neg-terms field-tokens]
+  (let [pool-toks (concat (:name field-tokens) (:doc field-tokens) (:body field-tokens))]
+    (boolean
+     (some (fn [nt]
+             (some #(or (= % nt)
+                        (and (>= (count nt) 5) (str/starts-with? % nt)))
+                   pool-toks))
+           neg-terms))))
+
+(defn- matches-positive-name? [pos-terms field-tokens]
+  (let [name-toks (concat (:name field-tokens) (:qname field-tokens))]
+    (boolean
+     (some (fn [pt]
+             (some #(or (= % pt)
+                        (and (>= (count pt) 5) (str/starts-with? % pt)))
+                   name-toks))
+           pos-terms))))
+
 (defn fuse-ranked-ids
   "Collapse per-channel platform duplicates before RRF fusion, compute RRF
-  scores with optional score-aware lexical/semantic signals and container
-  damping, and sort by exact/literal tier then score."
+  scores with calibrated lexical/semantic signals, QPP dynamic weights,
+  in-memory PRF, contrastive filtering, router strategy adjustments, and
+  container damping, and sort by exact/literal tier then score."
   ([symbols term lexical-ids semantic-ids]
    (fuse-ranked-ids symbols term lexical-ids semantic-ids nil))
   ([symbols term lexical-ids semantic-ids opts]
@@ -142,17 +211,19 @@
          sem-scores (ranked-scores sem-keys)
          lex-set (set lex-keys)
          sem-set (set sem-keys)
+         split (lexical/split-contrastive-query term)
+         pos-term (:positive split)
          trimmed (str/trim (or term ""))
+         pos-trimmed (str/trim (or pos-term ""))
          single-token-query? (and (not (str/blank? trimmed))
                                   (not (str/includes? trimmed " ")))
-         terms (lexical/query-terms term)
+         terms (lexical/query-terms pos-term)
          term-count (count terms)
-         prose-query? (and (str/includes? trimmed " ") (> term-count 2))
-         semantic-weight (if (and (seq lex-keys) (seq sem-keys) prose-query?)
-                           1.60
-                           1.0)
+         prose-query? (and (str/includes? pos-trimmed " ") (> term-count 2))
           sem-score-by-id (:semantic-score-by-id opts)
           caller-counts (:caller-counts opts)
+          router-strategy (:router-strategy opts)
+          aggregate-symbol-ids (set (:aggregate-symbol-ids opts))
           score-aware? (boolean (and opts (seq lex-keys) (seq sem-keys) (seq sem-score-by-id)))
           all-keys (distinct (concat lex-keys sem-keys))
           entries (vec
@@ -188,7 +259,10 @@
                              :platforms platforms
                              :sem-raw sem-raw}))))
                     all-keys))
-          sem-values (keep :sem-raw entries)
+          sem-values (vec (keep :sem-raw entries))
+          {:keys [mean sigma]} (mean-and-sigma sem-values)
+          sem-mean mean
+          sem-sigma sigma
           sem-min (if (seq sem-values) (reduce min sem-values) 0.0)
           sem-max (if (seq sem-values) (reduce max sem-values) 0.0)
           field-token-map (when score-aware?
@@ -210,6 +284,26 @@
           max-bm25f (if (seq bm25f-map)
                       (double (reduce max 0.0 (vals bm25f-map)))
                       0.0)
+          lex-qpp (when (and score-aware? prose-query?)
+                    (channel-qpp (vals bm25f-map)))
+          sem-qpp (when (and score-aware? prose-query?)
+                    (channel-qpp sem-values))
+          qpp-ratio (when (and lex-qpp sem-qpp)
+                      (clamp (/ (:conf sem-qpp) (max 0.15 (:conf lex-qpp))) 0.70 1.35))
+          base-sem-weight (if (and (seq lex-keys) (seq sem-keys) prose-query?)
+                            (if qpp-ratio
+                              (clamp (* 1.60 (Math/sqrt qpp-ratio)) 1.15 2.05)
+                              1.60)
+                            1.0)
+          base-lex-weight (if (and (seq lex-keys) (seq sem-keys) prose-query? qpp-ratio)
+                            (clamp (/ 1.0 (Math/sqrt qpp-ratio)) 0.75 1.35)
+                            1.0)
+          lookup-strategy? (and score-aware? prose-query? (= :lookup router-strategy))
+          flow-strategy? (and score-aware? prose-query? (= :flow router-strategy))
+          set-strategy? (and score-aware? prose-query? (= :set router-strategy))
+          semantic-weight (if lookup-strategy? (* 0.90 base-sem-weight) base-sem-weight)
+          bm25f-w (if lookup-strategy? (* 1.15 0.035) 0.035)
+          cov-w (if lookup-strategy? (* 1.15 0.020) 0.020)
           stage1-entries
           (mapv
            (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
@@ -232,7 +326,7 @@
                                 lit-spec-bonus)
                    lit-lex-priority? (and lit? single-token-query?
                                           (seq lex-keys) (seq sem-keys))
-                   lex-weight (if lit-lex-priority? 1.8 1.0)
+                   lex-weight (if lit-lex-priority? 1.8 base-lex-weight)
                    sem-weight (if lit-lex-priority? 0.25 semantic-weight)
                    lex-rrf (* lex-weight (get lex-scores k 0.0))
                    sem-rrf (* sem-weight (get sem-scores k 0.0))
@@ -244,6 +338,9 @@
                    centrality-mult (if (and score-aware? (not exact?) (not lit?) caller-counts)
                                      (+ 1.0 (* 0.03 (min 2.5 (Math/log1p (double prod-callers)))))
                                      1.0)
+                   shape-bonus (if (and score-aware? (not exact?) (not lit?))
+                                 (lexical/intent-shape-bonus term enriched)
+                                 0.0)
                    raw-score (if (and score-aware? (not exact?) (not lit?))
                                (let [ft (get field-token-map k)
                                      field-cov (lexical/corpus-idf-coverage terms weights ft)
@@ -254,21 +351,18 @@
                                      lex-factor (if prose-query?
                                                   (min 1.0 (+ 0.25 (* 1.5 field-cov)))
                                                   1.0)
-                                     norm-sem (cond
-                                                (nil? sem-raw) 0.0
-                                                (> sem-max sem-min) (/ (- sem-raw sem-min) (- sem-max sem-min))
-                                                (pos? sem-max) (/ sem-raw sem-max)
-                                                :else 0.0)
-                                     sem-scale (if prose-query? 0.040 0.025)
-                                     shape-bonus (lexical/intent-shape-bonus term enriched)]
+                                     cal-sem (calibrate-sem-score
+                                              sem-raw sem-mean sem-sigma
+                                              sem-min sem-max (count sem-values))
+                                     sem-scale (if prose-query? 0.040 0.025)]
                                  (* priv-mult
                                     centrality-mult
                                     (+ (* lex-factor lex-rrf)
                                        sem-rrf
                                        lit-bonus
-                                       (* sem-scale norm-sem)
-                                       (* 0.035 norm-bm25f)
-                                       (* 0.020 field-cov)
+                                       (* sem-scale cal-sem)
+                                       (* bm25f-w norm-bm25f)
+                                       (* cov-w field-cov)
                                        (* 0.15 shape-bonus))))
                                base-rrf)]
                {:k k
@@ -280,6 +374,7 @@
                 :lit? lit?
                 :priv-mult priv-mult
                 :centrality-mult centrality-mult
+                :shape-bonus shape-bonus
                 :stage1-score raw-score}))
            entries)
           prop (when (and score-aware? (seq (:candidate-edges opts)))
@@ -288,18 +383,44 @@
                   (:candidate-edges opts)
                   {:production-only? (get opts :production-only? true)
                    :source-role-overrides (:source-role-overrides opts)}))
+          tier2-count (count (filter #(= 2 (:tier %)) stage1-entries))
+          prf-res (if (and score-aware? prose-query? (>= tier2-count 3))
+                    (prf/feedback-scores
+                     stage1-entries terms corpus-stats field-token-map
+                     {:production-only? (get opts :production-only? true)
+                      :source-role-overrides (:source-role-overrides opts)})
+                    {:scores {} :telemetry {:applied? false :expansion-terms []}})
+          prop-mult (if flow-strategy? 1.35 1.0)
+          neg-terms (:negative-terms split)
+          apply-contrastive? (boolean (and score-aware? (:contrastive? split) (seq neg-terms)))
           scored
           (->> stage1-entries
                (mapv
-                (fn [{:keys [k enriched platforms tier exact? lit? priv-mult centrality-mult stage1-score]}]
+                (fn [{:keys [k ids-for-k enriched platforms tier exact? lit?
+                             priv-mult centrality-mult shape-bonus stage1-score]}]
                   (let [ppr-score (double (get-in prop [:ppr k] 0.0))
                         hub-score (double (get-in prop [:hub k] 0.0))
+                        prf-score (double (get-in prf-res [:scores k] 0.0))
                         prop-bonus (if (and score-aware? (not exact?) (not lit?))
-                                     (* priv-mult centrality-mult
+                                     (* priv-mult centrality-mult prop-mult
                                         (+ (* 0.030 ppr-score)
                                            (* 0.025 hub-score)))
                                      0.0)
-                        augmented (+ (double stage1-score) prop-bonus)
+                        prf-bonus (if (and score-aware? (not exact?) (not lit?))
+                                    (* priv-mult centrality-mult 0.030 prf-score)
+                                    0.0)
+                        set-bonus (if (and set-strategy? (not exact?) (not lit?)
+                                           (or (some #(contains? aggregate-symbol-ids %) ids-for-k)
+                                               (and (>= hub-score 0.4) (pos? (double shape-bonus)))))
+                                    (* priv-mult centrality-mult 0.025)
+                                    0.0)
+                        contrastive-mult (if (and apply-contrastive? (= 2 tier)
+                                                  (let [ft (get field-token-map k)]
+                                                    (and (matches-negative-term? neg-terms ft)
+                                                         (not (matches-positive-name? terms ft)))))
+                                           0.85
+                                           1.0)
+                        augmented (* contrastive-mult (+ (double stage1-score) prop-bonus prf-bonus set-bonus))
                         score (if (or exact? lit?)
                                 (double stage1-score)
                                 (->> augmented
@@ -312,8 +433,20 @@
                       (> (count platforms) 1) (assoc :platforms platforms)))))
                (sort-by (juxt ::tier
                               (comp - :score)
-                              :qualified-name)))]
-      (mapv #(dissoc % ::tier) scored))))
+                              :qualified-name)))
+          out (mapv #(dissoc % ::tier) scored)]
+      (with-meta
+        out
+        {::telemetry
+         (cond-> {:contrastive (boolean (:contrastive? split))}
+           router-strategy (assoc :router-strategy router-strategy)
+           (or lex-qpp sem-qpp)
+           (assoc :qpp {:lex lex-qpp
+                        :sem sem-qpp
+                        :ratio qpp-ratio
+                        :semantic-weight semantic-weight
+                        :lexical-weight base-lex-weight})
+           (:telemetry prf-res) (assoc :prf (:telemetry prf-res)))}))))
 
 (defn fts-results
   "Annotate bounded Datalevin results for the FTS-only ablation."
@@ -432,20 +565,27 @@
                                                       (take 25 semantic-ids))))))
          pref-resolved (:resolved (source-role/resolve-preference
                                    (or (:source-preference opts) :auto) term))
+         router-strategy (:router-strategy opts)
+         aggregate-symbol-ids (when (and (= :hybrid retrieval-mode-value)
+                                         (= :set router-strategy))
+                                (set (keys (graph-read/aggregates-for-symbols db candidate-ids))))
          results (fuse-ranked-ids symbols term lexical-ids semantic-ids
                                   (when (= :hybrid retrieval-mode-value)
                                     {:semantic-score-by-id sem-score-by-id
                                      :caller-counts caller-counts
                                      :corpus-stats corpus-stats
                                      :candidate-edges candidate-edges
+                                     :router-strategy router-strategy
+                                     :aggregate-symbol-ids aggregate-symbol-ids
                                      :production-only? (= :production pref-resolved)
                                      :source-role-overrides (get-in config [:context :source-role-overrides])}))
-        raw-count (count raw-semantic-candidates)
-        accepted-count (count semantic-candidates)
-        status (if (and (= :ok (:status semantic-attempt))
-                        (zero? raw-count))
-                 :no-matches
-                 (:status semantic-attempt))]
+         telemetry (::telemetry (meta results))
+         raw-count (count raw-semantic-candidates)
+         accepted-count (count semantic-candidates)
+         status (if (and (= :ok (:status semantic-attempt))
+                         (zero? raw-count))
+                  :no-matches
+                  (:status semantic-attempt))]
      {:results results
       :retrieval
       (cond-> {:mode retrieval-mode-value
@@ -458,6 +598,10 @@
                :raw-candidate-count raw-count
                :accepted-fresh-candidate-count accepted-count
                :rejected-stale-candidate-count (- raw-count accepted-count)}
+        (:qpp telemetry) (assoc :qpp (:qpp telemetry))
+        (:prf telemetry) (assoc :prf (:prf telemetry))
+        (:router-strategy telemetry) (assoc :router-strategy (:router-strategy telemetry))
+        (:contrastive telemetry) (assoc :contrastive? true)
         (:error semantic-attempt)
         (assoc :error (:error semantic-attempt)))})))
 

@@ -842,3 +842,65 @@
                                         "symbol:eval" 14.95}
                  :corpus-stats corpus-stats})]
     (is (= "symbol:eval" (:id (first ranked))))))
+
+(deftest phase2-qpp-calibration-contrastive-and-router-strategy
+  (let [symbols {"symbol:lex-winner" {:id "symbol:lex-winner"
+                                      :name "native-evaluate-edn"
+                                      :qualified-name "wasm/native-evaluate-edn"
+                                      :file "src/wasm/api.janet"
+                                      :doc "Native WASM EDN evaluation endpoint."
+                                      :body-terms "native wasm evaluate edn endpoint request"
+                                      :kind :symbol.kind/function
+                                      :platform :janet}
+                 "symbol:sem-flat-1" {:id "symbol:sem-flat-1"
+                                      :name "generic-handler"
+                                      :qualified-name "misc/generic-handler"
+                                      :file "src/misc.janet"
+                                      :doc "Handle generic call."
+                                      :kind :symbol.kind/function
+                                      :platform :janet}
+                 "symbol:sem-flat-2" {:id "symbol:sem-flat-2"
+                                      :name "other-handler"
+                                      :qualified-name "misc/other-handler"
+                                      :file "src/misc.janet"
+                                      :doc "Other handler."
+                                      :kind :symbol.kind/function
+                                      :platform :janet}
+                 "symbol:neg-only" {:id "symbol:neg-only"
+                                    :name "parse-command"
+                                    :qualified-name "cmd/parse-command"
+                                    :file "src/parser.janet"
+                                    :doc "Parse command text."
+                                    :body-terms "parsing command lexer"
+                                    :kind :symbol.kind/function
+                                    :platform :janet}
+                 "symbol:pos-named" {:id "symbol:pos-named"
+                                     :name "evaluate-command"
+                                     :qualified-name "eval/evaluate-command"
+                                     :file "src/eval.janet"
+                                     :doc "Evaluate command after parsing."
+                                     :kind :symbol.kind/function
+                                     :platform :janet}}
+        ;; Peaked lexical channel vs flat semantic channel tilts QPP weight toward lexical
+        qpp-res (hybrid/fuse-ranked-ids
+                 symbols "native wasm evaluate edn endpoint"
+                 ["symbol:lex-winner" "symbol:sem-flat-1" "symbol:sem-flat-2"]
+                 ["symbol:sem-flat-1" "symbol:sem-flat-2" "symbol:lex-winner"]
+                 {:semantic-score-by-id {"symbol:sem-flat-1" 10.02
+                                         "symbol:sem-flat-2" 10.01
+                                         "symbol:lex-winner" 10.00}
+                  :router-strategy :lookup})
+        telemetry (::hybrid/telemetry (meta qpp-res))
+        ;; Contrastive query damps neg-only while preserving pos-named (which has positive term in name)
+        neg-res (hybrid/fuse-ranked-ids
+                 (select-keys symbols ["symbol:neg-only" "symbol:pos-named"])
+                 "evaluate command behavior rather than parsing tokens"
+                 ["symbol:neg-only" "symbol:pos-named"]
+                 ["symbol:neg-only" "symbol:pos-named"]
+                 {:semantic-score-by-id {"symbol:neg-only" 12.0 "symbol:pos-named" 12.0}})]
+    (is (= "symbol:lex-winner" (:id (first qpp-res))))
+    (is (= :lookup (:router-strategy telemetry)))
+    (is (number? (get-in telemetry [:qpp :semantic-weight])))
+    (is (< (get-in telemetry [:qpp :semantic-weight]) 1.5))
+    (is (= "symbol:pos-named" (:id (first neg-res))))
+    (is (true? (:contrastive (::hybrid/telemetry (meta neg-res)))))))

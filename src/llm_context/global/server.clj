@@ -16,6 +16,7 @@
             [llm-context.global.transport :as transport]
             [llm-context.intent :as intent]
             [llm-context.intent.reranker :as learned-reranker]
+            [llm-context.lexical :as lexical]
             [llm-context.project :as project]
             [llm-context.query :as query]
             [llm-context.semantic.reconcile :as semantic-reconcile]
@@ -146,14 +147,17 @@
             ov-sem-future (when (and overlay (not= :fts-only mode))
                             (when-let [search-ov (requiring-resolve
                                                   'llm-context.global.overlay-semantic/search-overlay-semantic)]
-                              (future
-                                (try
-                                  (search-ov pool base-graph overlay settings term
-                                             {:top-k (:candidate-count plan)
-                                              :timeout-ms semantic-timeout-ms})
-                                  (catch Throwable _
-                                    {:candidates [] :overlay-semantic-freshness :unavailable})))))
-            adv-future (when intent-rerank?
+                              (let [{:keys [positive contrastive?]} (lexical/split-contrastive-query term)
+                                    ov-term (if contrastive? positive term)]
+                                (future
+                                  (try
+                                    (search-ov pool base-graph overlay settings ov-term
+                                               {:top-k (:candidate-count plan)
+                                                :timeout-ms semantic-timeout-ms})
+                                    (catch Throwable _
+                                      {:candidates [] :overlay-semantic-freshness :unavailable}))))))
+            adv-future (when (or intent-rerank?
+                                 (and (= :hybrid mode) (query/prose-search-query? term)))
                          (future (advisory-attempt (semantic-pool/query-router pool) term)))
             reranker (semantic-pool/candidate-reranker pool)
             rerank-q-future (when (and (= :hybrid mode)
