@@ -1054,7 +1054,6 @@
               (str "(ns app.dispatch\n"
                    "  (:require [app.callee :as callee]))\n\n"
                    "(defn route-auth\n"
-                   "  \"Dispatch auth token check.\"\n"
                    "  [tok]\n"
                    "  (callee/verify-hmac-bearer tok))\n\n"
                    "(defn sibling-flag [] :v1)\n"))
@@ -1090,7 +1089,6 @@
                   (str "(ns app.dispatch\n"
                        "  (:require [app.callee :as callee]))\n\n"
                        "(defn route-auth\n"
-                       "  \"Dispatch auth token check.\"\n"
                        "  [tok]\n"
                        "  (callee/verify-hmac-bearer tok))\n\n"
                        "(defn sibling-flag [] :v2)\n"))
