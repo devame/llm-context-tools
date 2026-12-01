@@ -311,20 +311,31 @@
   (some-> (:qualified-name candidate)
           (str/split #"/") first))
 
+(defn- strong-semantic? [rank candidate]
+  (and (contains? (:matched-by candidate) :lateon)
+       (<= (long rank) 3)))
+
 (defn select-seeds
   "Select bounded traversal roots. Multi-root plans prefer positive intent
-  evidence and distinct files/namespaces, then fill remaining slots up to
-  :max-seeds from the active candidate pool."
+  or top-3 semantic evidence and distinct files/namespaces, then fill remaining
+  slots up to :max-seeds from the active candidate pool."
   [candidates plan]
   (if (or (= :single (:seed-mode plan)) (empty? candidates))
     (vec (take 1 candidates))
     (let [limit (:max-seeds plan)
-          structural (filter :structurally-qualified? candidates)
-          relevant-structural (filter relevance-qualified? structural)
-          relevant (filter relevance-qualified? candidates)
+          ranked (map-indexed (fn [idx c] [(inc idx) c]) candidates)
+          structural (filter (comp :structurally-qualified? second) ranked)
+          relevant-structural
+          (mapv second
+                (filter (fn [[rank c]]
+                          (or (relevance-qualified? c)
+                              (strong-semantic? rank c)))
+                        structural))
+          structural-only (mapv second structural)
+          relevant (mapv second (filter (comp relevance-qualified? second) ranked))
           pool (vec (cond
                       (seq relevant-structural) relevant-structural
-                      (seq structural) structural
+                      (seq structural-only) structural-only
                       (seq relevant) relevant
                       :else candidates))
           {:keys [selected]}

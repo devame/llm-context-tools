@@ -195,3 +195,57 @@
     (is (= :shadow (:mode with-nil)))
     (is (false? (:reordered? with-nil)))
     (is (= 3 @encode-calls))))
+
+(deftest blend-mode-preserves-tier0-tier1-and-source-strata-and-uses-precomputed-query
+  (let [encode-calls (atom 0)
+        captured (atom [])
+        encode-fn (fn [texts {:keys [input-type]}]
+                    (swap! encode-calls inc)
+                    (if (= :query input-type)
+                      [(embedding 1.0 0.0)]
+                      (do (swap! captured into texts)
+                          (mapv (fn [doc]
+                                  (if (or (re-find #"qualified-name: app/strong-sem" doc)
+                                          (re-find #"qualified-name: test/high-test" doc))
+                                    (embedding 1.0 0.0)
+                                    (embedding 0.0 1.0)))
+                                texts))))
+        provider (reranker/create-with-encoder
+                  encode-fn model-settings
+                  {:mode :blend :blend-weight 0.50 :candidate-count 10
+                   :query-timeout-ms 2000 :document-cache-size 16})
+        candidates [{:id "lit" :name "opt-holder" :qualified-name "app/opt-holder"
+                     :literals ":my-flag" :source-role :production :score 0.25}
+                    {:id "weak-stage1" :name "weak" :qualified-name "app/weak"
+                     :body-terms "unrelated filler"
+                     :source-role :production :score 0.12}
+                    {:id "strong-sem" :name "strong-sem" :qualified-name "app/strong-sem"
+                     :body-terms "parse worker evaluation"
+                     :source-role :production :score 0.11}
+                    {:id "test-hit" :name "high-test" :qualified-name "test/high-test"
+                     :source-role :test :score 0.05}]
+        res (reranker/safely-rerank
+             provider ":my-flag evaluation" candidates
+             {:preferred-role :production
+              :precomputed-query-embedding (embedding 1.0 0.0)})
+        calls-after-res @encode-calls
+        exact-cands [{:id "exact" :name "target-fn" :qualified-name "app/target-fn"
+                      :source-role :production :score 0.01}
+                     {:id "strong-sem" :name "strong-sem" :qualified-name "app/strong-sem"
+                      :body-terms "parse worker evaluation"
+                      :source-role :production :score 0.50}]
+        exact-res (reranker/safely-rerank
+                   provider "app/target-fn" exact-cands
+                   {:preferred-role :production})]
+    (is (= :applied (:status res)))
+    (is (= :blend (:mode res)))
+    ;; Precomputed query embedding avoided query encoding call on first call.
+    (is (= 1 calls-after-res))
+    (is (some #(clojure.string/includes? % "body-terms: parse worker evaluation") @captured))
+    ;; Literal stays locked at top; strong-sem beats weak-stage1; test-hit stays last.
+    (is (= ["lit" "strong-sem" "weak-stage1" "test-hit"]
+           (mapv :id (:results res))))
+    ;; Exact identifier stays locked ahead of higher Stage-1 & learned-score candidate.
+    (is (= ["exact" "strong-sem"] (mapv :id (:results exact-res))))
+    (is (number? (:blended-score (nth (:results res) 1))))
+    (is (number? (:rerank-z-score (nth (:results res) 1))))))

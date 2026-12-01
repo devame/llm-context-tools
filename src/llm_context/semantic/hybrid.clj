@@ -5,10 +5,12 @@
             [llm-context.graph.read :as graph-read]
             [llm-context.lexical :as lexical]
             [llm-context.semantic.document :as document]
+            [llm-context.semantic.graph-propagation :as graph-propagation]
             [llm-context.semantic.index :as index]
             [llm-context.semantic.mode :as retrieval-mode]
             [llm-context.semantic.reconcile :as reconcile]
             [llm-context.semantic.state :as state]
+            [llm-context.source-role :as source-role]
             [llm-context.store :as store]))
 
 ;; Smaller k keeps top-ranked single-channel hits ahead of noisy tail hits
@@ -208,71 +210,99 @@
           max-bm25f (if (seq bm25f-map)
                       (double (reduce max 0.0 (vals bm25f-map)))
                       0.0)
-          scored
-          (->> entries
-               (mapv
-                (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
-                  (let [exact? (boolean (some #(lexical/exact-identifier-match? term %)
-                                              syms-for-k))
-                        lit-count (long (reduce max 0
-                                                (map #(lexical/exact-literal-match-count term %)
+          stage1-entries
+          (mapv
+           (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
+             (let [exact? (boolean (some #(lexical/exact-identifier-match? term %)
+                                         syms-for-k))
+                   lit-count (long (reduce max 0
+                                           (map #(lexical/exact-literal-match-count term %)
+                                                syms-for-k)))
+                   lit? (pos? lit-count)
+                   tier (cond exact? 0 lit? 1 :else 2)
+                   verbatim-lit? (and lit?
+                                      (boolean (some #(lexical/verbatim-literal-match? term %)
                                                      syms-for-k)))
-                        lit? (pos? lit-count)
-                        tier (cond exact? 0 lit? 1 :else 2)
-                        verbatim-lit? (and lit?
-                                           (boolean (some #(lexical/verbatim-literal-match? term %)
-                                                          syms-for-k)))
-                        verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
-                        lit-spec-bonus (if lit?
-                                         (* 0.25 (lexical/literal-specificity lit-count enriched))
-                                         0.0)
-                        lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
-                                     verbatim-lit-bonus
-                                     lit-spec-bonus)
-                        lit-lex-priority? (and lit? single-token-query?
-                                               (seq lex-keys) (seq sem-keys))
-                        lex-weight (if lit-lex-priority? 1.8 1.0)
-                        sem-weight (if lit-lex-priority? 0.25 semantic-weight)
-                        lex-rrf (* lex-weight (get lex-scores k 0.0))
-                        sem-rrf (* sem-weight (get sem-scores k 0.0))
-                        base-rrf (+ lex-rrf sem-rrf lit-bonus)
-                        raw-score (if (and score-aware? (not exact?) (not lit?))
-                                    (let [ft (get field-token-map k)
-                                          field-cov (lexical/corpus-idf-coverage terms weights ft)
-                                          bm25f (double (get bm25f-map k 0.0))
-                                          norm-bm25f (if (pos? max-bm25f)
-                                                       (/ bm25f max-bm25f)
-                                                       0.0)
-                                          lex-factor (if prose-query?
-                                                       (min 1.0 (+ 0.25 (* 1.5 field-cov)))
-                                                       1.0)
-                                          norm-sem (cond
-                                                     (nil? sem-raw) 0.0
-                                                     (> sem-max sem-min) (/ (- sem-raw sem-min) (- sem-max sem-min))
-                                                     (pos? sem-max) (/ sem-raw sem-max)
-                                                     :else 0.0)
-                                          sem-scale (if prose-query? 0.040 0.025)
-                                          shape-bonus (lexical/intent-shape-bonus term enriched)
-                                          prod-callers (if caller-counts
-                                                         (long (reduce max 0 (map #(long (get caller-counts % 0)) ids-for-k)))
-                                                         0)
-                                          priv-mult (if (and caller-counts (:private? enriched)) 0.98 1.0)
-                                          centrality-mult (if caller-counts
-                                                            (+ 1.0 (* 0.03 (min 2.5 (Math/log1p (double prod-callers)))))
-                                                            1.0)]
-                                      (* priv-mult
-                                         centrality-mult
-                                         (+ (* lex-factor lex-rrf)
-                                            sem-rrf
-                                            lit-bonus
-                                            (* sem-scale norm-sem)
-                                            (* 0.035 norm-bm25f)
-                                            (* 0.020 field-cov)
-                                            (* 0.15 shape-bonus))))
-                                    base-rrf)
+                   verbatim-lit-bonus (if verbatim-lit? 0.04 0.0)
+                   lit-spec-bonus (if lit?
+                                    (* 0.25 (lexical/literal-specificity lit-count enriched))
+                                    0.0)
+                   lit-bonus (+ (* 0.03 (min 3 (max 0 (dec lit-count))))
+                                verbatim-lit-bonus
+                                lit-spec-bonus)
+                   lit-lex-priority? (and lit? single-token-query?
+                                          (seq lex-keys) (seq sem-keys))
+                   lex-weight (if lit-lex-priority? 1.8 1.0)
+                   sem-weight (if lit-lex-priority? 0.25 semantic-weight)
+                   lex-rrf (* lex-weight (get lex-scores k 0.0))
+                   sem-rrf (* sem-weight (get sem-scores k 0.0))
+                   base-rrf (+ lex-rrf sem-rrf lit-bonus)
+                   prod-callers (if (and score-aware? (not exact?) (not lit?) caller-counts)
+                                  (long (reduce max 0 (map #(long (get caller-counts % 0)) ids-for-k)))
+                                  0)
+                   priv-mult (if (and score-aware? (not exact?) (not lit?) caller-counts (:private? enriched)) 0.98 1.0)
+                   centrality-mult (if (and score-aware? (not exact?) (not lit?) caller-counts)
+                                     (+ 1.0 (* 0.03 (min 2.5 (Math/log1p (double prod-callers)))))
+                                     1.0)
+                   raw-score (if (and score-aware? (not exact?) (not lit?))
+                               (let [ft (get field-token-map k)
+                                     field-cov (lexical/corpus-idf-coverage terms weights ft)
+                                     bm25f (double (get bm25f-map k 0.0))
+                                     norm-bm25f (if (pos? max-bm25f)
+                                                  (/ bm25f max-bm25f)
+                                                  0.0)
+                                     lex-factor (if prose-query?
+                                                  (min 1.0 (+ 0.25 (* 1.5 field-cov)))
+                                                  1.0)
+                                     norm-sem (cond
+                                                (nil? sem-raw) 0.0
+                                                (> sem-max sem-min) (/ (- sem-raw sem-min) (- sem-max sem-min))
+                                                (pos? sem-max) (/ sem-raw sem-max)
+                                                :else 0.0)
+                                     sem-scale (if prose-query? 0.040 0.025)
+                                     shape-bonus (lexical/intent-shape-bonus term enriched)]
+                                 (* priv-mult
+                                    centrality-mult
+                                    (+ (* lex-factor lex-rrf)
+                                       sem-rrf
+                                       lit-bonus
+                                       (* sem-scale norm-sem)
+                                       (* 0.035 norm-bm25f)
+                                       (* 0.020 field-cov)
+                                       (* 0.15 shape-bonus))))
+                               base-rrf)]
+               {:k k
+                :ids-for-k ids-for-k
+                :enriched enriched
+                :platforms platforms
+                :tier tier
+                :exact? exact?
+                :lit? lit?
+                :priv-mult priv-mult
+                :centrality-mult centrality-mult
+                :stage1-score raw-score}))
+           entries)
+          prop (when (and score-aware? (seq (:candidate-edges opts)))
+                 (graph-propagation/propagate
+                  stage1-entries
+                  (:candidate-edges opts)
+                  {:production-only? (get opts :production-only? true)
+                   :source-role-overrides (:source-role-overrides opts)}))
+          scored
+          (->> stage1-entries
+               (mapv
+                (fn [{:keys [k enriched platforms tier exact? lit? priv-mult centrality-mult stage1-score]}]
+                  (let [ppr-score (double (get-in prop [:ppr k] 0.0))
+                        hub-score (double (get-in prop [:hub k] 0.0))
+                        prop-bonus (if (and score-aware? (not exact?) (not lit?))
+                                     (* priv-mult centrality-mult
+                                        (+ (* 0.030 ppr-score)
+                                           (* 0.025 hub-score)))
+                                     0.0)
+                        augmented (+ (double stage1-score) prop-bonus)
                         score (if (or exact? lit?)
-                                (double raw-score)
-                                (->> raw-score
+                                (double stage1-score)
+                                (->> augmented
                                      (container-damping term false enriched)
                                      (alias-damping false enriched)))]
                     (cond-> (assoc enriched
@@ -353,51 +383,61 @@
   validating every semantic candidate against current graph state."
   ([graph config term lexical-results semantic-attempt]
    (fuse-with-metadata graph config term lexical-results semantic-attempt
-                       (or (:mode semantic-attempt) :hybrid)))
+                       (or (:mode semantic-attempt) :hybrid) {}))
   ([graph config term lexical-results semantic-attempt retrieval-mode-value]
+   (fuse-with-metadata graph config term lexical-results semantic-attempt
+                       retrieval-mode-value {}))
+  ([graph config term lexical-results semantic-attempt retrieval-mode-value opts]
    (let [retrieval-mode-value (retrieval-mode/normalize retrieval-mode-value)
          lateon (get-in config [:semantic :lateon-code])
-        lexical-ids (if (= :lateon-only retrieval-mode-value)
-                      []
-                      (vec (keep :id lexical-results)))
-        latency-ms (:latency-ms semantic-attempt 0)
-        raw-semantic-candidates (:candidates semantic-attempt)
-        raw-semantic-ids
-        (mapv #(get-in % [:metadata :llm_symbol_id])
-              raw-semantic-candidates)
-        candidate-ids (distinct (concat lexical-ids raw-semantic-ids))
-        db (store/database graph)
-        symbols (graph-read/symbols-by-ids db candidate-ids)
-        operational
-        (assoc
-         (graph-read/semantic-candidate-state
-          db reconcile/provider raw-semantic-ids)
-         :graph-revision (document/graph-revision db)
-         :watermark-revision
-         (:semantic.watermark/graph-revision
-          (state/watermark graph reconcile/provider)))
-        semantic-candidates
-        (->> raw-semantic-candidates
-             (filter #(current-candidate?
-                       lateon symbols operational %))
-             collapse-chunks)
-        semantic-ids
-        (mapv #(get-in % [:metadata :llm_symbol_id])
-              semantic-candidates)
-        sem-score-by-id (into {}
-                              (keep (fn [c]
-                                      (when-let [sid (get-in c [:metadata :llm_symbol_id])]
-                                        [sid (:score c)])))
-                              semantic-candidates)
-        caller-counts (when (= :hybrid retrieval-mode-value)
-                        (graph-read/production-caller-counts db candidate-ids))
-        corpus-stats (when (= :hybrid retrieval-mode-value)
-                       (graph-read/base-corpus-stats graph))
-        results (fuse-ranked-ids symbols term lexical-ids semantic-ids
-                                 (when (= :hybrid retrieval-mode-value)
-                                   {:semantic-score-by-id sem-score-by-id
-                                    :caller-counts caller-counts
-                                    :corpus-stats corpus-stats}))
+         lexical-ids (if (= :lateon-only retrieval-mode-value)
+                       []
+                       (vec (keep :id lexical-results)))
+         latency-ms (:latency-ms semantic-attempt 0)
+         raw-semantic-candidates (:candidates semantic-attempt)
+         raw-semantic-ids
+         (mapv #(get-in % [:metadata :llm_symbol_id])
+               raw-semantic-candidates)
+         candidate-ids (distinct (concat lexical-ids raw-semantic-ids))
+         db (store/database graph)
+         symbols (graph-read/symbols-by-ids db candidate-ids)
+         operational
+         (assoc
+          (graph-read/semantic-candidate-state
+           db reconcile/provider raw-semantic-ids)
+          :graph-revision (document/graph-revision db)
+          :watermark-revision
+          (:semantic.watermark/graph-revision
+           (state/watermark graph reconcile/provider)))
+         semantic-candidates
+         (->> raw-semantic-candidates
+              (filter #(current-candidate?
+                        lateon symbols operational %))
+              collapse-chunks)
+         semantic-ids
+         (mapv #(get-in % [:metadata :llm_symbol_id])
+               semantic-candidates)
+         sem-score-by-id (into {}
+                               (keep (fn [c]
+                                       (when-let [sid (get-in c [:metadata :llm_symbol_id])]
+                                         [sid (:score c)])))
+                               semantic-candidates)
+         caller-counts (when (= :hybrid retrieval-mode-value)
+                         (graph-read/production-caller-counts db candidate-ids))
+         corpus-stats (when (= :hybrid retrieval-mode-value)
+                        (graph-read/base-corpus-stats graph))
+         candidate-edges (when (= :hybrid retrieval-mode-value)
+                           (graph-read/candidate-subgraph-edges db (take 50 candidate-ids)))
+         pref-resolved (:resolved (source-role/resolve-preference
+                                   (or (:source-preference opts) :auto) term))
+         results (fuse-ranked-ids symbols term lexical-ids semantic-ids
+                                  (when (= :hybrid retrieval-mode-value)
+                                    {:semantic-score-by-id sem-score-by-id
+                                     :caller-counts caller-counts
+                                     :corpus-stats corpus-stats
+                                     :candidate-edges candidate-edges
+                                     :production-only? (= :production pref-resolved)
+                                     :source-role-overrides (get-in config [:context :source-role-overrides])}))
         raw-count (count raw-semantic-candidates)
         accepted-count (count semantic-candidates)
         status (if (and (= :ok (:status semantic-attempt))

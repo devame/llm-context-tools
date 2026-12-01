@@ -331,6 +331,20 @@
             advisory-future
             (when intent-rerank?
               (future (advisory-attempt (:query-router runtime) term)))
+            reranker (:candidate-reranker runtime)
+            rerank-q-future
+            (when (and (= :hybrid mode)
+                       (candidate-reranker/available? reranker)
+                       (get-in settings [:context :candidate-reranker :enabled])
+                       (or intent-rerank?
+                           (and (get-in settings [:context :candidate-reranker :search-enabled] true)
+                                (query/prose-search-query? term))))
+              (future
+                (candidate-reranker/encode-query
+                 reranker term
+                 (if intent-rerank?
+                   (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
+                   (get-in settings [:context :candidate-reranker :search-timeout-ms] 250)))))
             lexical-future
             (when (and (not= :lateon-only mode)
                        (satisfies? store/GraphStore graph))
@@ -343,6 +357,7 @@
                                % term (:candidate-count plan) intent-rerank?))})))
             semantic-attempt @semantic-future
             advisory (when advisory-future @advisory-future)
+            rerank-q-emb (when rerank-q-future @rerank-q-future)
             lex-attempt (when lexical-future @lexical-future)]
         (read-consistently
          graph generation true
@@ -351,7 +366,8 @@
            {:mode mode :source-preference source-preference
             :intent-rerank? intent-rerank?
             :intent-advisory advisory
-            :candidate-reranker (:candidate-reranker runtime)
+            :candidate-reranker reranker
+            :precomputed-rerank-query rerank-q-emb
             :seed-mode (when intent-rerank?
                          (get-in settings [:context :intent-seed-mode]))
             :precomputed-lexical-results
@@ -404,6 +420,15 @@
                   (when (:intent-rerank? options)
                     (future
                       (advisory-attempt (:query-router runtime) term)))
+                  reranker (:candidate-reranker runtime)
+                  rerank-q-future
+                  (when (and (:intent-rerank? options)
+                             (candidate-reranker/available? reranker)
+                             (get-in settings [:context :candidate-reranker :enabled]))
+                    (future
+                      (candidate-reranker/encode-query
+                       reranker term
+                       (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000))))
                   lexical-future
                   (when (satisfies? store/GraphStore graph)
                     (future
@@ -416,6 +441,7 @@
                                      (:intent-rerank? options)))})))
                   semantic-attempt @semantic-future
                   advisory (when advisory-future @advisory-future)
+                  rerank-q-emb (when rerank-q-future @rerank-q-future)
                   lex-attempt (when lexical-future @lexical-future)
                   packet
                   (read-consistently
@@ -427,8 +453,8 @@
                             {:source-preference (:source-preference options)
                              :intent-rerank? (:intent-rerank? options)
                              :intent-advisory advisory
-                             :candidate-reranker
-                             (:candidate-reranker runtime)
+                             :candidate-reranker reranker
+                             :precomputed-rerank-query rerank-q-emb
                              :seed-mode (:seed-mode options)
                              :max-seeds (:max-seeds options)
                              :precomputed-lexical-results

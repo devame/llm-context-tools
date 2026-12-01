@@ -15,6 +15,7 @@
             [llm-context.global.semantic-pool :as semantic-pool]
             [llm-context.global.transport :as transport]
             [llm-context.intent :as intent]
+            [llm-context.intent.reranker :as learned-reranker]
             [llm-context.project :as project]
             [llm-context.query :as query]
             [llm-context.semantic.reconcile :as semantic-reconcile]
@@ -154,20 +155,35 @@
                                     {:candidates [] :overlay-semantic-freshness :unavailable})))))
             adv-future (when intent-rerank?
                          (future (advisory-attempt (semantic-pool/query-router pool) term)))
+            reranker (semantic-pool/candidate-reranker pool)
+            rerank-q-future (when (and (= :hybrid mode)
+                                       (learned-reranker/available? reranker)
+                                       (get-in settings [:context :candidate-reranker :enabled])
+                                       (or intent-rerank?
+                                           (and (get-in settings [:context :candidate-reranker :search-enabled] true)
+                                                (query/prose-search-query? term))))
+                              (future
+                                (learned-reranker/encode-query
+                                 reranker term
+                                 (if intent-rerank?
+                                   (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
+                                   (get-in settings [:context :candidate-reranker :search-timeout-ms] 250)))))
             lexical-results (when (not= :lateon-only mode)
                               (merged-query/intent-lexical-results
                                base-graph overlay term (:candidate-count plan)
                                intent-rerank?))
             semantic-attempt @sem-future
             overlay-candidates (if ov-sem-future @ov-sem-future [])
-            advisory (when adv-future @adv-future)]
+            advisory (when adv-future @adv-future)
+            rerank-q-emb (when rerank-q-future @rerank-q-future)]
         (merged-query/search-explain-with-attempt
          base-graph overlay settings term semantic-attempt overlay-candidates
          {:mode mode
           :source-preference source-preference
           :intent-rerank? intent-rerank?
           :intent-advisory advisory
-          :candidate-reranker (semantic-pool/candidate-reranker pool)
+          :candidate-reranker reranker
+          :precomputed-rerank-query rerank-q-emb
           :seed-mode (when intent-rerank? (get-in settings [:context :intent-seed-mode]))
           :precomputed-lexical-results lexical-results}))
       "callers" (merged-query/callers base-graph overlay (argument))
@@ -384,6 +400,14 @@
                                                   {:candidates [] :overlay-semantic-freshness :unavailable})))))
                           adv-future (when (:intent-rerank? options)
                                        (future (advisory-attempt (semantic-pool/query-router pool) term)))
+                          reranker (semantic-pool/candidate-reranker pool)
+                          rerank-q-future (when (and (:intent-rerank? options)
+                                                     (learned-reranker/available? reranker)
+                                                     (get-in settings [:context :candidate-reranker :enabled]))
+                                            (future
+                                              (learned-reranker/encode-query
+                                               reranker term
+                                               (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000))))
                           lexical-future (future
                                            (let [gen @(:generation base-handle)]
                                              {:gen gen
@@ -395,6 +419,7 @@
                           semantic-attempt @sem-future
                           ov-candidates (if ov-sem-future @ov-sem-future [])
                           advisory (when adv-future @adv-future)
+                          rerank-q-emb (when rerank-q-future @rerank-q-future)
                           lex-attempt @lexical-future]
                       (read-consistently
                        base-handle true
@@ -404,7 +429,8 @@
                                        {:source-preference (:source-preference options)
                                         :intent-rerank? (:intent-rerank? options)
                                         :intent-advisory advisory
-                                        :candidate-reranker (semantic-pool/candidate-reranker pool)
+                                        :candidate-reranker reranker
+                                        :precomputed-rerank-query rerank-q-emb
                                         :seed-mode (:seed-mode options)
                                         :max-seeds (:max-seeds options)
                                         :precomputed-lexical-results

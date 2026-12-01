@@ -287,3 +287,26 @@
     (is (some #{"evaluat"} (:query-terms plan)))
     (is (some #{:query-term-evaluat} (:relevance-reasons res)))
     (is (some #{:query-term-wasm} (:relevance-reasons res)))))
+
+(deftest select-seeds-admits-top3-pure-semantic-candidates
+  (let [plan (assoc (intent/analyze "evaluate language dispatch") :max-seeds 2)
+        candidates [{:id "symbol:sem-top1"
+                     :file "src/eval.clj"
+                     :qualified-name "app.eval/dispatch"
+                     :matched-by #{:lateon}
+                     :relevance-qualified? false
+                     :structurally-qualified? true}
+                    {:id "symbol:non-struct"
+                     :file "src/noise.clj"
+                     :qualified-name "app.noise/local"
+                     :matched-by #{:lateon}
+                     :relevance-qualified? true
+                     :structurally-qualified? false}
+                    {:id "symbol:lex-later"
+                     :file "src/other.clj"
+                     :qualified-name "app.other/evaluate"
+                     :matched-by #{:fts}
+                     :relevance-qualified? true
+                     :structurally-qualified? true}]]
+    (is (= ["symbol:sem-top1" "symbol:lex-later"]
+           (mapv :id (intent/select-seeds candidates plan))))))

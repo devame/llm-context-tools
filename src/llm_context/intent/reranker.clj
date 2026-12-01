@@ -2,6 +2,7 @@
   "Learned candidate reranking over a bounded retrieval prefix. Semantic
   ordering is model-owned; deterministic structural checks happen later."
   (:require [clojure.string :as str]
+            [llm-context.lexical :as lexical]
             [llm-context.semantic.next-plaid :as next-plaid])
   (:import [java.util LinkedHashMap Map]))
 
@@ -26,22 +27,32 @@
                              (take 64 members))))])
       aggregates))))
 
+(defn- truncate-text [s max-chars]
+  (when s
+    (let [s (str s)]
+      (if (> (count s) max-chars)
+        (subs s 0 max-chars)
+        s))))
+
+(defn- bounded-join [items limit]
+  (when (seq items)
+    (str/join ", " (take limit items))))
+
 (defn- candidate-document [candidate]
   (->> [[:qualified-name (:qualified-name candidate)]
         [:name (:name candidate)]
         [:kind (:kind candidate)]
-        [:signature (:signature candidate)]
-        [:documentation (:doc candidate)]
-        [:source-path (:file candidate)]
-        [:source-role (:source-role candidate)]
-        [:literals (:literals candidate)]
-        [:calls (when (seq (:calls candidate))
-                  (str/join ", " (:calls candidate)))]
-        [:called-by (when (seq (:called-by candidate))
-                      (str/join ", " (:called-by candidate)))]
+        [:signature (truncate-text (:signature candidate) 160)]
+        [:documentation (truncate-text (:doc candidate) 240)]
+        [:body-terms (truncate-text (:body-terms candidate) 200)]
+        [:calls (bounded-join (:calls candidate) 8)]
+        [:called-by (bounded-join (:called-by candidate) 8)]
+        [:literals (truncate-text (:literals candidate) 160)]
         [:effects (when (seq (:effects candidate))
                     (str/join ", " (map #(if (keyword? %) (name %) (str %))
-                                        (:effects candidate))))]
+                                        (take 12 (:effects candidate)))))]
+        [:source-path (:file candidate)]
+        [:source-role (:source-role candidate)]
         [:aggregate-evidence (aggregate-document (:aggregates candidate))]]
        (keep (fn [[label value]]
                (when-not (str/blank? (str value))
@@ -153,6 +164,78 @@
      :cache-hits (- (count entries) (count missing-entries))
      :cache-misses (count missing-entries)}))
 
+(defn- z-stats [xs]
+  (let [n (count xs)]
+    (if (< n 2)
+      {:mean (double (or (first xs) 0.0)) :sigma 0.0}
+      (let [mean (/ (reduce + 0.0 xs) (double n))
+            var (/ (reduce + 0.0 (map #(let [d (- (double %) mean)] (* d d)) xs))
+                   (double n))]
+        {:mean mean :sigma (Math/sqrt var)}))))
+
+(defn- sigmoid [z]
+  (/ 1.0 (+ 1.0 (Math/exp (- (double z))))))
+
+(defn- z-sigmoid-probs [xs]
+  (let [{:keys [mean sigma]} (z-stats xs)]
+    (if (<= sigma 1.0e-4)
+      (vec (repeat (count xs) 0.5))
+      (mapv (fn [x]
+              (let [z (max -3.0 (min 3.0 (/ (- (double x) mean) sigma)))]
+                (sigmoid z)))
+            xs))))
+
+(defn- order-group [group mode blend-w]
+  (let [learned-vals (mapv #(double (:learned-score % 0.0)) group)
+        {:keys [mean sigma]} (z-stats learned-vals)
+        with-z (mapv (fn [c]
+                       (let [z (if (> sigma 1.0e-4)
+                                 (/ (- (double (:learned-score c 0.0)) mean) sigma)
+                                 0.0)]
+                         (assoc c :rerank-z-score z)))
+                     group)]
+    (cond
+      (and (= :blend mode)
+           (>= (count with-z) 2)
+           (every? #(number? (:score %)) with-z))
+      (let [p-learned (z-sigmoid-probs (mapv #(double (:learned-score % 0.0)) with-z))
+            p-stage1 (z-sigmoid-probs (mapv #(double (:score % 0.0)) with-z))
+            w (max 0.0 (min 1.0 (double blend-w)))
+            blended (mapv (fn [c pl ps]
+                            (assoc c :blended-score (+ (* (- 1.0 w) (double ps))
+                                                       (* w (double pl)))))
+                          with-z p-learned p-stage1)]
+        (vec (sort-by (juxt (comp - :blended-score) :pre-rerank-rank) blended)))
+
+      :else
+      (vec (sort-by (juxt (comp - :learned-score) :pre-rerank-rank) with-z)))))
+
+(defn- order-scored-prefix [query scored settings]
+  (let [mode (:mode settings :enforce)
+        blend-w (:blend-weight settings 0.35)
+        preferred-role (:preferred-role settings)
+        role-constrained? (contains? #{:production :test} preferred-role)
+        strata
+        (group-by
+         (fn [c]
+           (let [exact? (lexical/exact-identifier-match? query c)
+                 lit? (and (not exact?) (lexical/exact-literal-match? query c))
+                 role-stratum (cond
+                                exact? 0
+                                (and role-constrained?
+                                     (not= preferred-role (:source-role c))) 2
+                                :else 1)
+                 tier-sub (if (or exact? lit?) 0 1)]
+             [role-stratum tier-sub]))
+         scored)]
+    (->> (sort (keys strata))
+         (mapcat (fn [[_ tier-sub :as k]]
+                   (let [group (get strata k)]
+                     (if (zero? tier-sub)
+                       (sort-by :pre-rerank-rank group)
+                       (order-group group mode blend-w)))))
+         vec)))
+
 (defrecord NextPlaidCandidateReranker
     [encode-fn cache settings model model-revision]
   CandidateReranker
@@ -174,13 +257,15 @@
         (let [deadline (+ (System/currentTimeMillis)
                           (:query-timeout-ms settings))
               query-embedding
-              (first
-               (encode-fn [query]
-                          {:input-type :query
-                           :timeout-ms (require-time! deadline)}))
+              (or (:precomputed-query-embedding settings)
+                  (first
+                   (encode-fn [query]
+                              {:input-type :query
+                               :timeout-ms (require-time! deadline)})))
               _ (when-not query-embedding
                   (throw (ex-info "Query encoder returned no embedding"
                                   {:type :candidate-reranker/invalid-response})))
+              _ (require-time! deadline)
               {:keys [embeddings cache-hits cache-misses]}
               (encode-documents encode-fn cache prefix deadline)
               scored
@@ -191,30 +276,28 @@
                         :pre-rerank-rank rank
                         :learned-score (max-sim query-embedding embedding)))
                (range 1 (inc limit)) prefix embeddings)
-              ordered-prefix
-              (vec (sort-by (juxt (comp - :learned-score)
-                                  :pre-rerank-rank)
-                            scored))
+              mode (:mode settings :enforce)
+              ordered-prefix (order-scored-prefix query scored settings)
               model-ordered (vec (concat ordered-prefix suffix))
-              enforce? (= :enforce (:mode settings :enforce))
-              scores-by-id (into {} (map (juxt :id :learned-score) scored))
+              apply? (contains? #{:enforce :blend} mode)
+              scored-by-id (into {} (map (juxt :id identity) ordered-prefix))
               shadow-order
               (mapv (fn [rank candidate]
-                      (cond-> (assoc candidate
-                                     :pre-rerank-rank rank
-                                     :post-rerank-rank rank)
-                        (contains? scores-by-id (:id candidate))
-                        (assoc :learned-score
-                               (get scores-by-id (:id candidate)))))
+                      (let [s (get scored-by-id (:id candidate))]
+                        (cond-> (assoc candidate
+                                       :pre-rerank-rank rank
+                                       :post-rerank-rank rank)
+                          s (assoc :learned-score (:learned-score s)
+                                   :rerank-z-score (:rerank-z-score s)))))
                     (range 1 (inc (count ranked-candidates)))
                     ranked-candidates)
-              ordered (if enforce? model-ordered shadow-order)
+              ordered (if apply? model-ordered shadow-order)
               results (mapv #(assoc %1 :post-rerank-rank %2)
                             ordered (range 1 (inc (count ordered))))]
           {:results results
            :provider :mixedbread-32m
-           :status (if enforce? :applied :shadowed)
-           :mode (:mode settings :enforce)
+           :status (if apply? :applied :shadowed)
+           :mode mode
            :model model
            :model-revision model-revision
            :candidate-count limit
@@ -223,7 +306,7 @@
            :latency-ms (long (/ (- (System/nanoTime) started) 1000000))
            :would-reorder?
            (not= (mapv :id candidates) (mapv :id model-ordered))
-           :reordered? (and enforce?
+           :reordered? (and apply?
                             (not= (mapv :id candidates)
                                   (mapv :id results)))})))))
 
@@ -246,16 +329,38 @@
 (defn unavailable
   ([reason] (unavailable reason nil))
   ([reason detail]
-   (reify CandidateReranker
-     (rerank [_ _ candidates]
-       (cond-> {:results (vec candidates)
-                :provider :mixedbread-32m
-                :status :unavailable
-                :reason reason
-                :candidate-count 0
-                :cache-hits 0 :cache-misses 0
-                :latency-ms 0 :reordered? false}
-         detail (assoc :detail detail))))))
+   (with-meta
+     (reify CandidateReranker
+       (rerank [_ _ candidates]
+         (cond-> {:results (vec candidates)
+                  :provider :mixedbread-32m
+                  :status :unavailable
+                  :reason reason
+                  :candidate-count 0
+                  :cache-hits 0 :cache-misses 0
+                  :latency-ms 0 :reordered? false}
+           detail (assoc :detail detail))))
+     {::unavailable true})))
+
+(defn available?
+  "True when provider is configured and ready for reranking."
+  [provider]
+  (and (some? provider)
+       (not (::unavailable (meta provider)))))
+
+(defn encode-query
+  "Pre-encode `query` via provider so callers can overlap query encoding
+  with external retrieval. Returns nil on unavailability or error."
+  [provider query timeout-ms]
+  (when (and (instance? NextPlaidCandidateReranker provider)
+             (not (str/blank? query))
+             (pos? (long (or timeout-ms 0))))
+    (try
+      (first ((:encode-fn provider) [query]
+              {:input-type :query
+               :timeout-ms (long timeout-ms)}))
+      (catch Throwable _
+        nil))))
 
 (defn- valid-result? [input result]
   (let [input-ids (mapv :id input)
@@ -267,7 +372,8 @@
 (defn safely-rerank
   "Apply an optional provider. Every failure preserves the original ordering
   and remains visible in provenance. Optional `opts` supports per-workspace
-  overrides (`:enabled`, `:mode`, `:candidate-count`, `:query-timeout-ms`)."
+  overrides (`:enabled`, `:mode`, `:blend-weight`, `:candidate-count`,
+  `:query-timeout-ms`, `:preferred-role`, `:precomputed-query-embedding`)."
   ([provider query candidates]
    (safely-rerank provider query candidates nil))
   ([provider query candidates opts]
@@ -288,8 +394,10 @@
      (let [started (System/nanoTime)
            overrides (when (map? opts)
                        (into {} (filter (comp some? val))
-                             (select-keys opts [:mode :candidate-count
-                                                :query-timeout-ms])))
+                             (select-keys opts [:mode :blend-weight
+                                                :candidate-count :query-timeout-ms
+                                                :preferred-role
+                                                :precomputed-query-embedding])))
            effective-provider (if (and (instance? NextPlaidCandidateReranker
                                                   provider)
                                        (seq overrides))

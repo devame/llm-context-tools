@@ -650,7 +650,8 @@
 (defn- fuse-merged-search
   [base-graph overlay config term semantic-attempt overlay-candidates
    {:keys [mode source-preference intent-rerank? seed-mode max-seeds
-           intent-advisory candidate-reranker precomputed-lexical-results]}]
+           intent-advisory candidate-reranker precomputed-lexical-results
+           precomputed-rerank-query]}]
   (let [merged-graph (merged-view/wrap-graph base-graph overlay)
         db (store/database merged-graph)
         mode (retrieval-mode/normalize (or mode (:mode semantic-attempt) retrieval-mode/default))
@@ -713,11 +714,17 @@
                                 (graph-read/production-caller-counts db all-ids))
                 corpus-stats (when (= :hybrid mode)
                                (merged-corpus-stats base-graph overlay))
+                candidate-edges (when (= :hybrid mode)
+                                  (graph-read/candidate-subgraph-edges db (take 50 all-ids)))
+                pref-resolved (:resolved (source-role/resolve-preference source-preference term))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)
                                                   {:semantic-score-by-id sem-score-by-id
                                                    :caller-counts caller-counts
-                                                   :corpus-stats corpus-stats}))
+                                                   :corpus-stats corpus-stats
+                                                   :candidate-edges candidate-edges
+                                                   :production-only? (= :production pref-resolved)
+                                                   :source-role-overrides (get-in config [:context :source-role-overrides])}))
                 raw-count (+ (count raw-base) (count ov-cands))
                 accepted-count (count all-semantic)
                 rejected-count (max 0 (- (count raw-base) (count fresh-base)))
@@ -766,12 +773,12 @@
         preferred (source-role/prefer (:results response) term source-preference
                                       (get-in config [:context :source-role-overrides]))
         {:keys [requested resolved reason]} (:resolution preferred)
-        reranked (if intent-rerank?
-                   (learned-reranker/safely-rerank
-                    candidate-reranker term (:results preferred)
-                    (get-in config [:context :candidate-reranker]))
-                   {:results (:results preferred) :provider :none :status :not-requested
-                    :candidate-count 0 :cache-hits 0 :cache-misses 0 :latency-ms 0 :reordered? false})
+        reranked (query/apply-reranker
+                  db config candidate-reranker term (:results preferred)
+                  {:mode mode
+                   :intent-rerank? intent-rerank?
+                   :resolved-source-preference resolved
+                   :precomputed-query-embedding precomputed-rerank-query})
         minimum-margin (get-in config [:context :query-router :minimum-margin])
         advisory-shape (when (= :auto (:requested-seed-mode plan))
                          (intent/confident-advisory-shape
