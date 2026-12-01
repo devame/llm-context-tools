@@ -212,21 +212,26 @@
            graph-revision (document/graph-revision db)
            markers (state/dirty-records graph provider)
            desired-symbol-ids (document/indexable-symbol-ids db)
-           indexed-symbol-ids
-           (set (map :semantic.indexed/symbol-id
-                     (state/indexed-records graph provider)))
-           job-symbol-ids
-           (set (map :semantic.job/symbol-id
-                     (state/job-records graph provider)))
-           watermark-revision
-           (:semantic.watermark/graph-revision
-            (state/watermark graph provider))
+           indexed-symbol-ids (state/indexed-symbol-ids graph provider)
+           job-symbol-ids (state/job-symbol-ids graph provider)
+           watermark (state/watermark graph provider)
+           watermark-revision (:semantic.watermark/graph-revision watermark)
            uncovered? (not= desired-symbol-ids
                             (into indexed-symbol-ids job-symbol-ids))
            stale-watermark? (and watermark-revision
                                  (not= graph-revision watermark-revision))
-           recovery? (and (empty? markers)
-                          (or uncovered? stale-watermark?))
+           recovery? (and (empty? markers) uncovered?)
+           _ (when (and (empty? markers)
+                        (not uncovered?)
+                        stale-watermark?
+                        (empty? job-symbol-ids)
+                        watermark
+                        (#{:ready :idle} (:semantic.watermark/state watermark)))
+               (state/record-watermark!
+                graph
+                {:provider provider
+                 :state (:semantic.watermark/state watermark)
+                 :graph-revision graph-revision}))
            markers (if recovery?
                      [(state/dirty-entity
                        (dirty-marker project-marker nil
@@ -239,7 +244,7 @@
                                 (:semantic.dirty/operation %))
                             markers)
            marked-files (set (map :semantic.dirty/file-id explicit))
-           graph-file-hashes (file-hashes graph)
+           graph-file-hashes (when full? (file-hashes graph))
            synthetic
            (when full?
              (for [[file-id file-hash] graph-file-hashes
@@ -248,7 +253,7 @@
                 (dirty-marker file-id file-hash :upsert now))))
            ;; Indexed files absent from the graph need deletion during a full
            ;; repair, including after an interrupted graph replacement.
-           graph-files (set (keys graph-file-hashes))
+           graph-files (when full? (set (keys graph-file-hashes)))
            indexed-files
            (when full?
              (graph-read/semantic-indexed-file-ids

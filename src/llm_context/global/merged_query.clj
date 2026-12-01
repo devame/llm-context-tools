@@ -347,7 +347,6 @@
   (if-not overlay
     (query/effects base-graph)
     (let [tombstone-syms (:tombstone-symbol-ids overlay)
-          base-db (store/database base-graph)
           base-rows (->> (query/effects base-graph)
                          (remove #(contains? tombstone-syms (:symbol-id %))))
           ov-rows (map (fn [eff]

@@ -603,30 +603,6 @@
                    (symbols graph term limit))]
     (merge-intent-candidates channels limit)))
 
-(defn prose-search-query?
-  "True when `term` is a multi-word query with more than 2 content stems."
-  [term]
-  (pipeline/prose-search-query? term))
-
-(defn hydrate-reranker-candidates
-  "Hydrate {:calls :called-by :effects} onto the bounded prefix of `candidates`
-  passed to the learned reranker, preserving any pre-populated fields."
-  [db candidates limit]
-  (pipeline/hydrate-reranker-candidates db candidates limit))
-
-(defn should-rerank-search?
-  "True when normal `query search` should run calibrated learned reranking:
-  multi-word prose :hybrid queries when reranking is available and enabled, and
-  neither a Tier-0 exact identifier nor a Tier-1 literal match holds rank 1."
-  [config candidate-reranker mode term candidates]
-  (pipeline/should-rerank-search? config candidate-reranker mode term candidates))
-
-(defn apply-reranker
-  "Apply learned candidate reranking for `--intent` flows or eligible prose
-  hybrid searches, hydrating graph context only for the scored prefix."
-  [db config candidate-reranker term candidates opts]
-  (pipeline/apply-reranker db config candidate-reranker term candidates opts))
-
 (defn search-explain-with-attempt
   "Fuse a completed semantic attempt with current lexical and graph state."
   ([graph config term semantic-attempt]

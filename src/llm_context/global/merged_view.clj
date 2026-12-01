@@ -26,12 +26,6 @@
 (defn- overlay-symbol? [overlay id]
   (contains? (:symbols-by-id overlay) id))
 
-(defn- surviving-base-symbol-record [base-db overlay id]
-  (when-not (overlay-symbol? overlay id)
-    (when-let [rec (graph-read/symbol-by-id base-db id)]
-      (when-not (tombstoned-symbol? overlay rec)
-        rec))))
-
 (defn- merged-symbol-by-id [base-db overlay id]
   (or (get (:symbols-by-id overlay) id)
       (when-let [rec (graph-read/symbol-by-id base-db id)]
@@ -110,14 +104,6 @@
         remaining (remove #(contains? from-ov %) ids)
         from-base (if (seq remaining) (graph-read/topics-by-ids base-db remaining) {})]
     (merge from-base from-ov)))
-
-(defn- surviving-base-edge? [overlay edge]
-  (let [from-id (or (get-in edge [:edge/from :symbol/id]) (:edge/from edge))
-        to-id (or (get-in edge [:edge/to :symbol/id])
-                  (get-in edge [:edge/to :topic/id])
-                  (:edge/to edge))]
-    (and (not (contains? (:tombstone-symbol-ids overlay) from-id))
-         (not (contains? (:removed-symbol-ids overlay) to-id)))))
 
 (defn- overlay-edge-record [direction edge]
   (let [from (:edge/from edge)
@@ -606,8 +592,7 @@
          (long (get cls :ambiguous 0)))))
 
   (-semantic-candidate-state [_ provider symbol-ids]
-    (let [tombstoned-files (:tombstone-file-ids overlay)
-          surviving-ids (remove #(contains? (:tombstone-symbol-ids overlay) %) symbol-ids)]
+    (let [surviving-ids (remove #(contains? (:tombstone-symbol-ids overlay) %) symbol-ids)]
       (if (seq surviving-ids)
         (graph-read/semantic-candidate-state base-db provider surviving-ids)
         {:indexed {} :jobs #{} :dirty-files #{}}))))

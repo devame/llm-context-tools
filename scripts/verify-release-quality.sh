@@ -116,7 +116,7 @@ java --enable-native-access=ALL-UNNAMED -cp "$JAR_PATH" clojure.main \
 
 java --enable-native-access=ALL-UNNAMED \
   -Dllm.context.corpus.path="$ROOT_DIR/bench/retrieval-corpus/queries.edn" \
-  -cp "$JAR_PATH" clojure.main -e '
+  -cp "$JAR_PATH:$ROOT_DIR/bench" clojure.main -e '
     (require (quote llm-context.config)
              (quote llm-context.semantic.evaluation))
     (let [defaults (llm-context.config/defaults)

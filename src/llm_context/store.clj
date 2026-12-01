@@ -52,13 +52,6 @@
                  attribute)))
        set))
 
-(def ^:private cardinality-many-attributes
-  (->> schema/datalevin-schema
-       (keep (fn [[attribute definition]]
-               (when (= :db.cardinality/many (:db/cardinality definition))
-                 attribute)))
-       set))
-
 (def ^:private max-canonical-tx-history 64)
 
 (def ^:private canonical-versions
@@ -646,20 +639,10 @@
   (d/entid db [:file/id file-id]))
 
 (defn- retract-owned-tx
-  ([db file-id] (retract-owned-tx db file-id #{}))
-  ([db file-id preserve-symbol-ids]
-   (let [{:keys [owned inbound]} (file-retraction-plan db file-id)
-         preserved-eids
-         (if (seq preserve-symbol-ids)
-           (set (d/q '[:find [?symbol ...]
-                       :in $ [?id ...]
-                       :where [?symbol :symbol/id ?id]]
-                     db (vec preserve-symbol-ids)))
-           #{})
-         owned (remove preserved-eids owned)
-         inbound (remove (comp preserved-eids second) inbound)]
-     (into (mapv (fn [eid] [:db/retractEntity eid]) owned)
-           (map (fn [[edge _target]] [:db/retractEntity edge]) inbound)))))
+  [db file-id]
+  (let [{:keys [owned inbound]} (file-retraction-plan db file-id)]
+    (into (mapv (fn [eid] [:db/retractEntity eid]) owned)
+          (map (fn [[edge _target]] [:db/retractEntity edge]) inbound))))
 
 (defn- dirty-marker-tx [db markers]
   (let [ids (vec (keep :semantic.dirty/id markers))
@@ -690,12 +673,9 @@
     value))
 
 (defn- pulled-value-datoms [attribute value]
-  (let [normalize #(if (contains? reference-attributes attribute)
-                     (pulled-reference-eid %)
-                     %)]
-    (if (contains? cardinality-many-attributes attribute)
-      (map (fn [item] [attribute (normalize item)]) value)
-      [[attribute (normalize value)]])))
+  [[attribute (if (contains? reference-attributes attribute)
+                (pulled-reference-eid value)
+                value)]])
 
 (defn- attributes-by-eid
   "Read complete entities through Datalevin's native pull path. This avoids a
@@ -738,16 +718,12 @@
 
 (defn- desired-attribute-datoms
   "Represent one canonical entity as provider-independent attribute/value
-  datoms. Cardinality-many values compare as sets, not insertion order."
+  datoms."
   ([entity] (desired-attribute-datoms entity false))
   ([entity prederived?]
    (let [derived (if prederived? entity (schema/with-derived-attributes entity))]
      (into #{}
-           (mapcat
-            (fn [[attribute value]]
-              (if (contains? cardinality-many-attributes attribute)
-                (map (fn [item] [attribute item]) value)
-                [[attribute value]])))
+           (map (fn [[attribute value]] [attribute value]))
            derived))))
 
 (defn- stored-attribute-datoms

@@ -9,7 +9,7 @@
 (def entity-types #{:entity.type/file :entity.type/symbol :entity.type/edge
                     :entity.type/reference :entity.type/topic
                     :entity.type/effect :entity.type/aggregate
-                    :entity.type/membership :entity.type/analysis})
+                    :entity.type/membership})
 (def symbol-kinds #{:symbol.kind/function :symbol.kind/method :symbol.kind/class
                     :symbol.kind/interface :symbol.kind/module :symbol.kind/namespace
                     :symbol.kind/macro :symbol.kind/protocol
@@ -149,23 +149,6 @@
 (def source-range-keys
   (into source-line-range-keys source-byte-range-keys))
 
-(defn source-range?
-  "True when all source coordinates form one ordered range. Lines and columns
-  are one-based display coordinates; byte offsets are zero-based UTF-8 offsets
-  with an exclusive end."
-  [entity]
-  (and (every? #(contains? entity %) source-line-range-keys)
-       (let [byte-count (count (filter #(contains? entity %)
-                                      source-byte-range-keys))]
-         (or (zero? byte-count) (= byte-count 2)))
-       (let [{:source/keys [start-line start-column end-line end-column
-                            start-byte end-byte]} entity]
-         (and (or (< start-line end-line)
-                  (and (= start-line end-line)
-                       (<= start-column end-column)))
-              (or (nil? start-byte)
-                  (<= start-byte end-byte))))))
-
 (defn valid-optional-source-range?
   "Compatibility predicate for persisted source coordinates. Existing
   analyzers may still emit partial line/column observations. A format-3 byte
@@ -190,18 +173,10 @@
               (<= (:source/start-byte entity)
                   (:source/end-byte entity)))))))
 
-(s/def ::provenance
-  (s/keys :req [:entity/evidence :entity/analyzer :entity/record-kind]))
-
 (s/def ::file
   (s/keys :req [:entity/type :file/id :file/path :file/language
                 :file/content-hash :file/size :file/modified-at]
           :opt [:file/semantic-hash]))
-(s/def ::source-range
-  (s/and (s/keys :req [:source/start-line :source/start-column
-                       :source/end-line :source/end-column]
-                 :opt [:source/start-byte :source/end-byte])
-         source-range?))
 (s/def ::symbol
   (s/and (s/keys :req [:entity/type :symbol/id :symbol/name
                        :symbol/qualified-name :symbol/kind :symbol/file

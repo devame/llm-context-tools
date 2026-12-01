@@ -283,6 +283,7 @@
 (defn- gc-callbacks [registry pool]
   {:on-evict-base
    (fn [repo-id base-sha]
+     (semantic-pool/evict-base-worker! pool repo-id base-sha)
      (when-let [repo-entry (get @(:repos registry) repo-id)]
        (when-let [handle (get @(:bases repo-entry) base-sha)]
          (when-let [client (semantic-pool/client-for-base pool handle)]

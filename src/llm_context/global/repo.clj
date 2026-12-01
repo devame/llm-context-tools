@@ -6,12 +6,10 @@
             [datalevin.core :as d]
             [llm-context.analysis.full :as full]
             [llm-context.analysis.incremental :as incremental]
-            [llm-context.config :as config]
             [llm-context.global.git :as git]
             [llm-context.global.paths :as paths]
             [llm-context.model.schema :as schema]
             [llm-context.project :as project]
-            [llm-context.semantic.document :as semantic-document]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.state :as semantic-state]
             [llm-context.service.lifecycle :as local-lifecycle]
@@ -20,7 +18,6 @@
            [java.nio.file AtomicMoveNotSupportedException CopyOption FileVisitOption
             Files LinkOption Path Paths StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute]
-           [java.util WeakHashMap]
            [java.util.concurrent Executors ThreadFactory]))
 
 (def ^:private no-follow-links

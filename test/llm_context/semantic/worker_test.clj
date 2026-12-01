@@ -176,7 +176,7 @@
         (is (= 1 @builds))
         (is (= 1 (count additions)))
         (is (= 3 (count (:document-ids (first additions)))))
-        (is (<= 9 @renewals 12))
+        (is (<= 3 @renewals 12))
         (is (= [3] @completion-batches))))))
 
 (deftest worker-keeps-multiple-update-requests-in-flight

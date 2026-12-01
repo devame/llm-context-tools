@@ -29,9 +29,6 @@
            [java.util.concurrent ArrayBlockingQueue RejectedExecutionException
             ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit]))
 
-(defn- query-search-term [args]
-  (:term (query/parse-search-args args)))
-
 (defn- query-search-options [args]
   (query/parse-search-args args))
 

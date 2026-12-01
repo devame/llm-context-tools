@@ -77,7 +77,7 @@
   line/column conversion remains only for legacy records without byte ranges."
   [source {:source/keys [start-line start-column end-line end-column]
            :as range}]
-  (let [bytes (utf8-bytes source)
+  (let [^bytes bytes (if (bytes? source) source (utf8-bytes source))
         start-byte (:source/start-byte range)
         end-byte (:source/end-byte range)]
     (if (and (some? start-byte) (some? end-byte))
@@ -221,29 +221,39 @@
         (remove nil?)
         (str/join "\n"))))
 
-(defn- split-long-piece [piece limit]
-  (loop [remaining piece
-         result []]
-    (if (<= (utf8-size remaining) limit)
-      (cond-> result (seq remaining) (conj remaining))
-      (let [end
-            (loop [offset 0
-                   last-good 0]
-              (if (< offset (count remaining))
-                (let [code-point (.codePointAt ^String remaining offset)
-                      next-offset (+ offset (Character/charCount code-point))
-                      candidate (subs remaining 0 next-offset)]
-                  (if (<= (utf8-size candidate) limit)
-                    (recur next-offset next-offset)
-                    last-good))
-                last-good))
-            ;; A positive byte limit always accommodates at least one UTF-8
-            ;; code point for the configured production limits. Retain a
-            ;; defensive fallback so malformed custom settings cannot loop.
-            end (if (pos? end) end (Character/charCount
-                                    (.codePointAt ^String remaining 0)))]
-        (recur (subs remaining end)
-               (conj result (subs remaining 0 end)))))))
+(defn- utf8-code-point-bytes ^long [^long code-point]
+  (cond
+    (<= code-point 0x7f) 1
+    (<= code-point 0x7ff) 2
+    (<= code-point 0xffff) 3
+    :else 4))
+
+(defn- split-long-piece [^String piece limit]
+  (let [len (.length piece)]
+    (loop [start 0
+           result []]
+      (if (>= start len)
+        result
+        (if (<= (* 4 (- len start)) limit)
+          (conj result (if (zero? start) piece (.substring piece start len)))
+          (let [end (loop [offset start
+                           byte-count 0
+                           last-good start]
+                      (if (< offset len)
+                        (let [cp (.codePointAt piece offset)
+                              cw (Character/charCount cp)
+                              next-bytes (+ byte-count (utf8-code-point-bytes cp))]
+                          (if (<= next-bytes limit)
+                            (recur (+ offset cw) next-bytes (+ offset cw))
+                            last-good))
+                        last-good))
+                ;; A positive byte limit always accommodates at least one UTF-8
+                ;; code point for the configured production limits. Retain a
+                ;; defensive fallback so malformed custom settings cannot loop.
+                end (if (> end start)
+                      end
+                      (+ start (Character/charCount (.codePointAt piece start))))]
+            (recur end (conj result (.substring piece start end)))))))))
 
 (defn- source-pieces [source limit]
   (->> (re-seq #"[^\n]*\n|[^\n]+$" source)
@@ -581,11 +591,15 @@
      :actual-hash nil
      :diagnostics [{:level :warning :kind :semantic-source-missing
                     :file (:file/path file)}]}
-    (let [source-text (:content (source/decode-utf8 bytes))
-          actual-hash (ids/content-hash source-text)]
+    (let [decoded (source/decode-utf8 bytes)
+          source-text (:content decoded)
+          actual-hash (ids/content-hash source-text)
+          source-bytes (if (:malformed? decoded)
+                         (.getBytes ^String source-text StandardCharsets/UTF_8)
+                         bytes)]
       (if (= actual-hash (:file/content-hash file))
         {:status :ready :file-id file-id :file-hash actual-hash
-         :source-text source-text :diagnostics []}
+         :source-text source-text :source-bytes source-bytes :diagnostics []}
         {:status :source-changed
          :file-id file-id
          :expected-hash (:file/content-hash file)
@@ -601,21 +615,38 @@
         (decode-validated-bytes file-id file nil)
         (decode-validated-bytes file-id file (Files/readAllBytes path))))))
 
+(defn- thin-dispatcher-candidate? [symbol]
+  (let [sl (:source/start-line symbol)
+        el (:source/end-line symbol)
+        sb (:source/start-byte symbol)
+        eb (:source/end-byte symbol)]
+    (and (not (contains? container-kinds (:symbol/kind symbol)))
+         (str/blank? (or (:symbol/doc symbol) ""))
+         (or (nil? sl) (nil? el)
+             (<= (- (long el) (long sl)) thin-dispatcher-max-lines))
+         (or (nil? sb) (nil? eb)
+             (<= (- (long eb) (long sb)) thin-dispatcher-max-bytes)))))
+
 (defn- build-selected [db lateon file source-state symbols]
   (let [symbol-ids (mapv :symbol/id symbols)
+        thin-candidate-ids (into []
+                                 (comp (filter thin-dispatcher-candidate?)
+                                       (map :symbol/id))
+                                 symbols)
         relationships (relationships-for-symbols db symbol-ids)
         aggregates (graph-read/aggregates-for-symbols db symbol-ids)
         module-doc (module-doc-for-file db (:db/id file))
         called-by (called-by-for-symbols db symbol-ids)
-        callee-summaries (callee-summaries-for-symbols db symbol-ids)
+        callee-summaries (callee-summaries-for-symbols db thin-candidate-ids)
         effects (effects-for-symbols db symbol-ids)
+        source-bytes (:source-bytes source-state)
         results
         (mapv
          (fn [symbol]
            (let [sid (:symbol/id symbol)]
              (try
                {:document
-                (build lateon symbol file (:source-text source-state)
+                (build lateon symbol file source-bytes
                        (get relationships sid [])
                        (get aggregates sid [])
                        {:module-doc module-doc
@@ -631,7 +662,7 @@
                    :message (.getMessage error)}}))))
          symbols)]
     (-> source-state
-        (dissoc :source-text)
+        (dissoc :source-text :source-bytes)
         (assoc :documents (canonical-documents
                            (mapv :document (filter :document results)))
                :diagnostics (mapv :diagnostic
@@ -665,31 +696,3 @@
            db lateon file source-state
            (filterv #(contains? wanted (:symbol/id %))
                     (symbols-for-file db (:db/id file)))))))))
-
-(defn build-symbol
-  "Build one exact symbol document without materializing its sibling symbols."
-  [graph project lateon file-id symbol-id]
-  (let [db (store/database graph)
-        file (entity-by db :file/id file-id)
-        symbol (entity-by db :symbol/id symbol-id)
-        symbol-file (some-> symbol :symbol/file)
-        symbol-file-eid (if (map? symbol-file)
-                          (:db/id symbol-file)
-                          symbol-file)]
-    (cond
-      (nil? file)
-      {:status :deleted :file-id file-id :documents [] :diagnostics []}
-
-      (or (nil? symbol) (not= (:db/id file) symbol-file-eid))
-      {:status :symbol-missing :file-id file-id :symbol-id symbol-id
-       :documents [] :diagnostics []}
-
-      (not (indexable-symbol? symbol))
-      {:status :not-indexable :file-id file-id :symbol-id symbol-id
-       :documents [] :diagnostics []}
-
-      :else
-      (let [source-state (validated-source project file-id file)]
-        (if-not (= :ready (:status source-state))
-          (assoc source-state :documents [])
-          (build-selected db lateon file source-state [symbol]))))))

@@ -141,18 +141,49 @@
         (Thread/sleep (min 200 (- deadline (System/currentTimeMillis))))
         (recur)))))
 
+(defn- stop-all-workers! [workers]
+  (when workers
+    (let [entries (vals (first (swap-vals! workers (constantly {}))))]
+      (doseq [{:keys [worker]} entries]
+        (try (semantic-worker/stop! worker) (catch Throwable _))))))
+
+(defn evict-base-worker!
+  "Stop and discard any cached semantic worker for [repo-id base-sha]."
+  [pool repo-id base-sha]
+  (when-let [workers (:workers pool)]
+    (let [base-key [repo-id base-sha]
+          [prev _] (swap-vals! workers dissoc base-key)]
+      (when-let [{:keys [worker]} (get prev base-key)]
+        (try (semantic-worker/stop! worker) (catch Throwable _)))))
+  (when-let [prepared (:prepared-bases pool)]
+    (swap! prepared disj [repo-id base-sha])))
+
 (defn- process-base-once! [pool base-handle prepared-bases]
   (let [base-key [(:repo-id base-handle) (:base-sha base-handle)]
+        raw-client (:client @(:state pool))
         base-client (client-for-base pool base-handle)]
     (when base-client
       (locking (:semantic-lock base-handle)
-        (let [worker (semantic-worker/create
-                      (:graph base-handle)
-                      (:project base-handle)
-                      (:config base-handle)
-                      base-client
-                      {:settings (get-in (:config base-handle)
-                                         [:semantic :lateon-code])})]
+        (let [workers (:workers pool)
+              cached (when workers (get @workers base-key))
+              worker (if (and cached
+                              (identical? raw-client (:raw-client cached))
+                              (identical? (:graph base-handle)
+                                          (:graph (:worker cached))))
+                       (:worker cached)
+                       (let [fresh (semantic-worker/create
+                                    (:graph base-handle)
+                                    (:project base-handle)
+                                    (:config base-handle)
+                                    base-client
+                                    {:settings (get-in (:config base-handle)
+                                                       [:semantic :lateon-code])})]
+                         (when-let [stale (:worker cached)]
+                           (try (semantic-worker/stop! stale) (catch Throwable _)))
+                         (when workers
+                           (swap! workers assoc base-key {:raw-client raw-client
+                                                          :worker fresh}))
+                         fresh))]
           (when-not (contains? @prepared-bases base-key)
             (semantic-worker/prepare! worker)
             (swap! prepared-bases conj base-key))
@@ -201,10 +232,21 @@
                                         false
                                         bases)]
                             (when (and @running (not work-done?))
-                              (sleep-while-running! running (or (:idle-poll-ms lateon) 500)))))
+                              (sleep-while-running! running (or (:idle-poll-ms lateon) 500)))
+                            (when-let [workers (:workers pool)]
+                              (let [active-keys (into #{}
+                                                      (map (fn [h] [(:repo-id h) (:base-sha h)]))
+                                                      bases)]
+                                (doseq [k (keys @workers)
+                                        :when (not (contains? active-keys k))]
+                                  (let [[prev _] (swap-vals! workers dissoc k)]
+                                    (when-let [w (:worker (get prev k))]
+                                      (try (semantic-worker/stop! w) (catch Throwable _))))
+                                  (swap! prepared-bases disj k)))))
                         {:ok true}
                         (catch Throwable error {:error error}))]
                   (try (semantic-runtime/stop! rt) (catch Throwable _))
+                  (stop-all-workers! (:workers pool))
                   (reset! prepared-bases #{})
                   (when (and @running (:error worker-outcome))
                     (sleep-while-running! running 2000)
@@ -305,15 +347,16 @@
                             (doto (Thread. r "llm-context-overlay-encode")
                               (.setDaemon true))))
         overlay-encoder (Executors/newSingleThreadExecutor overlay-factory)
-        pool {:state state
-              :running running
-              :prepared-bases prepared-bases
-              :encode-fn encode-fn
-              :embedding-cache embedding-cache
-              :overlay-encoding-inflight overlay-inflight
-              :overlay-encoder overlay-encoder
-              :config cfg
-              :project proj}
+         pool {:state state
+               :running running
+               :prepared-bases prepared-bases
+               :workers (atom {})
+               :encode-fn encode-fn
+               :embedding-cache embedding-cache
+               :overlay-encoding-inflight overlay-inflight
+               :overlay-encoder overlay-encoder
+               :config cfg
+               :project proj}
         sem-future (when semantic-enabled?
                      (future (run-semantic-loop! pool registry proj cfg runtime-factory
                                                  running prepared-bases)))
@@ -326,6 +369,7 @@
 (defn stop! [pool]
   (when pool
     (reset! (:running pool) false)
+    (stop-all-workers! (:workers pool))
     (when-let [^ExecutorService exec (:overlay-encoder pool)]
       (.shutdownNow exec))
     (let [s @(:state pool)]

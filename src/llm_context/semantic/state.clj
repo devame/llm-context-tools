@@ -850,6 +850,28 @@
                              (watermark-id provider))]
         (d/pull db '[*] eid)))))
 
+(defn indexed-symbol-ids
+  "Return the set of indexed symbol IDs recorded for provider without pulling full entities."
+  [graph provider]
+  (set
+   (d/q '[:find [?symbol-id ...]
+          :in $ ?provider
+          :where
+          [?entity :semantic.indexed/provider ?provider]
+          [?entity :semantic.indexed/symbol-id ?symbol-id]]
+        (store/database graph) provider)))
+
+(defn job-symbol-ids
+  "Return the set of queued/leased/failed job symbol IDs for provider without pulling full entities."
+  [graph provider]
+  (set
+   (d/q '[:find [?symbol-id ...]
+          :in $ ?provider
+          :where
+          [?entity :semantic.job/provider ?provider]
+          [?entity :semantic.job/symbol-id ?symbol-id]]
+        (store/database graph) provider)))
+
 (defn failure-records
   "Return operator-facing terminal failures with graph file paths."
   [graph provider]

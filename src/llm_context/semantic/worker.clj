@@ -13,7 +13,8 @@
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]
            [java.util.concurrent Callable ExecutionException
-            ExecutorCompletionService Executors TimeUnit]))
+            ExecutorCompletionService ExecutorService LinkedBlockingQueue
+            ThreadFactory ThreadPoolExecutor TimeUnit]))
 
 (defn- now [worker]
   ((:now-fn worker)))
@@ -43,32 +44,32 @@
     (f)))
 
 (defn- matching-indexed-record?
-  [visible indexed]
-  (let [matching
-        (filter #(and (= (:semantic.indexed/symbol-id indexed)
-                         (:symbol-id %))
-                      (= (:semantic.indexed/document-hash indexed)
-                         (:document-hash %))
-                      (= (:semantic.indexed/model-revision indexed)
-                         (:model-revision %))
-                      (= (:semantic.indexed/document-version indexed)
-                         (:document-version %)))
-                visible)]
-    (and (= (:semantic.indexed/chunk-count indexed) (count matching))
-         (= (:semantic.indexed/chunk-count indexed)
-            (count (filter #(= (:semantic.indexed/symbol-id indexed)
-                               (:symbol-id %))
-                           visible))))))
+  [visible-by-symbol indexed]
+  (let [chunks (get visible-by-symbol (:semantic.indexed/symbol-id indexed))
+        expected-count (:semantic.indexed/chunk-count indexed)
+        matching-count
+        (count
+         (filter #(and (= (:semantic.indexed/document-hash indexed)
+                          (:document-hash %))
+                       (= (:semantic.indexed/model-revision indexed)
+                          (:model-revision %))
+                       (= (:semantic.indexed/document-version indexed)
+                          (:document-version %)))
+                 chunks))]
+    (and (= expected-count matching-count)
+         (= expected-count (count chunks)))))
 
 (defn- indexed-inventory-valid?
   [worker indexed-records]
   (every?
    true?
    (for [batch (partition-all inventory-batch-size indexed-records)
-         :let [visible (index/indexed-documents
-                        (:client worker)
-                        (mapv :semantic.indexed/symbol-id batch))]]
-     (every? #(matching-indexed-record? visible %) batch))))
+         :let [visible-by-symbol
+               (group-by :symbol-id
+                         (index/indexed-documents
+                          (:client worker)
+                          (mapv :semantic.indexed/symbol-id batch)))]]
+     (every? #(matching-indexed-record? visible-by-symbol %) batch))))
 
 (defn- generation-visible?
   [worker generation]
@@ -244,48 +245,30 @@
     selected))
 
 (defn- renew-leases! [worker jobs]
-  (let [settings (:settings worker)
-        time (now worker)
-        job-ids (mapv :semantic.job/id jobs)
-        renewed
-        (with-graph-lock
-          worker
-          #(state/renew-job-leases!
-            (:graph worker) job-ids (:owner worker) time
-            (:lease-ms settings)))]
-    (doseq [job jobs]
-      (when-not (contains? renewed (:semantic.job/id job))
-        (throw
-         (ex-info "Semantic job lease was superseded"
-                  {:type :semantic/lease-lost
-                   :retriable? false
-                   :job-id (:semantic.job/id job)}))))))
-
-(defn- await-count!
-  ([worker job symbol-id document-hash predicate description]
-   (await-count! worker [job] job symbol-id document-hash
-                 predicate description))
-  ([worker lease-jobs job symbol-id document-hash predicate description]
-   (let [settings (:settings worker)
-         deadline (+ (now worker) (:visibility-timeout-ms settings))]
-     (loop []
-       (let [_ (renew-leases! worker lease-jobs)
-            count (index/indexed-chunk-count
-                   (:client worker) symbol-id document-hash)]
-         (cond
-           (predicate count) count
-           (>= (now worker) deadline)
-           (throw
-            (ex-info (str "Timed out waiting for NextPlaid " description)
-                     {:type :semantic/visibility-timeout
-                      :retriable? true
-                      :symbol-id symbol-id
-                      :document-hash document-hash
-                      :observed-count count}))
-           :else
-           (do
-             (sleep! worker (:visibility-poll-ms settings))
-             (recur))))))))
+  (when (seq jobs)
+    (let [settings (:settings worker)
+          time (now worker)
+          interval (max 1000 (quot (long (:lease-ms settings)) 3))
+          prev @(:last-renewed worker)
+          job-ids (mapv :semantic.job/id jobs)]
+      (when-not (and (:at prev)
+                     (every? (:job-ids prev) job-ids)
+                     (< (- (long time) (long (:at prev))) interval))
+        (let [renewed
+              (with-graph-lock
+                worker
+                #(state/renew-job-leases!
+                  (:graph worker) job-ids (:owner worker) time
+                  (:lease-ms settings)))]
+          (doseq [job jobs]
+            (when-not (contains? renewed (:semantic.job/id job))
+              (throw
+               (ex-info "Semantic job lease was superseded"
+                        {:type :semantic/lease-lost
+                         :retriable? false
+                         :job-id (:semantic.job/id job)}))))
+          (reset! (:last-renewed worker)
+                  {:at time :job-ids (set job-ids)}))))))
 
 (defn- documents-for-jobs [worker jobs]
   (let [built (document/build-symbols
@@ -300,12 +283,6 @@
                  :file-id (:semantic.job/file-id (first jobs))
                  :status (:status built)})))
     (into {} (map (juxt :symbol-id identity)) (:documents built))))
-
-(defn- remove-visible-symbol! [worker job symbol-id]
-  (when (pos? (index/indexed-chunk-count
-               (:client worker) symbol-id nil))
-    (index/delete-symbols! (:client worker) [symbol-id])
-    (await-count! worker job symbol-id nil zero? "deletion")))
 
 (defn- validate-desired! [job desired]
   (when-not desired
@@ -335,24 +312,6 @@
    :chunk-count (count (:chunks desired))
    :updated-at (now worker)})
 
-(defn- process-delete! [worker job]
-  (remove-visible-symbol! worker job (:semantic.job/symbol-id job))
-  nil)
-
-(defn- complete-job! [worker job indexed]
-  (let [operation (:semantic.job/operation job)
-        completed-at (now worker)]
-    (if (with-graph-lock
-          worker
-          #(state/complete-job!
-            (:graph worker)
-            {:job-id (:semantic.job/id job)
-             :lease-owner (:owner worker)
-             :indexed indexed
-             :completed-at completed-at}))
-      {:status :completed :operation operation}
-      {:status :superseded :operation operation})))
-
 (defn- complete-prepared! [worker prepared]
   (let [completed-at (now worker)
         completions
@@ -371,10 +330,6 @@
                        :completed :superseded)
              :operation (:semantic.job/operation job)})
           prepared)))
-
-(defn- process-delete-job! [worker job]
-  (process-delete! worker job)
-  (complete-job! worker job nil))
 
 (defn- retry-job! [worker job error]
   (let [settings (:settings worker)
@@ -441,32 +396,28 @@
    :document-version :chunk-index :chunk-count])
 
 (defn- desired-visible?
-  [visible desired]
+  [visible-by-symbol desired]
   (let [expected (mapv #(select-keys % visible-attributes)
                        (:chunks desired))
         actual (mapv #(select-keys % visible-attributes)
-                     (filter (fn [indexed]
-                               (= (:symbol-id desired)
-                                  (:symbol-id indexed)))
-                             visible))]
+                     (get visible-by-symbol (:symbol-id desired)))]
     (and (= (count expected) (count actual))
          (= (set expected) (set actual)))))
 
-(defn- visible-documents
-  [worker prepared]
+(defn- visible-symbol-chunks
+  [worker symbol-ids]
   (vec
    (mapcat
     #(index/indexed-documents (:client worker) %)
-    (partition-all inventory-batch-size
-                   (mapv (comp :symbol-id :desired) prepared)))))
+    (partition-all inventory-batch-size symbol-ids))))
+
+(defn- visible-documents
+  [worker prepared]
+  (visible-symbol-chunks worker (mapv (comp :symbol-id :desired) prepared)))
 
 (defn- visible-provider-documents
   [worker documents]
-  (vec
-   (mapcat
-    #(index/indexed-documents (:client worker) %)
-    (partition-all inventory-batch-size
-                   (distinct (map :symbol-id documents))))))
+  (visible-symbol-chunks worker (distinct (map :symbol-id documents))))
 
 (defn- provider-documents-visible?
   [visible documents]
@@ -515,78 +466,115 @@
             (sleep! worker (:visibility-poll-ms (:settings worker)))
             (recur)))))))
 
+(defn- ^ExecutorService upload-executor [worker threads]
+  (when (> (long threads) 1)
+    (let [exec-atom (:executor worker)]
+      (or (when-let [^ThreadPoolExecutor existing @exec-atom]
+            (when (and (not (.isShutdown existing))
+                       (>= (.getMaximumPoolSize existing) (int threads)))
+              existing))
+          (locking exec-atom
+            (let [^ThreadPoolExecutor existing @exec-atom]
+              (if (and existing
+                       (not (.isShutdown existing))
+                       (>= (.getMaximumPoolSize existing) (int threads)))
+                existing
+                (let [pool-size
+                      (int (max (long threads)
+                                (long (or (get-in worker [:settings :update-concurrency]) 1))
+                                (long (or (get-in worker [:settings :cold-ingestion :update-concurrency]) 1))))
+                      factory (reify ThreadFactory
+                                (newThread [_ r]
+                                  (doto (Thread. r "llm-context-semantic-upload")
+                                    (.setDaemon true))))
+                      executor (doto (ThreadPoolExecutor.
+                                      pool-size pool-size
+                                      30 TimeUnit/SECONDS
+                                      (LinkedBlockingQueue.)
+                                      factory)
+                                 (.allowCoreThreadTimeOut true))]
+                  (when existing
+                    (.shutdown existing))
+                  (reset! exec-atom executor)
+                  executor))))))))
+
+(defn- close-executor! [worker]
+  (when-let [exec-atom (:executor worker)]
+    (when-let [^ExecutorService executor (first (swap-vals! exec-atom (constantly nil)))]
+      (.shutdown executor)
+      (.awaitTermination executor 5 TimeUnit/SECONDS))))
+
 (defn- submit-update-wave!
-  [worker executor batches]
-  (let [completions (ExecutorCompletionService. executor)]
+  [worker ^ExecutorService executor batches]
+  (if (or (nil? executor) (<= (count batches) 1))
     (doseq [batch batches]
-      (.submit completions
-               ^Callable
-               (fn []
-                 (index/add-documents! (:client worker) batch))))
-    (dotimes [_ (count batches)]
-      (let [future (.take completions)]
-        (try
-          (.get future)
-          (catch ExecutionException error
-            (throw (.getCause error))))))))
+      (index/add-documents! (:client worker) batch))
+    (let [completions (ExecutorCompletionService. executor)]
+      (doseq [batch batches]
+        (.submit completions
+                 ^Callable
+                 (fn []
+                   (index/add-documents! (:client worker) batch))))
+      (dotimes [_ (count batches)]
+        (let [future (.take completions)]
+          (try
+            (.get future)
+            (catch ExecutionException error
+              (throw (.getCause error)))))))))
 
 (defn- submit-update-batches!
   [worker jobs batches concurrency max-inflight]
   (let [threads (min (count batches) concurrency)
-        executor (Executors/newFixedThreadPool threads)]
-    (try
-      ;; A 202 response means queued, not physically indexed. Submit bounded
-      ;; concurrent waves and wait for exact provider visibility before
-      ;; releasing the next wave. This makes max-inflight cover accepted work,
-      ;; preventing NextPlaid from coalescing successive CUDA requests into a
-      ;; physical batch larger than the configured memory bound.
-      (let [{:keys [submit-nanos visibility-nanos]}
-            (reduce
-             (fn [timings wave]
-               (let [wave (vec wave)
-                     documents (vec (mapcat identity wave))
-                     document-count (count documents)]
-                 (when (> document-count max-inflight)
-                   (throw
-                    (ex-info
-                     "Semantic provider requests exceed their in-flight bound"
-                     {:type :semantic/inflight-bound-exceeded
-                      :request-concurrency (count wave)
-                      :inflight-provider-documents document-count
-                      :max-inflight-provider-documents max-inflight})))
-                 (renew-leases! worker jobs)
-                 (let [submit-start (System/nanoTime)]
-                   (submit-update-wave! worker executor wave)
-                   (let [after-submit (System/nanoTime)]
-                     (await-provider-documents!
-                      worker jobs documents "bounded upsert wave visibility")
-                     (-> timings
-                         (update :submit-nanos + (- after-submit submit-start))
-                         (update :visibility-nanos +
-                                 (- (System/nanoTime) after-submit)))))))
-             {:submit-nanos 0 :visibility-nanos 0}
-             (partition-all threads batches))
-            job-ids (mapv :semantic.job/id jobs)
-            accepted-at (now worker)
-            accepted
-            (with-graph-lock
-              worker
-              #(state/mark-jobs-accepted!
-                (:graph worker) job-ids (:owner worker) accepted-at))]
-        (when-not (= (set job-ids) accepted)
-          (throw
-           (ex-info
-            "Semantic provider accepted work after one or more leases changed"
-            {:type :semantic/acceptance-lease-lost
-             :retriable? true
-             :submitted (count job-ids)
-             :accepted (count accepted)})))
-        {:accepted-documents (count accepted)
-         :submit-nanos submit-nanos
-         :visibility-nanos visibility-nanos})
-      (finally
-        (.shutdown executor)
-        (.awaitTermination executor 5 TimeUnit/SECONDS)))))
+        executor (upload-executor worker threads)
+        ;; A 202 response means queued, not physically indexed. Submit bounded
+        ;; concurrent waves and wait for exact provider visibility before
+        ;; releasing the next wave. This makes max-inflight cover accepted work,
+        ;; preventing NextPlaid from coalescing successive CUDA requests into a
+        ;; physical batch larger than the configured memory bound.
+        {:keys [submit-nanos visibility-nanos]}
+        (reduce
+         (fn [timings wave]
+           (let [wave (vec wave)
+                 documents (vec (mapcat identity wave))
+                 document-count (count documents)]
+             (when (> document-count max-inflight)
+               (throw
+                (ex-info
+                 "Semantic provider requests exceed their in-flight bound"
+                 {:type :semantic/inflight-bound-exceeded
+                  :request-concurrency (count wave)
+                  :inflight-provider-documents document-count
+                  :max-inflight-provider-documents max-inflight})))
+             (renew-leases! worker jobs)
+             (let [submit-start (System/nanoTime)]
+               (submit-update-wave! worker executor wave)
+               (let [after-submit (System/nanoTime)]
+                 (await-provider-documents!
+                  worker jobs documents "bounded upsert wave visibility")
+                 (-> timings
+                     (update :submit-nanos + (- after-submit submit-start))
+                     (update :visibility-nanos +
+                             (- (System/nanoTime) after-submit)))))))
+         {:submit-nanos 0 :visibility-nanos 0}
+         (partition-all threads batches))
+        job-ids (mapv :semantic.job/id jobs)
+        accepted-at (now worker)
+        accepted
+        (with-graph-lock
+          worker
+          #(state/mark-jobs-accepted!
+            (:graph worker) job-ids (:owner worker) accepted-at))]
+    (when-not (= (set job-ids) accepted)
+      (throw
+       (ex-info
+        "Semantic provider accepted work after one or more leases changed"
+        {:type :semantic/acceptance-lease-lost
+         :retriable? true
+         :submitted (count job-ids)
+         :accepted (count accepted)})))
+    {:accepted-documents (count accepted)
+     :submit-nanos submit-nanos
+     :visibility-nanos visibility-nanos}))
 
 (defn- utf8-size [value]
   (alength (.getBytes ^String value StandardCharsets/UTF_8)))
@@ -627,17 +615,21 @@
         (let [jobs (mapv :job prepared)
               _ (renew-leases! worker jobs)
               visible (visible-documents worker prepared)
-              reusable (filterv #(desired-visible? visible (:desired %))
-                                prepared)
-              replacements (filterv #(not (desired-visible?
-                                            visible (:desired %)))
-                                    prepared)
+              visible-by-symbol (group-by :symbol-id visible)
+              {:keys [reusable replacements]}
+              (reduce
+               (fn [acc entry]
+                 (if (desired-visible? visible-by-symbol (:desired entry))
+                   (update acc :reusable conj entry)
+                   (update acc :replacements conj entry)))
+               {:reusable [] :replacements []}
+               prepared)
               replacement-jobs (mapv :job replacements)
               symbols (mapv (comp :symbol-id :desired) replacements)
               delete-start (System/nanoTime)
-              existing-symbols (set (map :symbol-id visible))
-              _ (when (some existing-symbols symbols)
-                  (index/delete-symbols! (:client worker) symbols)
+              delete-targets (filterv #(contains? visible-by-symbol %) symbols)
+              _ (when (seq delete-targets)
+                  (index/delete-symbols! (:client worker) delete-targets)
                   (await-documents! worker replacements empty?
                                     "batched replacement deletion"))
               delete-ms (long (/ (- (System/nanoTime) delete-start) 1000000))
@@ -656,17 +648,7 @@
                             :visibility-nanos 0})
               accepted-documents (:accepted-documents submission)
               upload-ms (long (/ (:submit-nanos submission) 1000000))
-              visibility-start (System/nanoTime)
-              _ (when (seq replacements)
-                  (await-documents!
-                   worker replacements
-                   #(every? (fn [{:keys [desired]}]
-                              (desired-visible? % desired))
-                            replacements)
-                   "batched upsert visibility"))
-              visibility-ms
-              (+ (long (/ (:visibility-nanos submission) 1000000))
-                 (long (/ (- (System/nanoTime) visibility-start) 1000000)))
+              visibility-ms (long (/ (:visibility-nanos submission) 1000000))
               completion-start (System/nanoTime)
               results (into immediate (complete-prepared! worker prepared))
               completion-ms
@@ -752,6 +734,54 @@
       {:recovered recovered :planned planned :health health
        :generation generation})))
 
+(defn- process-delete-batch! [worker deletes]
+  (if (empty? deletes)
+    []
+    (try
+      (renew-leases! worker deletes)
+      (let [symbol-ids (mapv :semantic.job/symbol-id deletes)
+            visible (visible-symbol-chunks worker symbol-ids)
+            present-ids (vec (distinct (keep :symbol-id visible)))]
+        (when (seq present-ids)
+          (index/delete-symbols! (:client worker) present-ids)
+          (let [settings (:settings worker)
+                deadline (+ (now worker) (:visibility-timeout-ms settings))]
+            (loop []
+              (renew-leases! worker deletes)
+              (let [remaining (visible-symbol-chunks worker present-ids)]
+                (cond
+                  (empty? remaining) nil
+                  (>= (now worker) deadline)
+                  (throw
+                   (ex-info "Timed out waiting for NextPlaid batched deletion"
+                            {:type :semantic/visibility-timeout
+                             :retriable? true
+                             :symbol-count (count present-ids)
+                             :visible-chunks (count remaining)}))
+                  :else
+                  (do
+                    (sleep! worker (:visibility-poll-ms settings))
+                    (recur))))))))
+      (let [completed-at (now worker)
+            completions
+            (mapv (fn [job]
+                    {:job-id (:semantic.job/id job)
+                     :lease-owner (:owner worker)
+                     :indexed nil
+                     :completed-at completed-at})
+                  deletes)
+            completed
+            (with-graph-lock
+              worker
+              #(state/complete-jobs! (:graph worker) completions))]
+        (mapv (fn [job]
+                {:status (if (contains? completed (:semantic.job/id job))
+                           :completed :superseded)
+                 :operation (:semantic.job/operation job)})
+              deletes))
+      (catch Throwable error
+        (mapv #(retry-job! worker % error) deletes)))))
+
 (defn process-once!
   "Lease and synchronously process one bounded job batch."
   [worker]
@@ -789,6 +819,7 @@
        (:request-concurrency-effective plan)
        :ingestion-plan plan}
       (do
+        (reset! (:last-renewed worker) {:at nil :job-ids #{}})
         (with-graph-lock
           worker
           #(state/record-watermark!
@@ -802,10 +833,7 @@
               results
               (into (:results upsert-result)
                     (concat
-                     (map (fn [job]
-                            (safely worker job
-                                    #(process-delete-job! worker job)))
-                          deletes)
+                     (process-delete-batch! worker deletes)
                      (map (fn [job]
                             (retry-job!
                              worker job
@@ -915,17 +943,21 @@
 (defn run!
   "Prepare and consume jobs until stop! is requested."
   [worker]
-  (prepare! worker)
-  (while (not @(:stop? worker))
-    (assert-provider-health! worker)
-    (let [result (process-once! worker)]
-      (report-progress! worker result)
-      (when (zero? (:leased result))
-        (sleep! worker (:idle-poll-ms (:settings worker))))))
-  :stopped)
+  (try
+    (prepare! worker)
+    (while (not @(:stop? worker))
+      (assert-provider-health! worker)
+      (let [result (process-once! worker)]
+        (report-progress! worker result)
+        (when (zero? (:leased result))
+          (sleep! worker (:idle-poll-ms (:settings worker))))))
+    :stopped
+    (finally
+      (close-executor! worker))))
 
 (defn stop! [worker]
   (reset! (:stop? worker) true)
+  (close-executor! worker)
   nil)
 
 (defn create
@@ -944,6 +976,8 @@
     :sleep-fn (or sleep-fn #(Thread/sleep %))
     :progress-fn progress-fn
     :last-health-at (atom 0)
+    :last-renewed (atom {:at nil :job-ids #{}})
+    :executor (atom nil)
     :storage-guard
     (when (and project config)
       (storage/operation-guard project config :semantic-indexing
