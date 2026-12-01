@@ -129,7 +129,7 @@
       ("outline" "file-symbols") (merged-query/outline-command base-graph overlay args)
       "files" (merged-query/files-command base-graph overlay args)
       "search"
-      (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms]}
+      (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms explain?]}
             (query/parse-search-args args)
             plan (intent/analyze
                   term {:seed-mode (if intent-rerank?
@@ -189,7 +189,8 @@
           :candidate-reranker reranker
           :precomputed-rerank-query rerank-q-emb
           :seed-mode (when intent-rerank? (get-in settings [:context :intent-seed-mode]))
-          :precomputed-lexical-results lexical-results}))
+          :precomputed-lexical-results lexical-results
+          :include-features? (boolean explain?)}))
       "callers" (merged-query/callers base-graph overlay (argument))
       "callees"
       (let [source (first args)

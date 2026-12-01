@@ -17,6 +17,9 @@
   :bench {:extra-paths ["bench"]
           :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
           :main-opts ["-m" "llm-context.benchmark"]}
+  :ltr {:extra-paths ["bench"]
+        :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+        :main-opts ["-m" "llm-context.ltr"]}
   :semantic-bench
   {:extra-paths ["bench"]
    :jvm-opts ["--enable-native-access=ALL-UNNAMED"]

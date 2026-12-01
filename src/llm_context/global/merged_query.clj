@@ -666,7 +666,7 @@
   [base-graph overlay config term semantic-attempt overlay-candidates
    {:keys [mode source-preference intent-rerank? seed-mode max-seeds
            intent-advisory candidate-reranker precomputed-lexical-results
-           precomputed-rerank-query]}]
+           precomputed-rerank-query ranking-weights include-features?]}]
   (let [merged-graph (merged-view/wrap-graph base-graph overlay)
         db (store/database merged-graph)
         mode (retrieval-mode/normalize (or mode (:mode semantic-attempt) retrieval-mode/default))
@@ -711,12 +711,10 @@
                                 :graph-revision (document/graph-revision base-db)
                                 :watermark-revision (:semantic.watermark/graph-revision
                                                      (state/watermark base-graph reconcile/provider)))
-                current-pred @(ns-resolve 'llm-context.semantic.hybrid 'current-candidate?)
-                collapse-fn @(ns-resolve 'llm-context.semantic.hybrid 'collapse-chunks)
-                fresh-base (vec (filter #(current-pred lateon base-syms op-state %) surviving-base))
+                fresh-base (vec (filter #(hybrid/current-candidate? lateon base-syms op-state %) surviving-base))
                 calibrated-ov (calibrate-overlay-semantic-scores fresh-base ov-cands)
                 all-semantic (->> (concat fresh-base calibrated-ov)
-                                  collapse-fn)
+                                  hybrid/collapse-chunks)
                 semantic-ids (mapv #(get-in % [:metadata :llm_symbol_id]) all-semantic)
                 sem-score-by-id (into {}
                                       (keep (fn [c]
@@ -746,14 +744,16 @@
                                        (set (keys (graph-read/aggregates-for-symbols db all-ids))))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)
-                                                  {:semantic-score-by-id sem-score-by-id
-                                                   :caller-counts caller-counts
-                                                   :corpus-stats corpus-stats
-                                                   :candidate-edges candidate-edges
-                                                   :router-strategy router-strategy
-                                                   :aggregate-symbol-ids aggregate-symbol-ids
-                                                   :production-only? (= :production pref-resolved)
-                                                   :source-role-overrides (get-in config [:context :source-role-overrides])}))
+                                                  (cond-> {:semantic-score-by-id sem-score-by-id
+                                                           :caller-counts caller-counts
+                                                           :corpus-stats corpus-stats
+                                                           :candidate-edges candidate-edges
+                                                           :router-strategy router-strategy
+                                                           :aggregate-symbol-ids aggregate-symbol-ids
+                                                           :production-only? (= :production pref-resolved)
+                                                           :source-role-overrides (get-in config [:context :source-role-overrides])
+                                                           :include-features? (boolean include-features?)}
+                                                    ranking-weights (assoc :ranking-weights ranking-weights))))
                 telemetry (::hybrid/telemetry (meta results))
                 raw-count (+ (count raw-base) (count ov-cands))
                 accepted-count (count all-semantic)
@@ -830,7 +830,13 @@
                           :exact-relationship-count (exact-relationship-count-merged merged-graph (:results qualified))})
                         plan)]
     (assoc response
-           :results (:results qualified)
+           :results (cond-> (:results qualified)
+                      include-features?
+                      (->> (mapv (fn [c]
+                                   (if (map? (:features c))
+                                     (assoc-in c [:features :z-reranker]
+                                               (double (or (:rerank-z-score c) 0.0)))
+                                     c)))))
            :retrieval (assoc (:retrieval response)
                              :requested-source-preference requested
                              :resolved-source-preference resolved
