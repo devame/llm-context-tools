@@ -549,34 +549,45 @@
         short-file (file "src/dispatch.clj" short-src :language/clojure)
         short-sym (assoc (symbol-entity short-file "symbol:dispatch" "dispatch" 1 1 2 14)
                          :symbol/qualified-name "sample/dispatch")
-        long-lines (mapv #(str "  (let [v" % " (str \"long-padding-value-for-threshold-" % "\")] v" % ")")
-                         (range 27))
+        doc-sym (assoc short-sym
+                       :symbol/id "symbol:doc-dispatch"
+                       :symbol/doc "Documented wrapper around helper.")
+        long-lines (mapv #(str "  (step-" % " x)") (range 12))
         long-src (str "(defn monolithic [x]\n" (str/join "\n" long-lines) "\n  x)")
         long-file (file "src/mono.clj" long-src :language/clojure)
-        long-sym (assoc (symbol-entity long-file "symbol:mono" "monolithic" 1 1 29 5)
+        long-sym (assoc (symbol-entity long-file "symbol:mono" "monolithic" 1 1 14 5)
                         :symbol/qualified-name "sample/monolithic")
         ns-sym (assoc (symbol-entity short-file "symbol:ns" "sample" 1 1 2 14)
                       :symbol/kind :symbol.kind/namespace
                       :symbol/qualified-name "sample")
         summaries (mapv #(document/format-callee-summary
                          {:qualified-name (str "sample/fn-" %)
-                          :doc (str "Step " % " handler.")})
-                        (reverse (range 8)))
+                          :doc (str "Step " % " utility handler.")})
+                        (reverse (range 5)))
         short-doc (document/build lateon short-sym short-file short-src [] []
                                   {:callee-summaries summaries})
+        doc-fn-doc (document/build lateon doc-sym short-file short-src [] []
+                                   {:callee-summaries summaries})
         long-doc (document/build lateon long-sym long-file long-src [] []
                                  {:callee-summaries summaries})
         ns-doc (document/build lateon ns-sym short-file short-src [] []
                                {:callee-summaries summaries})
         short-text (get-in short-doc [:chunks 0 :text])
+        doc-fn-text (get-in doc-fn-doc [:chunks 0 :text])
         long-text (get-in long-doc [:chunks 0 :text])
         ns-text (get-in ns-doc [:chunks 0 :text])]
     (is (true? (document/thin-dispatcher? short-sym short-src)))
+    (is (false? (document/thin-dispatcher? doc-sym short-src)))
     (is (false? (document/thin-dispatcher? long-sym long-src)))
     (is (false? (document/thin-dispatcher? ns-sym short-src)))
+    (is (nil? (document/format-callee-summary
+               {:qualified-name "sample/sig-only" :doc "" :signature "[a b]"})))
+    (is (nil? (document/format-callee-summary
+               {:qualified-name "sample/tiny-doc" :doc "Too short." :signature "[a]"})))
     (is (str/includes? short-text "Callee summaries:\n"))
-    (is (str/includes? short-text "sample/fn-0: Step 0 handler."))
-    (is (str/includes? short-text "sample/fn-5: Step 5 handler."))
-    (is (not (str/includes? short-text "sample/fn-6")))
+    (is (str/includes? short-text "sample/fn-0: Step 0 utility handler."))
+    (is (str/includes? short-text "sample/fn-2: Step 2 utility handler."))
+    (is (not (str/includes? short-text "sample/fn-3")))
+    (is (not (str/includes? doc-fn-text "Callee summaries:")))
     (is (not (str/includes? long-text "Callee summaries:")))
     (is (not (str/includes? ns-text "Callee summaries:")))))

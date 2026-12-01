@@ -50,10 +50,10 @@
 
 (def current-document-version 5)
 
-(def ^:private thin-dispatcher-max-lines 25)
-(def ^:private thin-dispatcher-max-bytes 900)
-(def ^:private max-callee-summaries 6)
-(def ^:private callee-summary-max-chars 80)
+(def ^:private thin-dispatcher-max-lines 10)
+(def ^:private thin-dispatcher-max-bytes 400)
+(def max-callee-summaries 3)
+(def ^:private callee-summary-max-chars 60)
 
 (def ^:private legacy-excluded-symbol-kinds
   #{:symbol.kind/module :symbol.kind/namespace})
@@ -146,33 +146,32 @@
    aggregates))
 
 (defn thin-dispatcher?
-  "True for non-container symbols whose extracted body is at most 25 lines or
-  at most 900 UTF-8 bytes, eligible for compact callee docstring enrichment."
+  "True for undocumented non-container symbols whose extracted body is at most
+  10 lines AND at most 400 UTF-8 bytes, eligible for compact callee docstring
+  enrichment."
   [symbol body]
   (and (not (contains? container-kinds (:symbol/kind symbol)))
+       (str/blank? (or (:symbol/doc symbol) ""))
        (let [text (or body "")]
-         (or (<= (count (str/split-lines text)) thin-dispatcher-max-lines)
-             (<= (utf8-size text) thin-dispatcher-max-bytes)))))
+         (and (<= (count (str/split-lines text)) thin-dispatcher-max-lines)
+              (<= (utf8-size text) thin-dispatcher-max-bytes)))))
 
 (defn format-callee-summary
   "Format one deterministic compact callee summary (`qualified-name: brief`) from
-  the target's docstring or signature, or nil when neither adds detail."
-  [{:keys [qualified-name doc signature]}]
+  the target's docstring (minimum 12 chars), returning nil when absent."
+  [{:keys [qualified-name doc]}]
   (when-let [qname (some-> qualified-name str/trim not-empty)]
-    (let [clean (fn [s max-len]
-                  (when-let [t (some-> s str/trim not-empty)]
-                    (let [collapsed (str/replace t #"\s+" " ")
-                          first-sent (second (re-find #"^(.+?[.!?])(?:\s|$)" collapsed))
-                          picked (or (when (and first-sent (<= (count first-sent) (count collapsed)))
-                                       first-sent)
-                                     collapsed)]
-                      (if (> (count picked) max-len)
-                        (str (subs picked 0 (- max-len 3)) "...")
-                        picked))))
-          brief (or (clean doc callee-summary-max-chars)
-                    (clean signature callee-summary-max-chars))]
-      (when brief
-        (str qname ": " brief)))))
+    (when-let [t (some-> doc str/trim not-empty)]
+      (let [collapsed (str/replace t #"\s+" " ")
+            first-sent (second (re-find #"^(.+?[.!?])(?:\s|$)" collapsed))
+            picked (or (when (and first-sent (<= (count first-sent) (count collapsed)))
+                         first-sent)
+                       collapsed)]
+        (when (>= (count picked) 12)
+          (let [brief (if (> (count picked) callee-summary-max-chars)
+                        (str (subs picked 0 (- callee-summary-max-chars 3)) "...")
+                        picked)]
+            (str qname ": " brief)))))))
 
 (defn- callee-summary-lines [callee-summaries]
   (let [shown (->> callee-summaries

@@ -239,7 +239,7 @@
                                            (keep semantic-document/format-callee-summary)
                                            distinct
                                            sort
-                                           (take 6)
+                                           (take semantic-document/max-callee-summaries)
                                            vec)]
                         [sid summaries])))
                all-indexable-sids)
