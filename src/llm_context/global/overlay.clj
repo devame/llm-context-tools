@@ -358,6 +358,19 @@
              (into {} (map (fn [[k vs]] [k (->> vs (map second) (sort-by :id) vec)]))))
         base-topic-ids (set (d/q '[:find [?tid ...] :where [_ :topic/id ?tid]] base-db))
         new-topic-count (count (remove #(contains? base-topic-ids (:topic/id %)) raw-topics))
+        overlay-counts {:entity-counts
+                        {:entity.type/file (count files)
+                         :entity.type/symbol (count raw-symbols)
+                         :entity.type/edge (count raw-edges)
+                         :entity.type/reference (count raw-refs)
+                         :entity.type/topic new-topic-count
+                         :entity.type/effect (count raw-effects)
+                         :entity.type/aggregate (count raw-aggregates)
+                         :entity.type/membership (count raw-memberships)}
+                        :languages (frequencies (map :file/language (vals files)))
+                        :symbol-kinds (frequencies (map :symbol/kind raw-symbols))
+                        :edge-resolution (frequencies (map :edge/resolution raw-edges))
+                        :reference-classification (frequencies (map :reference/classification raw-refs))}
         lex-entries
         (delay
           (into []

@@ -31,7 +31,9 @@
     canonical/entity-identity
     (mapv #(dissoc % :db/id :symbol/search-text) entities))))
 
-(defn- with-fingerprint [output]
+(defn with-fingerprint
+  "Compute and attach :file/semantic-hash to one file analysis output."
+  [output]
   (assoc-in output [:file :file/semantic-hash]
             (semantic-fingerprint output)))
 

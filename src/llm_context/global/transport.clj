@@ -38,11 +38,11 @@
 ;; Lazy FFM bindings to POSIX socket syscalls for systemd LISTEN_FDS adoption.
 (def ^:private eintr-errno 4)
 (def ^:private fd-buffer-bytes 65536)
-(def ^:private ^StructLayout capture-state-layout (Linker/captureStateLayout))
-(def ^:private ^long errno-offset
-  (.byteOffset capture-state-layout
-               (into-array MemoryLayout$PathElement
-                           [(MemoryLayout$PathElement/groupElement "errno")])))
+(def ^:private ^StructLayout capture-state-layout (Linker$Option/captureStateLayout))
+(def ^:private errno-offset
+  (long (.byteOffset capture-state-layout
+                     (into-array MemoryLayout$PathElement
+                                 [(MemoryLayout$PathElement/groupElement "errno")]))))
 
 (def ^:private libc-handles
   (delay
@@ -91,7 +91,7 @@
                         no-opts)})))
 
 (defn- read-errno ^long [^MemorySegment state]
-  (long (.get state ValueLayout/JAVA_INT errno-offset)))
+  (long (.get state ValueLayout/JAVA_INT (long errno-offset))))
 
 (defn- fd-input-stream [^long client-fd ^MemorySegment read-buf ^MemorySegment errno-state]
   (let [^MethodHandle read-fn (:read @libc-handles)]

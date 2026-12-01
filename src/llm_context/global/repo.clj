@@ -6,6 +6,7 @@
             [datalevin.core :as d]
             [llm-context.analysis.full :as full]
             [llm-context.analysis.incremental :as incremental]
+            [llm-context.config :as config]
             [llm-context.global.git :as git]
             [llm-context.global.paths :as paths]
             [llm-context.model.schema :as schema]
