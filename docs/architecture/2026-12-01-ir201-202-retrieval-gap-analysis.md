@@ -1,7 +1,7 @@
 # Architecture Note: IR 201 / IR 202 Retrieval Gap Analysis
 
 - Date: 2026-12-01
-- Status: Research / Proposed
+- Status: Implemented
 - Baseline: `llm-context 0.12.13` (`0440bc8`)
 - Scope: Hybrid lexical/semantic retrieval, reranking, graph propagation, context packing, and evaluation
 
@@ -114,3 +114,66 @@ The codebase already includes strong IR 202 primitives:
 | **Tier B (Medium Effort)** | **4. Z-score calibration + QPP dynamic channel weighting + base/overlay MaxSim calibration** | No | Channel-disagreement queries (`native-evaluation-endpoint`, `browser-evaluate-api`, `follow-program-call`) |
 | **Tier B (Medium Effort)** | **5. Fast in-memory RM3/Bo1 PRF** + contrastive/negation span handling | No | Cross-vocabulary misses (`process-uploaded-reports`, `process-one-step`) and *"rather than..."* queries |
 | **Tier C (Infrastructure)** | **6. `--explain` feature export + multi-repo Coordinate Ascent LTR + paired bootstrap tests**; later **MaxP+AvgP / callee-summary doc enrichment** | Only for doc enrichment | Eliminates hand-tuned weight drift and single-repo overfitting; lifts rank 2–5 ordering |
+
+---
+
+## 5. Implementation Results & Verification
+
+All Gaps 1–8 were implemented on `main` across iterative feature and fix branches, verified with the unit/E2E suite (`clojure -M:test`: `504 tests, 2461 assertions, 0 failures`) and release quality gate (`llm-context 0.12.13`, graph format `4`), deployed to `~/.local/bin/llm-context.jar`, and evaluated against `IBM-CL-Viz` (`4,333` base semantic documents, `38` overlay files).
+
+### Implemented Phases & Merge Commits (`main`)
+
+| Phase | Merge Commit | Scope Delivered |
+| --- | --- | --- |
+| **Phase 1 / 1b** | `24d27e6`, `094a59e` | Query-conditioned 1-hop PPR & HITS hub-authority propagation (`search`), hydrated `:body-terms`/`:calls`/`:called-by` candidate reranker inputs with Tier-0/1 protection, query-biased Dijkstra `context` packing, softened intent qualification, latency/calibration tuning |
+| **Phase 2 / 2b / 2c** | `f677ef6`, `fece7b5`, `d914013` | Z-score channel calibration, QPP dynamic channel weighting, fast in-memory RM3/Bo1 pseudo-relevance feedback (PRF), contrastive/negation clause handling, `mxbai-edge-colbert-v0-32m` query router integration, Stage-1 weighted field boosts & phrase proximity, initial base/overlay MaxSim calibration |
+| **Phase 3** | `d0bc6de` | Multi-chunk corroboration in `collapse-chunks`, unified ranking feature export (`--explain` / `:include-features?`), `:ranking-weights` wiring across query/daemon/CLI, Coordinate Ascent LTR harness (`bench/llm_context/ltr.clj`), paired bootstrap/randomization tests & `detect-label-drift` (`semantic/evaluation.clj`) |
+| **Phase 4 / 4b** | `739939d`, `7805b91` | Document contract `llm-context-v5` (`document-version 5`): compact continuation tail headers, split continuation chunk budgets, tightened `thin-dispatcher?` criteria (not container, blank `:symbol/doc`, `<= 10` lines and `<= 400` UTF-8 bytes), O(1) batch docstring-only callee summaries (max `3`, min `12` / max `60` chars), exact overlay parity |
+| **Phase 4c** | `5125148`, `172e638` | Fixed degenerate 0-bit PLAID quantization (`:start-from-scratch 0` -> `999` under `:lateon-code`), rebuilt clean `v5` index, and recalibrated `calibrate-overlay-semantic-scores` default `:quantization-scale` from `0.878` to `0.99` |
+
+### Phase-by-Phase Benchmark Progression (`IBM-CL-Viz`)
+
+| Stage (`main` SHA) | `corpus` MRR | `corpus` NDCG@10 | `corpus` R@10 | `corpus` Hit@1 / Hit@10 | `corpus` Ctx Hit | `search` MRR | `search` NDCG@10 | `search` Ctx Hit | Adversarial (`Warm ms`: stats / sym / fts / hybrid) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Baseline (`0440bc8`) | 0.607 | 0.589 | 0.708 | 0.479 / 0.896 | 0.771 | 0.772 | 0.790 | 0.952 | 8/8 (92 / 92 / 291 / 415) |
+| Phase 1b (`094a59e`) | 0.616 | 0.581 | 0.688 | 0.500 / 0.875 | 0.833 | 0.772 | 0.797 | 0.952 | 8/8 (92 / 100 / 298 / 487) |
+| Phase 2c (`d914013`) | 0.609 | 0.599 | 0.688 | 0.479 / 0.875 | 0.792 | 0.749 | 0.778 | 0.952 | 8/8* (88 / 93 / 286 / 486) |
+| Phase 3 (`d0bc6de`) | 0.609 | 0.597 | 0.708 | 0.479 / 0.896 | 0.771 | 0.781 | 0.805 | 1.000 | 8/8 (89 / 90 / 294 / 495) |
+| Phase 4b (`7805b91`) | 0.609 | 0.567 | 0.667 | 0.500 / 0.854 | 0.750 | 0.782 | 0.809 | 1.000 | 7/8† (latency caps; 49/49 func) |
+| **Phase 4c (`172e638`)** | **0.718** | **0.688** | **0.802** | **0.583 / 0.958** | **0.896** | **0.837** | **0.845** | **1.000** | **8/8* (99 / 96 / 290 / 489)** |
+
+- \* On Phase 2c and Phase 4c, `8/8` (`53/53` checks) passed on the warm retry after a single post-restart cold jitter blip (Phase 4c initial run passed 49/49 functional checks and `search-hybrid` at `498 ms`, with `search-fts-only` warm min `308 ms` across `[289, 313, 308]`).
+- † Phase 4b suffered from the latent NextPlaid `start_from_scratch=0` 0-bit codebook bug (explained below) and un-warmed latency spikes (`527–568 ms` hybrid; isolated warmup CLI runs clocked `264 ms` FTS-only and `411–430 ms` hybrid).
+- Phase 4c also maintained `hard_negative_first_rate = 0.0` on both `corpus` (`p50_ms = 781`) and `search` (`p50_ms = 656`), plus `1.0` across `find_symbol` (`top1`/`top5`), `callers`, `callees`, and `outline`.
+
+### Key Empirical & Diagnostic Findings
+
+1. **Phase 3 Coordinate Ascent LTR (5-fold CV):**
+   - Verified `ltr/score-candidate` matched live `fuse-ranked-ids` within `< 1e-9` across all 48 queries (`0` diffs).
+   - 5-fold cross-validation (`48` queries) measured `baseline-cv-ndcg = 0.4167` vs. `learned-cv-ndcg = 0.4066` (`delta = -0.0101`), indicating slight single-corpus overfitting; default ranking weights were retained.
+2. **Phase 4c Root-Cause Fix (NextPlaid 0-bit Degenerate Residuals & Overlay Scale):**
+   - Inspecting the indexed `lc_25c578c9c4c0f55e_434985f59303_{v4,v5}` directories revealed that both `v4` and `v5` had all-zero `bucket_cutoffs.npy` (`15` floats = `0.0`), all-zero `bucket_weights.npy` (`16` floats = `0.0`), and all-`NaN` `avg_residual.npy` (`128` NaNs). Setting `:start-from-scratch 0` combined with the 1-document `semantic-generation` sentinel inserted at index initialization caused NextPlaid to train and freeze a degenerate 0-bit PLAID codec on 1 document.
+   - Changing `:lateon-code :start-from-scratch` from `0` to `999` (`5125148`) and rebuilding `lc_25c578c9c4c0f55e_434985f59303_v5` produced properly trained 4-bit codebooks (`7,760` IVF partitions, `764,267` embeddings, `4,652` NextPlaid documents): `bucket_cutoffs.npy` in `[-0.050807, 0.050124]` (`0` NaNs/`0` zeros), `bucket_weights.npy` in `[-0.064516, 0.063563]` (`0` NaNs/`0` zeros), and `avg_residual.npy` in `[0.021486, 0.030628]` (`0` NaNs/`0` zeros).
+   - Probing NextPlaid vs. exact float32 `overlay-semantic/max-sim-score` across 8 hash-verified unchanged `v5` chunks on the clean index shifted the quantized/float32 ratio from the old ~`0.878` artifact to `min = 0.9490, median = 0.9956, mean = 0.9873, max = 1.0151`. Recalibrating `calibrate-overlay-semantic-scores` (`:quantization-scale 0.878` -> `0.99`, `172e638`) removed the ~11% unfair penalty against overlay chunks and unlocked the full gain (`corpus` MRR `0.607 -> 0.718`, NDCG@10 `0.589 -> 0.688`).
+
+### Paired Statistical Significance Tests (`after-ir101` vs. Phase 4c)
+
+Computed via `llm-context.semantic.evaluation` (`samples = 10000`, `seed = 42`) on query-ID-aligned pairs:
+
+| Suite (`n`) | Metric | Baseline | Phase 4c | Delta | Bootstrap 95% CI | Bootstrap `p` | Randomization `p` |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| `corpus` (`48`) | MRR | 0.6069 | 0.7183 | +0.1114 | `[+0.0380, +0.1874]` | **0.0014** | **0.0072** |
+| `corpus` (`48`) | NDCG@10 | 0.5892 | 0.6884 | +0.0992 | `[+0.0393, +0.1602]` | **0.0008** | **0.0026** |
+| `search` (`21`) | MRR | 0.7722 | 0.8373 | +0.0651 | `[-0.0317, +0.1746]` | 0.2198 | 0.3110 |
+| `search` (`21`) | NDCG@10 | 0.7903 | 0.8446 | +0.0543 | `[-0.0126, +0.1289]` | 0.1178 | 0.1545 |
+
+### Benchmark Label-Drift Audit (`detect-label-drift`)
+
+Audited `IBM-CL-Viz` `quality/semantic-evaluation/queries.edn` against live symbol metadata (`48` queries, `85` selectors, `76` distinct qualified names, `0` `:missing-symbol` entries):
+
+- Detected **`10` findings across `5` selectors** (each flagged for both `:reexport-alias` and `:canonical-shadow`), confirming ground-truth labels that still point to thin facade aliases instead of canonical implementations:
+  1. `:datascript/query-variable-references` (`grade 2`): `cl-viz.model.queries/query-variable-references` -> `cl-viz.model.queries.variables/query-variable-references`
+  2. `:datascript/query-indeterminate-lines` (`grade 2`): `cl-viz.model.queries/query-embedded-indeterminate-lines` -> `cl-viz.model.queries.trace/query-embedded-indeterminate-lines`
+  3. `:file-flow/add-usage-edge` (`grade 1`): `cl-viz.export.data-flow-graph/program-file-usage-edge` -> `cl-viz.export.data-flow-graph.rendering/program-file-usage-edge`
+  4. `:file-flow/claim-override-output` (`grade 3`): `cl-viz.export.data-flow-graph/output-flow-claims-ovrdbf-file?` -> `cl-viz.export.data-flow-graph.normalization/output-flow-claims-ovrdbf-file?`
+  5. `:file-flow/query-sql-flows` (`grade 2`): `cl-viz.model.queries/query-sql-file-flows` -> `cl-viz.model.queries.storage/query-sql-file-flows`
