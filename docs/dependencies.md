@@ -22,7 +22,7 @@ host-runtime pins.
 
 | Group | Pinned contract |
 | --- | --- |
-| JVM runtime | Clojure 1.12.5, clj-kondo 2026.08.04, data.json 2.5.2, tools.reader 1.6.0, Datalevin Embedded 1.0.2, JTreeSitter 0.26.1, Tree-sitter Java/native 0.26.6 |
+| JVM runtime | Clojure 1.12.5, clj-kondo 2026.08.04, data.json 2.5.2, tools.reader 1.6.0, Datalevin Embedded 1.2.11, JTreeSitter 0.26.1, Tree-sitter Java/native 0.26.6 |
 | JVM test/build | Cognitect test-runner tag `v0.5.1` at `dfb30dd`; tools.build 0.10.14 |
 | Java/Node | Java 23 minimum and compile target; CI uses Java 25 and Node 24 |
 | Janet/native parser | Janet catalog 1.41.2; Tree-sitter ABI 14; Janet grammar source revision and archive hash; Zig 0.15.1 minimum; local WSL/Linux build plus CI-built ARM Linux/macOS/Windows artifacts |
