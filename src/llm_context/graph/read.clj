@@ -4,7 +4,8 @@
   Functions in this namespace accept an immutable Datalevin database value.
   Selection, joins, aggregation, and graph-neighborhood discovery stay in
   Datalevin; callers receive only bounded domain records."
-  (:require [datalevin.core :as d]
+  (:require [clojure.string :as str]
+            [datalevin.core :as d]
             [llm-context.lexical :as lexical]
             [llm-context.source-role :as source-role]
             [llm-context.store :as store]))
@@ -829,3 +830,86 @@
               (when cache
                 (reset! cache {:rev rev :stats stats}))
               stats)))))))
+
+(def candidate-subgraph-edge-kinds
+  #{:edge.kind/calls
+    :edge.kind/macro-invokes
+    :edge.kind/references
+    :edge.kind/event-dispatches
+    :edge.kind/subscribes
+    :edge.kind/topic-registers})
+
+(defn candidate-subgraph-edges
+  "Return bounded exact outgoing edges among candidate symbols (and topic bridge
+  half-edges) via adjacent-exact so base and overlay graphs behave identically."
+  [db symbol-ids]
+  (let [ids (->> symbol-ids (remove nil?) distinct (take 50) vec)]
+    (if (empty? ids)
+      []
+      (adjacent-exact db ids
+                      {:directions #{:outgoing}
+                       :edge-kinds candidate-subgraph-edge-kinds
+                       :limit 2000}))))
+
+(defn reranker-context-for-symbols
+  "Hydrate bounded {:calls :called-by :effects} metadata for candidate reranking
+  using adjacent-exact, symbols-by-ids, and effects-for-symbols."
+  [db symbol-ids]
+  (let [ids (->> symbol-ids (remove nil?) distinct vec)]
+    (if (empty? ids)
+      {}
+      (let [adj (adjacent-exact db ids
+                                {:directions #{:outgoing :incoming}
+                                 :edge-kinds #{:edge.kind/calls :edge.kind/macro-invokes}
+                                 :limit 4000})
+            id-set (set ids)
+            neighbor-ids (->> adj
+                              (keep (fn [{:keys [direction from to]}]
+                                      (let [nid (if (= :outgoing direction) to from)]
+                                        (when (and (string? nid)
+                                                   (not (str/starts-with? nid "topic:"))
+                                                   (not (contains? id-set nid)))
+                                          nid))))
+                              distinct
+                              vec)
+            all-sym-ids (->> (concat ids neighbor-ids) distinct vec)
+            sym-map (symbols-by-ids db all-sym-ids)
+            outgoing-by-id (reduce (fn [m {:keys [direction from to]}]
+                                     (if (and (= :outgoing direction)
+                                              (contains? id-set from)
+                                              (not= from to))
+                                       (if-let [qn (get-in sym-map [to :qualified-name])]
+                                         (update m from (fnil conj []) qn)
+                                         m)
+                                       m))
+                                   {}
+                                   adj)
+            incoming-by-id (reduce (fn [m {:keys [direction from to]}]
+                                     (if (and (= :incoming direction)
+                                              (contains? id-set to)
+                                              (not= from to))
+                                       (if-let [caller (get sym-map from)]
+                                         (if (and (:qualified-name caller)
+                                                  (= :production (source-role/classify (:file caller))))
+                                           (update m to (fnil conj []) (:qualified-name caller))
+                                           m)
+                                         m)
+                                       m))
+                                   {}
+                                   adj)
+            effects-by-id (reduce (fn [m {:keys [symbol-id kind]}]
+                                    (if kind
+                                      (update m symbol-id (fnil conj []) kind)
+                                      m))
+                                  {}
+                                  (effects-for-symbols db ids))]
+        (into {}
+              (map (fn [sid]
+                     (let [calls (->> (get outgoing-by-id sid) distinct sort (take 8) vec)
+                           called-by (->> (get incoming-by-id sid) distinct sort (take 8) vec)
+                           effs (->> (get effects-by-id sid) distinct (sort-by str) vec)]
+                       [sid (cond-> {}
+                              (seq calls) (assoc :calls calls)
+                              (seq called-by) (assoc :called-by called-by)
+                              (seq effs) (assoc :effects effs))])))
+              ids)))))

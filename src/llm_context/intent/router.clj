@@ -90,7 +90,7 @@
                ["--parallel" (str (:encoding-sessions selection))
                 "--batch-size" (str (:encoding-batch-size selection))
                 "--query-length" "48"
-                "--document-length" "128"])))
+                "--document-length" "256"])))
 
 (defn- await-ready! [runtime settings]
   (let [deadline (+ (System/currentTimeMillis) (:startup-timeout-ms settings))]

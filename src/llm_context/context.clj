@@ -1,5 +1,6 @@
 (ns llm-context.context
-  (:require [clojure.string :as str]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [llm-context.graph.read :as graph-read]
             [llm-context.intent :as intent]
             [llm-context.lexical :as lexical]
@@ -65,8 +66,9 @@
          (graph-read/topics-by-ids db ids)))
 
 (defn- traverse
-  [db seeds {:keys [depth max-nodes directions edge-kinds]}]
-  (let [queue (PriorityQueue. 32 (queue-comparator))
+  [db seeds {:keys [depth max-nodes directions edge-kinds query-terms candidate-scores]}]
+  (let [intent-mode? (boolean (or (seq query-terms) (seq candidate-scores)))
+        queue (PriorityQueue. 32 (queue-comparator))
         seed-catalog (graph-read/symbols-by-ids db seeds)
         focus (get seed-catalog (first seeds))
         catalog (atom seed-catalog)
@@ -105,8 +107,11 @@
                         (graph-read/adjacent-exact
                          db [id] {:directions directions
                                   :edge-kinds edge-kinds
-                                  :limit (inc (- max-nodes
-                                                 (count selected)))})
+                                  :limit (if intent-mode?
+                                           (min 200 (* 3 (inc (- max-nodes
+                                                                 (count selected)))))
+                                           (inc (- max-nodes
+                                                   (count selected))))})
                         steps (filter #(expandable-step? @catalog id %) steps)
                         neighbor-ids
                         (->> steps
@@ -122,12 +127,28 @@
                                   neighbor (get neighbors neighbor-id)]
                             :when (and neighbor
                                        (not (contains? @best neighbor-id)))]
-                        (let [path-step
+                      (let [base-cost (double (get edge-costs (:kind step) 2.0))
+                            step-cost (if (and intent-mode? (not= :topic (:to-type step)))
+                                        (let [lex-rel (if (seq query-terms)
+                                                        (lexical/coverage
+                                                         query-terms
+                                                         [(:name neighbor)
+                                                          (:qualified-name neighbor)
+                                                          (:signature neighbor)
+                                                          (:doc neighbor)
+                                                          (:literals neighbor)
+                                                          (:body-terms neighbor)])
+                                                        0.0)
+                                              sem-rel (double (get candidate-scores neighbor-id 0.0))
+                                              rel (min 1.5 (+ (* 0.8 lex-rel) (* 1.0 sem-rel)))]
+                                          (/ base-cost (+ 1.0 rel)))
+                                        base-cost)
+                            path-step
                             (assoc (select-keys
                                     step [:edge-id :kind :from :to :direction
                                           :evidence :line])
                                    :id (:edge-id step)
-                                   :cost (get edge-costs (:kind step) 2.0))]
+                                   :cost step-cost)]
                         (.add queue
                               {:id neighbor-id
                                :cost (+ (:cost entry) (:cost path-step))
@@ -405,9 +426,34 @@
            (recur (inc middle) high {:count middle :packet packet})
            (recur low (dec middle) best)))))))
 
+(defn- symbol-stem-set [sym]
+  (if-not sym
+    #{}
+    (into #{}
+          (map lexical/stem)
+          (mapcat lexical/words [(:name sym) (:qualified-name sym) (:doc sym)]))))
+
+(defn- jaccard-similarity [a b]
+  (if (or (empty? a) (empty? b))
+    0.0
+    (let [inter (count (set/intersection a b))
+          union (+ (count a) (count b) (- inter))]
+      (if (pos? union) (/ (double inter) (double union)) 0.0))))
+
+(defn- mmr-score [entry catalog file-counts accepted-stems stem-sets]
+  (let [sym (get catalog (:id entry))
+        rel (/ 1.0 (+ 1.0 (double (:cost entry 0.0))))
+        same-file (long (get file-counts (:file sym) 0))
+        file-pen (* 0.35 (min 1.0 (/ (double same-file) 3.0)))
+        estems (get stem-sets (:id entry) #{})
+        max-jac (reduce max 0.0 (map #(jaccard-similarity estems %) accepted-stems))
+        redundancy (+ file-pen (* 0.25 max-jac))]
+    (- (* 0.72 rel) (* 0.28 redundancy))))
+
 (defn- select-fitting-packet
-  "Pack the longest fitting traversal prefix, then skip oversized candidates so
-  smaller connected neighbors still use remaining token headroom."
+  "Pack the longest fitting traversal prefix, then skip oversized candidates (or
+  apply MMR-guided selection in :intent mode) so smaller connected neighbors
+  still use remaining token headroom."
   ([focus focus-resolution max-tokens traversal db]
    (select-fitting-packet focus focus-resolution max-tokens traversal db 0))
   ([focus focus-resolution max-tokens traversal db compact-level]
@@ -415,8 +461,61 @@
      (when-let [{best-k :count best-packet :packet}
                 (largest-fitting-prefix focus focus-resolution max-tokens
                                         traversal order db compact-level)]
-       (if (= best-k (count order))
+       (cond
+         (= best-k (count order))
          best-packet
+
+         (= :intent (:mode focus-resolution))
+         (let [accepted (subvec order 0 best-k)
+               catalog (:catalog traversal)
+               pool (vec (map-indexed (fn [i e] (assoc e ::tail-idx i))
+                                      (take max-tail-pack-candidates
+                                            (subvec order (inc best-k)))))
+               stem-sets (into {}
+                               (map (fn [e]
+                                      [(:id e) (symbol-stem-set (get catalog (:id e)))]))
+                               (concat accepted pool))]
+           (loop [remaining pool
+                  accepted accepted
+                  selected-ids (set (map :id accepted))
+                  file-counts (frequencies (keep #(some-> (get catalog (:id %)) :file) accepted))
+                  accepted-stems (mapv #(get stem-sets (:id %) #{}) accepted)
+                  best-packet best-packet]
+             (let [headroom (- (long max-tokens)
+                               (long (get-in best-packet [:budget :estimated-tokens])))]
+               (if (or (empty? remaining) (< headroom min-tail-pack-headroom))
+                 best-packet
+                 (let [connected (filterv #(entry-connected? selected-ids %) remaining)]
+                   (if (empty? connected)
+                     best-packet
+                     (let [chosen (first
+                                   (sort-by
+                                    (fn [e]
+                                      [(- (mmr-score e catalog file-counts accepted-stems stem-sets))
+                                       (long (::tail-idx e))])
+                                    connected))
+                           entry (dissoc chosen ::tail-idx)
+                           next-remaining (filterv #(not= (:id %) (:id entry)) remaining)
+                           next-accepted (conj accepted entry)
+                           candidate (packet-for-entries
+                                      focus focus-resolution max-tokens
+                                      traversal next-accepted db compact-level)]
+                       (if (<= (get-in candidate [:budget :estimated-tokens]) max-tokens)
+                         (let [f (some-> (get catalog (:id entry)) :file)]
+                           (recur next-remaining
+                                  next-accepted
+                                  (conj selected-ids (:id entry))
+                                  (cond-> file-counts f (update f (fnil inc 0)))
+                                  (conj accepted-stems (get stem-sets (:id entry) #{}))
+                                  candidate))
+                         (recur next-remaining
+                                accepted
+                                selected-ids
+                                file-counts
+                                accepted-stems
+                                best-packet)))))))))
+
+         :else
          (loop [remaining (seq (take max-tail-pack-candidates
                                      (subvec order (inc best-k))))
                 accepted (subvec order 0 best-k)
@@ -527,16 +626,26 @@
                     [])
         alternatives (->> candidates
                           (remove #(contains? selected-ids (:id %)))
-                          (take 4) vec)]
-    {:mode :intent
-     :strategy (if (some #(contains? (:matched-by %) :lateon) selected)
-                 :hybrid
-                 :lexical-fallback)
-     :selected selected
-     :inventory inventory
-     :inventory-truncated? (> (count qualified) inventory-limit)
-     :alternatives alternatives
-     :retrieval retrieval}))
+                          (take 4) vec)
+        raw-scores (keep (fn [r]
+                           (when-let [s (or (:blended-score r) (:score r))]
+                             [(:id r) (max 0.0 (double s))]))
+                         results)
+        max-cand-score (reduce max 0.0 (map second raw-scores))
+        candidate-scores (if (pos? max-cand-score)
+                           (into {} (map (fn [[id s]] [id (/ s max-cand-score)])) raw-scores)
+                           {})]
+    (with-meta
+      {:mode :intent
+       :strategy (if (some #(contains? (:matched-by %) :lateon) selected)
+                   :hybrid
+                   :lexical-fallback)
+       :selected selected
+       :inventory inventory
+       :inventory-truncated? (> (count qualified) inventory-limit)
+       :alternatives alternatives
+       :retrieval retrieval}
+      {::candidate-scores candidate-scores})))
 
 (defn build-from-seeds
   "Build a bounded context packet from an explicit focus-resolution record.
@@ -557,10 +666,17 @@
     (when (seq missing)
       (throw (ex-info "Context focus resolution contains unknown symbols"
                       {:exit-code 2 :focus focus :missing-symbol-ids missing})))
-    (let [traversal
+    (let [intent-mode? (= :intent (:mode focus-resolution))
+          query-terms (when (and intent-mode? (not (str/blank? focus)))
+                        (intent/terms focus))
+          candidate-scores (when intent-mode?
+                             (::candidate-scores (meta focus-resolution)))
+          traversal
           (traverse db seeds {:depth depth :max-nodes max-nodes
                               :directions (set directions)
-                              :edge-kinds (set edge-kinds)})]
+                              :edge-kinds (set edge-kinds)
+                              :query-terms query-terms
+                              :candidate-scores candidate-scores})]
       (or (select-fitting-packet
            focus focus-resolution max-tokens traversal db 0)
           (let [res-1 (compact-focus-resolution focus-resolution 1)]

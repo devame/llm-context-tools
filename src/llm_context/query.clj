@@ -609,6 +609,86 @@
                   ffirst long)
           0))))
 
+(defn prose-search-query?
+  "True when `term` is a multi-word query with more than 2 content stems."
+  [term]
+  (let [trimmed (str/trim (or term ""))]
+    (and (str/includes? trimmed " ")
+         (> (count (lexical/query-terms trimmed)) 2))))
+
+(defn hydrate-reranker-candidates
+  "Hydrate {:calls :called-by :effects} onto the bounded prefix of `candidates`
+  passed to the learned reranker, preserving any pre-populated fields."
+  [db candidates limit]
+  (let [candidates (vec candidates)
+        n (min (count candidates) (max 0 (long (or limit 0))))]
+    (if (zero? n)
+      candidates
+      (let [prefix-ids (mapv :id (subvec candidates 0 n))
+            ctx-by-id (graph-read/reranker-context-for-symbols db prefix-ids)]
+        (into (mapv (fn [c]
+                      (if-let [ctx (get ctx-by-id (:id c))]
+                        (cond-> c
+                          (and (empty? (:calls c)) (seq (:calls ctx)))
+                          (assoc :calls (:calls ctx))
+                          (and (empty? (:called-by c)) (seq (:called-by ctx)))
+                          (assoc :called-by (:called-by ctx))
+                          (and (empty? (:effects c)) (seq (:effects ctx)))
+                          (assoc :effects (:effects ctx)))
+                        c))
+                    (subvec candidates 0 n))
+              (subvec candidates n))))))
+
+(defn should-rerank-search?
+  "True when normal `query search` should run calibrated learned reranking:
+  multi-word prose :hybrid queries when reranking is available and enabled, and
+  neither a Tier-0 exact identifier nor a Tier-1 literal match holds rank 1."
+  [config candidate-reranker mode term candidates]
+  (let [reranker-cfg (get-in config [:context :candidate-reranker])]
+    (and (= :hybrid mode)
+         (true? (:enabled reranker-cfg))
+         (true? (:search-enabled reranker-cfg true))
+         (learned-reranker/available? candidate-reranker)
+         (prose-search-query? term)
+         (let [top (first candidates)]
+           (not (and top
+                     (or (lexical/exact-identifier-match? term top)
+                         (lexical/exact-literal-match? term top))))))))
+
+(defn apply-reranker
+  "Apply learned candidate reranking for `--intent` flows or eligible prose
+  hybrid searches, hydrating graph context only for the scored prefix."
+  [db config candidate-reranker term candidates
+   {:keys [mode intent-rerank? resolved-source-preference precomputed-query-embedding]}]
+  (let [reranker-cfg (get-in config [:context :candidate-reranker])
+        search-rerank? (and (not intent-rerank?)
+                            (should-rerank-search? config candidate-reranker mode term candidates))]
+    (if-not (or intent-rerank? search-rerank?)
+      {:results (vec candidates)
+       :provider :none :status :not-requested
+       :candidate-count 0 :cache-hits 0 :cache-misses 0
+       :latency-ms 0 :reordered? false}
+      (let [cand-limit (if intent-rerank?
+                         (or (:candidate-count reranker-cfg) 50)
+                         (or (:search-candidate-count reranker-cfg) 25))
+            timeout-ms (if intent-rerank?
+                         (or (:query-timeout-ms reranker-cfg) 5000)
+                         (or (:search-timeout-ms reranker-cfg) 250))
+            preferred-role (when (contains? #{:production :test} resolved-source-preference)
+                             resolved-source-preference)
+            hydrated (if (and (:enabled reranker-cfg true)
+                              (learned-reranker/available? candidate-reranker))
+                       (hydrate-reranker-candidates db candidates cand-limit)
+                       (vec candidates))]
+        (learned-reranker/safely-rerank
+         candidate-reranker term hydrated
+         (cond-> (assoc reranker-cfg
+                        :candidate-count cand-limit
+                        :query-timeout-ms timeout-ms)
+           preferred-role (assoc :preferred-role preferred-role)
+           precomputed-query-embedding
+           (assoc :precomputed-query-embedding precomputed-query-embedding)))))))
+
 (defn search-explain-with-attempt
   "Fuse a completed semantic attempt with current lexical and graph state."
   ([graph config term semantic-attempt]
@@ -616,7 +696,8 @@
     graph config term semantic-attempt {}))
   ([graph config term semantic-attempt options-or-mode]
    (let [{:keys [mode source-preference intent-rerank? seed-mode max-seeds
-                 intent-advisory candidate-reranker precomputed-lexical-results]}
+                 intent-advisory candidate-reranker precomputed-lexical-results
+                 precomputed-rerank-query]}
          (if (map? options-or-mode)
            options-or-mode
            {:mode options-or-mode})
@@ -648,16 +729,18 @@
                            (some? precomputed-lexical-results) precomputed-lexical-results
                            :else (intent-lexical-results
                                   graph term candidate-limit intent-rerank?))
+         db (store/database graph)
          response
          (case mode
            :fts-only (hybrid/fts-explain lexical-results)
            :lateon-only (hybrid/fuse-with-metadata
                          graph config term [] semantic-attempt mode)
            :hybrid (hybrid/fuse-with-metadata
-                    graph config term lexical-results semantic-attempt mode))
+                    graph config term lexical-results semantic-attempt mode
+                    {:source-preference source-preference}))
          aggregate-evidence
          (graph-read/aggregates-for-symbols
-          (store/database graph) (mapv :id (:results response)))
+          db (mapv :id (:results response)))
          response
          (update response :results
                  (fn [results]
@@ -677,15 +760,12 @@
           (:results response) term source-preference
           (get-in config [:context :source-role-overrides]))
          {:keys [requested resolved reason]} (:resolution preferred)
-         reranked (if intent-rerank?
-                    (learned-reranker/safely-rerank
-                     candidate-reranker term (:results preferred)
-                     (get-in config [:context :candidate-reranker]))
-                    {:results (:results preferred)
-                     :provider :none :status :not-requested
-                     :candidate-count 0 :cache-hits 0 :cache-misses 0
-                     :latency-ms 0
-                     :reordered? false})
+         reranked (apply-reranker
+                   db config candidate-reranker term (:results preferred)
+                   {:mode mode
+                    :intent-rerank? intent-rerank?
+                    :resolved-source-preference resolved
+                    :precomputed-query-embedding precomputed-rerank-query})
          minimum-margin (get-in config [:context :query-router :minimum-margin])
          advisory-shape (when (= :auto (:requested-seed-mode plan))
                           (intent/confident-advisory-shape

@@ -182,14 +182,27 @@
     (not (boolean? (:enabled reranker)))
     (conj ":context/:candidate-reranker/:enabled must be true or false")
 
-    (not (contains? #{:shadow :enforce} (:mode reranker)))
-    (conj ":context/:candidate-reranker/:mode must be :shadow or :enforce")
+    (not (contains? #{:shadow :blend :enforce} (:mode reranker)))
+    (conj ":context/:candidate-reranker/:mode must be :shadow, :blend, or :enforce")
+
+    (not (and (number? (:blend-weight reranker))
+              (<= 0.0 (double (:blend-weight reranker)) 1.0)))
+    (conj ":context/:candidate-reranker/:blend-weight must be between 0.0 and 1.0")
 
     (not (pos-int? (:candidate-count reranker)))
     (conj ":context/:candidate-reranker/:candidate-count must be a positive integer")
 
     (not (pos-int? (:query-timeout-ms reranker)))
     (conj ":context/:candidate-reranker/:query-timeout-ms must be a positive integer")
+
+    (not (boolean? (:search-enabled reranker)))
+    (conj ":context/:candidate-reranker/:search-enabled must be true or false")
+
+    (not (pos-int? (:search-candidate-count reranker)))
+    (conj ":context/:candidate-reranker/:search-candidate-count must be a positive integer")
+
+    (not (pos-int? (:search-timeout-ms reranker)))
+    (conj ":context/:candidate-reranker/:search-timeout-ms must be a positive integer")
 
     (not (pos-int? (:document-cache-size reranker)))
     (conj ":context/:candidate-reranker/:document-cache-size must be a positive integer")

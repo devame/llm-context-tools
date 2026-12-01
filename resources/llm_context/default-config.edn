@@ -105,9 +105,13 @@
   :intent-candidate-count 100
   :candidate-reranker
   {:enabled true
-   :mode :shadow
+   :mode :blend
+   :blend-weight 0.35
    :candidate-count 50
    :query-timeout-ms 5000
+   :search-enabled true
+   :search-candidate-count 25
+   :search-timeout-ms 250
    :document-cache-size 2048}
   :query-router
   {:enabled true

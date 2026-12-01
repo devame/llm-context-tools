@@ -733,3 +733,81 @@
            (context/build-from-seeds
             graph {:focus "transport handler" :depth 1 :max-tokens 50}
             resolution))))))
+
+(deftest intent-traversal-biases-toward-query-relevant-and-diverse-neighbors
+  (let [root (Files/createTempDirectory "llm-context-intent-bias-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file-a {:entity/type :entity.type/file :file/id "file:src/a.clj"
+                :file/path "src/a.clj" :file/language :language/clojure
+                :file/content-hash (ids/content-hash "file-a")
+                :file/size 100 :file/modified-at 1}
+        file-b {:entity/type :entity.type/file :file/id "file:src/b.clj"
+                :file/path "src/b.clj" :file/language :language/clojure
+                :file/content-hash (ids/content-hash "file-b")
+                :file/size 100 :file/modified-at 1}
+        mk-sym (fn [fid id name qname doc line]
+                 {:entity/type :entity.type/symbol
+                  :symbol/id id :symbol/name name :symbol/qualified-name qname
+                  :symbol/kind :symbol.kind/function :symbol/file fid
+                  :symbol/platform :clj :symbol/analyzer :test
+                  :symbol/scope :scope/top-level :symbol/role :role/definition
+                  :symbol/indexable? true :symbol/doc doc
+                  :source/start-line line :source/start-column 1
+                  :source/end-line (inc line) :source/end-column 1})
+        mk-edge (fn [id from to target line]
+                  {:entity/type :entity.type/edge :edge/id id :edge/kind :edge.kind/calls
+                   :edge/from from :edge/to to :edge/target-text target
+                   :edge/resolution :resolution/exact :edge/confidence 1.0
+                   :edge/evidence :test-exact
+                   :source/start-line line :source/start-column 1})
+        seed (mk-sym (:file/id file-a) "symbol:seed" "route-request"
+                     "a.core/route-request" "Route incoming worker evaluation." 1)
+        unrelated (mk-sym (:file/id file-a) "symbol:a-unrelated" "aaa-logging-stub"
+                          "a.core/aaa-logging-stub" "Write diagnostic line." 5)
+        relevant (mk-sym (:file/id file-b) "symbol:z-relevant" "zzz-worker-eval"
+                         "b.worker/zzz-worker-eval" "Evaluate worker transport payload." 1)
+        search-results [{:id "symbol:seed" :name "route-request"
+                         :qualified-name "a.core/route-request"
+                         :file "src/a.clj" :matched-by #{:lateon :fts} :score 0.25
+                         :scope :scope/top-level :role :role/definition
+                         :relevance-qualified? true :structurally-qualified? true
+                         :structural-reasons [:canonical-definition]}
+                        {:id "symbol:z-relevant" :name "zzz-worker-eval"
+                         :qualified-name "b.worker/zzz-worker-eval"
+                         :file "src/b.clj" :matched-by #{:lateon} :score 0.18
+                         :scope :scope/top-level :role :role/definition
+                         :relevance-qualified? true :structurally-qualified? true}]
+        resolution (context/resolve-intent-focus
+                    "evaluate worker transport"
+                    {:results search-results
+                     :retrieval {:query-plan {:shape :lookup :seed-mode :single :max-seeds 1}}})]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file-b [relevant])
+      (store/replace-file! graph file-a [seed unrelated
+                                         (mk-edge "edge:e1" "symbol:seed" "symbol:a-unrelated" "aaa-logging-stub" 2)
+                                         (mk-edge "edge:e2" "symbol:seed" "symbol:z-relevant" "zzz-worker-eval" 3)])
+      (let [packet (context/build-from-seeds
+                    graph {:focus "evaluate worker transport" :depth 1 :max-tokens 1200}
+                    resolution)
+            by-id (into {} (map (juxt :id identity)) (:symbols packet))]
+        (is (< (:path-cost (get by-id "symbol:z-relevant"))
+               (:path-cost (get by-id "symbol:a-unrelated"))))))))
+
+(deftest mmr-tail-packing-prefers-diverse-connected-neighbor
+  (let [order [{:id "seed" :cost 0.0 :depth 0 :path []}
+               {:id "same-1" :cost 1.0 :depth 1 :path [{:edge-id "e1" :from "seed" :to "same-1"}]}
+               {:id "huge" :cost 1.1 :depth 1 :path [{:edge-id "e2" :from "seed" :to "huge"}]}
+               {:id "same-2" :cost 1.2 :depth 1 :path [{:edge-id "e3" :from "seed" :to "same-2"}]}
+               {:id "other-1" :cost 1.2 :depth 1 :path [{:edge-id "e4" :from "seed" :to "other-1"}]}]
+        catalog {"seed" {:id "seed" :name "route" :qualified-name "a/route" :file "src/a.clj"}
+                 "same-1" {:id "same-1" :name "helper-one" :qualified-name "a/helper-one" :file "src/a.clj"}
+                 "huge" {:id "huge" :name "huge" :qualified-name "a/huge" :file "src/a.clj"}
+                 "same-2" {:id "same-2" :name "helper-two" :qualified-name "a/helper-two" :file "src/a.clj"}
+                 "other-1" {:id "other-1" :name "worker" :qualified-name "b/worker" :file "src/b.clj"}}
+        stem-sets (into {} (map (fn [[id sym]] [id (#'context/symbol-stem-set sym)])) catalog)
+        file-counts {"src/a.clj" 2}
+        accepted-stems [(get stem-sets "seed") (get stem-sets "same-1")]
+        score-same2 (#'context/mmr-score (nth order 3) catalog file-counts accepted-stems stem-sets)
+        score-other1 (#'context/mmr-score (nth order 4) catalog file-counts accepted-stems stem-sets)]
+    (is (> score-other1 score-same2))))
