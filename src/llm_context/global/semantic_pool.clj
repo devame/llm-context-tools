@@ -164,30 +164,32 @@
         base-client (client-for-base pool base-handle)]
     (when base-client
       (locking (:semantic-lock base-handle)
-        (let [workers (:workers pool)
-              cached (when workers (get @workers base-key))
-              worker (if (and cached
-                              (identical? raw-client (:raw-client cached))
-                              (identical? (:graph base-handle)
-                                          (:graph (:worker cached))))
-                       (:worker cached)
-                       (let [fresh (semantic-worker/create
-                                    (:graph base-handle)
-                                    (:project base-handle)
-                                    (:config base-handle)
-                                    base-client
-                                    {:settings (get-in (:config base-handle)
-                                                       [:semantic :lateon-code])})]
-                         (when-let [stale (:worker cached)]
-                           (try (semantic-worker/stop! stale) (catch Throwable _)))
-                         (when workers
-                           (swap! workers assoc base-key {:raw-client raw-client
-                                                          :worker fresh}))
-                         fresh))]
-          (when-not (contains? @prepared-bases base-key)
-            (semantic-worker/prepare! worker)
-            (swap! prepared-bases conj base-key))
-          (semantic-worker/process-once! worker))))))
+        (when-not (some-> (:closed? base-handle) deref)
+          (let [workers (:workers pool)
+                cached (when workers (get @workers base-key))
+                worker (if (and cached
+                                (identical? raw-client (:raw-client cached))
+                                (identical? (:graph base-handle)
+                                            (:graph (:worker cached))))
+                         (:worker cached)
+                         (let [fresh (semantic-worker/create
+                                      (:graph base-handle)
+                                      (:project base-handle)
+                                      (:config base-handle)
+                                      base-client
+                                      {:settings (get-in (:config base-handle)
+                                                         [:semantic :lateon-code])})]
+                           (when-let [stale (:worker cached)]
+                             (swap! prepared-bases disj base-key)
+                             (try (semantic-worker/stop! stale) (catch Throwable _)))
+                           (when workers
+                             (swap! workers assoc base-key {:raw-client raw-client
+                                                            :worker fresh}))
+                           fresh))]
+            (when-not (contains? @prepared-bases base-key)
+              (semantic-worker/prepare! worker)
+              (swap! prepared-bases conj base-key))
+            (semantic-worker/process-once! worker)))))))
 
 (defn- run-semantic-loop!
   [pool registry project settings runtime-factory running prepared-bases]
@@ -366,10 +368,16 @@
            :semantic-future sem-future
            :router-future router-future)))
 
+(defn- signal-stop-workers! [workers]
+  (when workers
+    (doseq [{:keys [worker]} (vals @workers)]
+      (when-let [stop-flag (:stop? worker)]
+        (reset! stop-flag true)))))
+
 (defn stop! [pool]
   (when pool
     (reset! (:running pool) false)
-    (stop-all-workers! (:workers pool))
+    (signal-stop-workers! (:workers pool))
     (when-let [^ExecutorService exec (:overlay-encoder pool)]
       (.shutdownNow exec))
     (let [s @(:state pool)]
@@ -381,4 +389,5 @@
         (future-cancel f)))
     (when-let [f (:router-future pool)]
       (when (= :timeout (deref f 5000 :timeout))
-        (future-cancel f)))))
+        (future-cancel f)))
+    (stop-all-workers! (:workers pool))))

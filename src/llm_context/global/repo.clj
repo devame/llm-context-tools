@@ -135,14 +135,25 @@
       :promotions (atom #{})
       :promotion-executor (Executors/newFixedThreadPool 2 factory)})))
 
+(defn- close-handle-safely! [handle]
+  (when handle
+    (locking (:semantic-lock handle)
+      (locking (:graph handle)
+        (when (compare-and-set! (:closed? handle) false true)
+          (try
+            (.close ^Closeable (:graph handle))
+            (catch Throwable _)))))))
+
 (defn shutdown-registry! [{:keys [repos promotion-executor]}]
   (when promotion-executor
     (.shutdownNow ^java.util.concurrent.ExecutorService promotion-executor))
   (doseq [[_ repo-entry] @repos]
-    (doseq [[_ base-handle] @(:bases repo-entry)]
-      (try
-        (.close ^Closeable (:graph base-handle))
-        (catch Throwable _))))
+    (let [handles (locking (:bases repo-entry)
+                    (let [vals-vec (vec (vals @(:bases repo-entry)))]
+                      (reset! (:bases repo-entry) {})
+                      vals-vec))]
+      (doseq [base-handle handles]
+        (close-handle-safely! base-handle))))
   (reset! repos {}))
 
 (defn- get-or-create-repo-entry! [registry {:keys [repo-id] :as repo-info}]
@@ -303,6 +314,7 @@
                 (let [handle {:repo-id repo-id
                               :base-sha base-sha
                               :graph graph
+                              :closed? (atom false)
                               :generation (atom 0)
                               :analysis-mutex (Object.)
                               :semantic-lock (Object.)
@@ -315,13 +327,12 @@
                   handle)))))))
 
 (defn close-base-handle! [repo-entry base-sha]
-  (let [bases (:bases repo-entry)]
-    (locking bases
-      (when-let [handle (get @bases base-sha)]
-        (swap! bases dissoc base-sha)
-        (try
-          (.close ^Closeable (:graph handle))
-          (catch Throwable _))))))
+  (let [bases (:bases repo-entry)
+        handle (locking bases
+                 (when-let [h (get @bases base-sha)]
+                   (swap! bases dissoc base-sha)
+                   h))]
+    (close-handle-safely! handle)))
 
 (defn import-local-snapshot!
   "Copy a local .llm-context/db plus its NextPlaid LateOn and query-router
