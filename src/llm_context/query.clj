@@ -405,7 +405,7 @@
             (throw (ex-info (str "No indexed file matches: " target
                                  (when (seq sugs)
                                    (str " (did you mean: " (str/join ", " sugs) "?)")))
-                            {:exit-code 2 :file target :suggestions sugs}))))))))
+                            {:exit-code 2 :file target :suggestions sugs}))))))))))
 
 (defn- normalize-symbol-kind [kind]
   (when kind

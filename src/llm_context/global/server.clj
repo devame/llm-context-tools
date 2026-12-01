@@ -467,7 +467,7 @@
                         g ov options
                         (fn [_] (merged-query/resolve-symbol-focus
                                   g ov (:focus options)
-                                  (min 32 (max 1 (quot (:max-tokens options 8000) 8))))))))]
+                                  (min 32 (max 1 (quot (:max-tokens options 8000) 8)))))))))]
               (if (= :markdown (:format options))
                 (context/markdown packet)
                 packet))

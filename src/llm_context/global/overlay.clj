@@ -280,7 +280,7 @@
               :languages file-langs
               :symbol-kinds sym-kinds
               :edge-resolution edge-resolutions
-              :reference-classification ref-classes}}))
+              :reference-classification ref-classes}})))
 
 (defn- symbol->record [entity files-by-id]
   (let [file (get files-by-id (:symbol/file entity))]

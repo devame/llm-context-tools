@@ -242,7 +242,7 @@
                                   (let [[prev _] (swap-vals! workers dissoc k)]
                                     (when-let [w (:worker (get prev k))]
                                       (try (semantic-worker/stop! w) (catch Throwable _))))
-                                  (swap! prepared-bases disj k)))))
+                                  (swap! prepared-bases disj k))))))
                         {:ok true}
                         (catch Throwable error {:error error}))]
                   (try (semantic-runtime/stop! rt) (catch Throwable _))
