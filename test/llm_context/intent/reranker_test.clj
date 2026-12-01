@@ -249,3 +249,32 @@
     (is (= ["exact" "strong-sem"] (mapv :id (:results exact-res))))
     (is (number? (:blended-score (nth (:results res) 1))))
     (is (number? (:rerank-z-score (nth (:results res) 1))))))
+
+(deftest blend-sigma-floor-dampens-tiny-learned-score-noise
+  (let [score-map (fn [q]
+                    {"a" (if (clojure.string/includes? q "alpha") 0.920 0.920)
+                     "b" 0.925})
+        encode-fn (fn [texts {:keys [input-type]}]
+                    (if (= :query input-type)
+                      [(embedding 1.0 0.0)]
+                      (mapv (fn [doc]
+                              (if (clojure.string/includes? doc "qualified-name: app/noisy")
+                                (embedding 0.925 0.0)
+                                (embedding 0.920 0.0)))
+                            texts)))
+        provider (reranker/create-with-encoder
+                  encode-fn model-settings
+                  {:mode :blend :blend-weight 0.22 :candidate-count 10
+                   :query-timeout-ms 2000 :document-cache-size 16})
+        candidates [{:id "strong-stage1" :name "alpha" :qualified-name "app/alpha"
+                     :source-role :production :score 0.28}
+                    {:id "noisy" :name "beta" :qualified-name "app/noisy"
+                     :source-role :production :score 0.14}]
+        res (reranker/safely-rerank
+             provider "alpha processing failure" candidates
+             {:preferred-role :production})]
+    (is (= :applied (:status res)))
+    ;; With sigma-floor 0.012 and blend-weight 0.22, a +0.005 learned edge (~0.21 sigma)
+    ;; must not overturn a 2x Stage-1 advantage.
+    (is (= ["strong-stage1" "noisy"] (mapv :id (:results res))))
+    (is (< (Math/abs (:rerank-z-score (second (:results res)))) 0.5))))

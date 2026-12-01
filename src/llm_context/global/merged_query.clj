@@ -715,7 +715,9 @@
                 corpus-stats (when (= :hybrid mode)
                                (merged-corpus-stats base-graph overlay))
                 candidate-edges (when (= :hybrid mode)
-                                  (graph-read/candidate-subgraph-edges db (take 50 all-ids)))
+                                  (graph-read/candidate-subgraph-edges
+                                   db (vec (distinct (concat (take 25 lexical-ids)
+                                                             (take 25 semantic-ids))))))
                 pref-resolved (:resolved (source-role/resolve-preference source-preference term))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)

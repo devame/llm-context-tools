@@ -42,15 +42,15 @@
   (->> [[:qualified-name (:qualified-name candidate)]
         [:name (:name candidate)]
         [:kind (:kind candidate)]
-        [:signature (truncate-text (:signature candidate) 160)]
-        [:documentation (truncate-text (:doc candidate) 240)]
-        [:body-terms (truncate-text (:body-terms candidate) 200)]
-        [:calls (bounded-join (:calls candidate) 8)]
-        [:called-by (bounded-join (:called-by candidate) 8)]
-        [:literals (truncate-text (:literals candidate) 160)]
+        [:signature (truncate-text (:signature candidate) 100)]
+        [:documentation (truncate-text (:doc candidate) 160)]
+        [:body-terms (truncate-text (:body-terms candidate) 120)]
+        [:calls (bounded-join (:calls candidate) 5)]
+        [:called-by (bounded-join (:called-by candidate) 5)]
+        [:literals (truncate-text (:literals candidate) 100)]
         [:effects (when (seq (:effects candidate))
                     (str/join ", " (map #(if (keyword? %) (name %) (str %))
-                                        (take 12 (:effects candidate)))))]
+                                        (take 6 (:effects candidate)))))]
         [:source-path (:file candidate)]
         [:source-role (:source-role candidate)]
         [:aggregate-evidence (aggregate-document (:aggregates candidate))]]
@@ -176,21 +176,27 @@
 (defn- sigmoid [z]
   (/ 1.0 (+ 1.0 (Math/exp (- (double z))))))
 
-(defn- z-sigmoid-probs [xs]
-  (let [{:keys [mean sigma]} (z-stats xs)]
-    (if (<= sigma 1.0e-4)
-      (vec (repeat (count xs) 0.5))
-      (mapv (fn [x]
-              (let [z (max -3.0 (min 3.0 (/ (- (double x) mean) sigma)))]
-                (sigmoid z)))
-            xs))))
+(def ^:private learned-sigma-floor 0.012)
+
+(defn- z-sigmoid-probs
+  ([xs] (z-sigmoid-probs xs 1.0e-4))
+  ([xs sigma-floor]
+   (let [{:keys [mean sigma]} (z-stats xs)]
+     (if (<= sigma 1.0e-4)
+       (vec (repeat (count xs) 0.5))
+       (let [eff-sigma (max sigma (double sigma-floor))]
+         (mapv (fn [x]
+                 (let [z (max -3.0 (min 3.0 (/ (- (double x) mean) eff-sigma)))]
+                   (sigmoid z)))
+               xs))))))
 
 (defn- order-group [group mode blend-w]
   (let [learned-vals (mapv #(double (:learned-score % 0.0)) group)
         {:keys [mean sigma]} (z-stats learned-vals)
+        eff-sigma (if (> sigma 1.0e-4) (max sigma learned-sigma-floor) 0.0)
         with-z (mapv (fn [c]
-                       (let [z (if (> sigma 1.0e-4)
-                                 (/ (- (double (:learned-score c 0.0)) mean) sigma)
+                       (let [z (if (> eff-sigma 1.0e-4)
+                                 (/ (- (double (:learned-score c 0.0)) mean) eff-sigma)
                                  0.0)]
                          (assoc c :rerank-z-score z)))
                      group)]
@@ -198,8 +204,10 @@
       (and (= :blend mode)
            (>= (count with-z) 2)
            (every? #(number? (:score %)) with-z))
-      (let [p-learned (z-sigmoid-probs (mapv #(double (:learned-score % 0.0)) with-z))
-            p-stage1 (z-sigmoid-probs (mapv #(double (:score % 0.0)) with-z))
+      (let [p-learned (z-sigmoid-probs (mapv #(double (:learned-score % 0.0)) with-z)
+                                       learned-sigma-floor)
+            p-stage1 (z-sigmoid-probs (mapv #(double (:score % 0.0)) with-z)
+                                      1.0e-4)
             w (max 0.0 (min 1.0 (double blend-w)))
             blended (mapv (fn [c pl ps]
                             (assoc c :blended-score (+ (* (- 1.0 w) (double ps))
@@ -212,7 +220,7 @@
 
 (defn- order-scored-prefix [query scored settings]
   (let [mode (:mode settings :enforce)
-        blend-w (:blend-weight settings 0.35)
+        blend-w (:blend-weight settings 0.22)
         preferred-role (:preferred-role settings)
         role-constrained? (contains? #{:production :test} preferred-role)
         strata

@@ -811,3 +811,62 @@
         score-same2 (#'context/mmr-score (nth order 3) catalog file-counts accepted-stems stem-sets)
         score-other1 (#'context/mmr-score (nth order 4) catalog file-counts accepted-stems stem-sets)]
     (is (> score-other1 score-same2))))
+
+(deftest context-packets-strip-internal-body-terms
+  (let [root (Files/createTempDirectory "llm-context-strip-body-terms-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file-a {:entity/type :entity.type/file :file/id "file:src/a.clj"
+                :file/path "src/a.clj" :file/language :language/clojure
+                :file/content-hash (ids/content-hash "file-a")
+                :file/size 100 :file/modified-at 1}
+        file-b {:entity/type :entity.type/file :file/id "file:src/b.clj"
+                :file/path "src/b.clj" :file/language :language/clojure
+                :file/content-hash (ids/content-hash "file-b")
+                :file/size 100 :file/modified-at 1}
+        sym-a {:entity/type :entity.type/symbol
+               :symbol/id "symbol:seed-a" :symbol/name "alpha-fn"
+               :symbol/qualified-name "a/alpha-fn"
+               :symbol/kind :symbol.kind/function :symbol/file (:file/id file-a)
+               :symbol/platform :clj :symbol/analyzer :test
+               :symbol/scope :scope/top-level :symbol/role :role/definition
+               :symbol/indexable? true :symbol/doc "Primary entry point."
+               :symbol/body-terms "alpha internal body token"
+               :source/start-line 1 :source/start-column 1
+               :source/end-line 5 :source/end-column 1}
+        sym-b {:entity/type :entity.type/symbol
+               :symbol/id "symbol:nbr-b" :symbol/name "zzz-worker"
+               :symbol/qualified-name "b/zzz-worker"
+               :symbol/kind :symbol.kind/function :symbol/file (:file/id file-b)
+               :symbol/platform :clj :symbol/analyzer :test
+               :symbol/scope :scope/top-level :symbol/role :role/definition
+               :symbol/indexable? true
+               :symbol/body-terms "evaluator transport payload"
+               :source/start-line 1 :source/start-column 1
+               :source/end-line 5 :source/end-column 1}
+        edge {:entity/type :entity.type/edge :edge/id "edge:a-to-b"
+              :edge/kind :edge.kind/calls
+              :edge/from "symbol:seed-a" :edge/to "symbol:nbr-b"
+              :edge/target-text "zzz-worker"
+              :edge/resolution :resolution/exact :edge/confidence 1.0
+              :edge/evidence :test-exact
+              :source/start-line 2 :source/start-column 1}
+        search-results [{:id "symbol:seed-a" :name "alpha-fn"
+                         :qualified-name "a/alpha-fn" :file "src/a.clj"
+                         :matched-by #{:lateon :fts} :score 0.25
+                         :scope :scope/top-level :role :role/definition
+                         :relevance-qualified? true :structurally-qualified? true}]
+        resolution (context/resolve-intent-focus
+                    "evaluator transport payload"
+                    {:results search-results
+                     :retrieval {:query-plan {:shape :lookup :seed-mode :single :max-seeds 1}}})]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file-b [sym-b])
+      (store/replace-file! graph file-a [sym-a edge])
+      (let [packet (context/build-from-seeds
+                    graph {:focus "evaluator transport payload" :depth 1 :max-tokens 1200}
+                    resolution)
+            by-id (into {} (map (juxt :id identity)) (:symbols packet))]
+        (is (every? #(not (contains? % :body-terms)) (:symbols packet)))
+        ;; traverse still saw :body-terms on sym-b (< 1.0 edge cost instead of full 1.0)
+        (is (< (:path-cost (get by-id "symbol:nbr-b")) 1.0))))))
