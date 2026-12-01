@@ -166,47 +166,51 @@
   "Audit every foreign key and source range in a complete canonical snapshot.
   Returns the entities unchanged. Incremental writers should audit the merged
   committed snapshot, not only a changed-file fragment."
-  [entities]
-  (let [entities (vec entities)
-        by-identity (into {} (map (juxt entity-identity identity)) entities)]
-    (doseq [entity entities]
-      (case (:entity/type entity)
-        :entity.type/symbol
-        (require-target! by-identity entity :symbol/file :file/id
-                         #{:entity.type/file})
-        :entity.type/edge
-        (do
-          (require-target! by-identity entity :edge/from :symbol/id
-                           #{:entity.type/symbol})
-          (let [target-id (:edge/to entity)
-                target-attribute
-                (if (and (string? target-id)
-                         (str/starts-with? target-id "topic:"))
-                  :topic/id :symbol/id)]
-            (require-target! by-identity entity :edge/to target-attribute
-                             #{:entity.type/symbol :entity.type/topic})))
-        :entity.type/reference
-        (require-target! by-identity entity :reference/symbol :symbol/id
-                         #{:entity.type/symbol})
-        :entity.type/effect
-        (require-target! by-identity entity :effect/symbol :symbol/id
-                         #{:entity.type/symbol})
-        :entity.type/aggregate
-        (do
-          (require-target! by-identity entity :aggregate/owner :symbol/id
-                           #{:entity.type/symbol})
-          (require-target! by-identity entity :aggregate/file :file/id
-                           #{:entity.type/file}))
-        :entity.type/membership
-        (require-target! by-identity entity :membership/aggregate
-                         :aggregate/id #{:entity.type/aggregate})
-        nil)
-      (audit-range! by-identity entity))
-    entities))
+  ([entities]
+   (audit-snapshot! entities nil))
+  ([entities {:keys [external-targets]}]
+   (let [entities (vec entities)
+         by-identity (into (or external-targets {})
+                           (map (juxt entity-identity identity))
+                           entities)]
+     (doseq [entity entities]
+       (case (:entity/type entity)
+         :entity.type/symbol
+         (require-target! by-identity entity :symbol/file :file/id
+                          #{:entity.type/file})
+         :entity.type/edge
+         (do
+           (require-target! by-identity entity :edge/from :symbol/id
+                            #{:entity.type/symbol})
+           (let [target-id (:edge/to entity)
+                 target-attribute
+                 (if (and (string? target-id)
+                          (str/starts-with? target-id "topic:"))
+                   :topic/id :symbol/id)]
+             (require-target! by-identity entity :edge/to target-attribute
+                              #{:entity.type/symbol :entity.type/topic})))
+         :entity.type/reference
+         (require-target! by-identity entity :reference/symbol :symbol/id
+                          #{:entity.type/symbol})
+         :entity.type/effect
+         (require-target! by-identity entity :effect/symbol :symbol/id
+                          #{:entity.type/symbol})
+         :entity.type/aggregate
+         (do
+           (require-target! by-identity entity :aggregate/owner :symbol/id
+                            #{:entity.type/symbol})
+           (require-target! by-identity entity :aggregate/file :file/id
+                            #{:entity.type/file}))
+         :entity.type/membership
+         (require-target! by-identity entity :membership/aggregate
+                          :aggregate/id #{:entity.type/aggregate})
+         nil)
+       (audit-range! by-identity entity))
+     entities)))
 
 (defn canonical-snapshot
   "Canonicalize, deduplicate, validate, and audit a complete graph snapshot."
   ([entities]
    (canonical-snapshot entities nil))
   ([entities options]
-   (audit-snapshot! (canonicalize-entities entities options))))
+   (audit-snapshot! (canonicalize-entities entities options) options)))

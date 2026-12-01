@@ -117,12 +117,15 @@
   "Canonicalize the complete project before facts are assigned back to
   file-scoped persistence units. Shared topics get one deterministic owner;
   legitimate repeated observations retain their distinct identities."
-  [files outputs]
-  (let [raw-by-path (outputs-by-path! files outputs)
-        entities (canonical/canonical-snapshot
-                  (mapcat (fn [{:keys [file entities]}]
-                            (cons file entities))
-                          outputs))
+  ([files outputs]
+   (canonicalize-outputs files outputs nil))
+  ([files outputs {:keys [external-targets]}]
+   (let [raw-by-path (outputs-by-path! files outputs)
+         entities (canonical/canonical-snapshot
+                   (mapcat (fn [{:keys [file entities]}]
+                             (cons file entities))
+                           outputs)
+                   (when external-targets {:external-targets external-targets}))
         file-path-by-id
         (into {} (keep (fn [entity]
                          (when (= :entity.type/file (:entity/type entity))
@@ -177,15 +180,17 @@
          (assoc raw
                 :file (get canonical-files relative-path)
                 :entities (vec (get grouped relative-path [])))))
-     files)))
+     files))))
 
 (defn fingerprint-outputs [outputs]
   (mapv with-fingerprint outputs))
 
 (defn finalize-outputs
   "Canonicalize and fingerprint a complete output collection."
-  [files outputs]
-  (fingerprint-outputs (canonicalize-outputs files outputs)))
+  ([files outputs]
+   (finalize-outputs files outputs nil))
+  ([files outputs opts]
+   (fingerprint-outputs (canonicalize-outputs files outputs opts))))
 
 (defn analyze
   "Analyze every discovered supported file and return one output per file in

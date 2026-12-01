@@ -158,15 +158,28 @@
   ownership against `unaffected-paths` in `old-files` so unaffected files keep
   their pre-canonicalized entities and fingerprints without whole-repo work."
   [files affected-files fresh-outputs old-files affected-existing deleted-paths]
-  (let [finalized-fresh (project-analyzer/finalize-outputs affected-files fresh-outputs)
-        fresh-by-path (into {} (map (juxt (comp :file/path :file) identity)) finalized-fresh)
-        unaffected-paths (into []
+  (let [unaffected-paths (into []
                                (comp (map :relative-path)
                                      (remove affected-existing))
                                files)
         unaffected-by-path (into {}
                                  (map (fn [p] [p (get-in old-files [p :output])]))
                                  unaffected-paths)
+        external-targets
+        (reduce (fn [acc out]
+                  (reduce (fn [m e]
+                            (case (:entity/type e)
+                              :entity.type/symbol (assoc m [:symbol/id (:symbol/id e)] e)
+                              :entity.type/topic (assoc m [:topic/id (:topic/id e)] e)
+                              m))
+                          acc
+                          (:entities out)))
+                {}
+                (vals unaffected-by-path))
+        finalized-fresh (project-analyzer/finalize-outputs
+                         affected-files fresh-outputs
+                         {:external-targets external-targets})
+        fresh-by-path (into {} (map (juxt (comp :file/path :file) identity)) finalized-fresh)
         ;; Track current topic ownership among unaffected files.
         unaffected-topics (reduce (fn [m [p out]]
                                     (reduce (fn [acc e]
