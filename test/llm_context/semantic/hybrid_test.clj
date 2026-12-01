@@ -939,3 +939,98 @@
                      {:semantic-score-by-id {"symbol:s1" 3.6 "symbol:s2" 3.5 "symbol:target" 3.4}})]
     (is (false? (get-in (meta high-cov-res) [::hybrid/telemetry :prf :applied?])))
     (is (true? (get-in (meta low-cov-res) [::hybrid/telemetry :prf :applied?])))))
+
+(deftest collapse-chunks-corroboration-and-tie-breaking
+  (let [c (fn [sid chunk-idx score]
+            {:score score
+             :metadata {:llm_symbol_id sid
+                        :llm_chunk_index chunk-idx}})
+        collapsed (hybrid/collapse-chunks
+                   [(c "sym:single" 0 4.0)
+                    (c "sym:multi" 1 2.0)
+                    (c "sym:multi" 0 4.0)
+                    (c "sym:neg2" 0 4.0)
+                    (c "sym:neg2" 1 -1.0)
+                    (c "sym:tie" 2 3.0)
+                    (c "sym:tie" 0 3.0)])
+        by-id (into {} (map (fn [x] [(get-in x [:metadata :llm_symbol_id]) x])) collapsed)]
+    (is (= 4.0 (:score (get by-id "sym:single"))))
+    (is (< (Math/abs (- 4.08 (:score (get by-id "sym:multi")))) 1.0e-9))
+    (is (= 4.0 (:score (get by-id "sym:neg2"))))
+    (is (= 0 (get-in by-id ["sym:tie" :metadata :llm_chunk_index])))
+    (is (= "sym:multi" (get-in (first collapsed) [:metadata :llm_symbol_id])))))
+
+(deftest ranking-weights-and-explain-features
+  (let [symbols {"sym:sem" {:id "sym:sem" :name "alpha-dispatch" :qualified-name "app/alpha-dispatch"
+                            :file "src/app.clj" :doc "Dispatch alpha events."
+                            :body-terms "alpha event router handler" :kind :symbol.kind/function :platform :clj}
+                 "sym:lex" {:id "sym:lex" :name "beta-worker" :qualified-name "app/beta-worker"
+                            :file "src/app.clj" :doc "Handle worker queue dispatch events."
+                            :body-terms "dispatch events worker queue" :kind :symbol.kind/function :platform :clj}
+                 "sym:fill" {:id "sym:fill" :name "gamma-noop" :qualified-name "app/gamma-noop"
+                             :file "src/app.clj" :doc "Unrelated helper."
+                             :body-terms "other misc" :kind :symbol.kind/function :platform :clj}
+                 "sym:exact" {:id "sym:exact" :name "worker" :qualified-name "worker"
+                              :file "src/app.clj" :doc "Exact name." :kind :symbol.kind/function :platform :clj}}
+        default-res (hybrid/fuse-ranked-ids
+                     (select-keys symbols ["sym:sem" "sym:lex" "sym:fill"])
+                     "handle worker queue dispatch events"
+                     ["sym:lex" "sym:sem" "sym:fill"]
+                     ["sym:sem" "sym:lex" "sym:fill"]
+                     {:semantic-score-by-id {"sym:sem" 6.0 "sym:lex" 3.5 "sym:fill" 2.0}
+                      :caller-counts {"sym:sem" 0 "sym:lex" 1 "sym:fill" 0}})
+        explained (hybrid/fuse-ranked-ids
+                   symbols
+                   "handle worker queue dispatch events"
+                   ["sym:lex" "sym:sem" "sym:fill" "sym:exact"]
+                   ["sym:sem" "sym:lex" "sym:fill"]
+                   {:semantic-score-by-id {"sym:sem" 6.0 "sym:lex" 3.5 "sym:fill" 2.0}
+                    :caller-counts {"sym:sem" 0 "sym:lex" 1 "sym:fill" 0}
+                    :include-features? true})
+        reweighted (hybrid/fuse-ranked-ids
+                    symbols
+                    "handle worker queue dispatch events"
+                    ["sym:lex" "sym:sem" "sym:fill" "sym:exact"]
+                    ["sym:sem" "sym:lex" "sym:fill"]
+                    {:semantic-score-by-id {"sym:sem" 6.0 "sym:lex" 3.5 "sym:fill" 2.0}
+                     :caller-counts {"sym:sem" 0 "sym:lex" 1 "sym:fill" 0}
+                     :ranking-weights {:sem-scale-prose 0.40 :bm25f-weight 0.0 :field-cov-weight 0.0}})]
+    (is (every? #(not (contains? % :features)) default-res))
+    (is (every? #(contains? % :features) explained))
+    (is (every? #(every? (partial contains? (:features %))
+                         [:tier :lex-rrf :sem-rrf :bm25f :norm-bm25f :field-cov
+                          :sem-raw :cal-sem :ppr :hub :prf :shape-bonus
+                          :prod-callers :caller-centrality :private? :container?
+                          :alias? :contrastive-penalty? :stage1-score])
+                explained))
+    (is (= "sym:sem" (:id (first reweighted))))
+    (let [exact-explain (hybrid/fuse-ranked-ids
+                         symbols
+                         "worker"
+                         ["sym:lex" "sym:exact" "sym:sem"]
+                         ["sym:sem" "sym:exact" "sym:lex"]
+                         {:semantic-score-by-id {"sym:sem" 9.0 "sym:exact" 1.0 "sym:lex" 2.0}
+                          :ranking-weights {:sem-scale-short 0.50}
+                          :include-features? true})]
+      (is (= "sym:exact" (:id (first exact-explain))))
+      (is (= 0 (get-in (first exact-explain) [:features :tier]))))))
+
+(deftest search-explain-includes-features-only-when-requested
+  (let [{:keys [project file entities]} (graph-fixture)
+        client (fake/create)]
+    (store/with-store [graph project settings]
+      (store/replace-file! graph file entities)
+      (state/put-indexed!
+       graph (indexed "symbol:caller" (:file/id file) "sha256:caller"))
+      (fake/set-search-results!
+       client [(candidate "symbol:caller" (:file/id file)
+                          "sha256:caller" 0 10.0)])
+      (let [default-res (query/search-explain graph client settings "retry network request" {:mode :hybrid})
+            explain-res (query/search-explain graph client settings "retry network request"
+                                              {:mode :hybrid :include-features? true})]
+        (is (seq (:results default-res)))
+        (is (every? #(not (contains? % :features)) (:results default-res)))
+        (is (seq (:results explain-res)))
+        (is (every? #(and (map? (:features %))
+                          (number? (get-in % [:features :z-reranker])))
+                    (:results explain-res)))))))

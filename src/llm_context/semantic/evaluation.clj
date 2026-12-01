@@ -294,3 +294,225 @@
      (boolean (and first-hard-negative-rank
                    (or (nil? first-rank)
                        (< first-hard-negative-rank first-rank))))}))
+
+(defn paired-bootstrap-test
+  "Two-sided paired bootstrap significance test comparing candidate per-query
+  scores against baseline per-query scores with deterministic resampling."
+  ([baseline-scores candidate-scores]
+   (paired-bootstrap-test baseline-scores candidate-scores {}))
+  ([baseline-scores candidate-scores {:keys [samples seed] :or {samples 10000 seed 42}}]
+   (let [b (mapv double baseline-scores)
+         c (mapv double candidate-scores)
+         n (count b)]
+     (when (or (zero? n) (not= n (count c)))
+       (throw (ex-info "Paired bootstrap test requires equal non-empty score vectors"
+                       {:baseline-count n :candidate-count (count c)})))
+     (when-not (pos-int? samples)
+       (throw (ex-info ":samples must be a positive integer" {:samples samples})))
+     (let [diffs (double-array n)
+           all-zero? (loop [i 0 z? true]
+                       (if (< i n)
+                         (let [d (- (nth c i) (nth b i))]
+                           (aset diffs i d)
+                           (recur (inc i) (and z? (zero? d))))
+                         z?))
+           b-mean (/ (reduce + 0.0 b) (double n))
+           c-mean (/ (reduce + 0.0 c) (double n))
+           delta (- c-mean b-mean)
+           rng (java.util.Random. (long seed))
+           boot (double-array samples)
+           inv-n (/ 1.0 (double n))]
+       (loop [s 0
+              le-zero 0
+              ge-zero 0]
+         (if (< s samples)
+           (let [sum (loop [i 0 acc 0.0]
+                       (if (< i n)
+                         (recur (inc i) (+ acc (aget diffs (.nextInt rng n))))
+                         acc))
+                 d (* sum inv-n)]
+             (aset boot s d)
+             (recur (inc s)
+                    (if (<= d 0.0) (inc le-zero) le-zero)
+                    (if (>= d 0.0) (inc ge-zero) ge-zero)))
+           (do
+             (java.util.Arrays/sort boot)
+             (let [lo-idx (max 0 (int (Math/floor (* 0.025 (dec samples)))))
+                   hi-idx (min (dec samples) (int (Math/ceil (* 0.975 (dec samples)))))
+                   p-val (if all-zero?
+                           1.0
+                           (min 1.0 (* 2.0 (min (/ (double (inc le-zero)) (inc samples))
+                                                (/ (double (inc ge-zero)) (inc samples))))))]
+               {:n n
+                :baseline-mean b-mean
+                :candidate-mean c-mean
+                :delta delta
+                :ci-95 [(aget boot lo-idx) (aget boot hi-idx)]
+                :p-value p-val
+                :samples samples
+                :seed seed}))))))))
+
+(defn paired-randomization-test
+  "Two-sided paired Fisher sign-flip permutation test comparing candidate vs
+  baseline per-query scores. Uses exact 2^n enumeration when n <= 12 and
+  deterministic Monte Carlo sampling otherwise."
+  ([baseline-scores candidate-scores]
+   (paired-randomization-test baseline-scores candidate-scores {}))
+  ([baseline-scores candidate-scores {:keys [samples seed] :or {samples 10000 seed 42}}]
+   (let [b (mapv double baseline-scores)
+         c (mapv double candidate-scores)
+         n (count b)]
+     (when (or (zero? n) (not= n (count c)))
+       (throw (ex-info "Paired randomization test requires equal non-empty score vectors"
+                       {:baseline-count n :candidate-count (count c)})))
+     (let [diffs (double-array n)
+           _ (dotimes [i n]
+               (aset diffs i (- (nth c i) (nth b i))))
+           b-mean (/ (reduce + 0.0 b) (double n))
+           c-mean (/ (reduce + 0.0 c) (double n))
+           delta (- c-mean b-mean)
+           thresh (- (Math/abs delta) 1.0e-12)
+           inv-n (/ 1.0 (double n))]
+       (if (<= n 12)
+         (let [trials (bit-shift-left 1 n)
+               extreme (loop [mask 0
+                              cnt 0]
+                         (if (< mask trials)
+                           (let [sum (loop [i 0 acc 0.0]
+                                       (if (< i n)
+                                         (let [sign (if (zero? (bit-and mask (bit-shift-left 1 i)))
+                                                      1.0
+                                                      -1.0)]
+                                           (recur (inc i) (+ acc (* sign (aget diffs i)))))
+                                         acc))
+                                 perm-abs (Math/abs (* sum inv-n))]
+                             (recur (inc mask)
+                                    (if (>= perm-abs thresh) (inc cnt) cnt)))
+                           cnt))]
+           {:n n
+            :baseline-mean b-mean
+            :candidate-mean c-mean
+            :delta delta
+            :p-value (/ (double extreme) (double trials))
+            :exact? true
+            :trials trials})
+         (do
+           (when-not (pos-int? samples)
+             (throw (ex-info ":samples must be a positive integer" {:samples samples})))
+           (let [rng (java.util.Random. (long seed))
+                 extreme (loop [s 0
+                                cnt 0]
+                           (if (< s samples)
+                             (let [sum (loop [i 0 acc 0.0]
+                                         (if (< i n)
+                                           (let [sign (if (.nextBoolean rng) 1.0 -1.0)]
+                                             (recur (inc i) (+ acc (* sign (aget diffs i)))))
+                                           acc))
+                                   perm-abs (Math/abs (* sum inv-n))]
+                               (recur (inc s)
+                                      (if (>= perm-abs thresh) (inc cnt) cnt)))
+                             cnt))]
+             {:n n
+              :baseline-mean b-mean
+              :candidate-mean c-mean
+              :delta delta
+              :p-value (/ (double (inc extreme)) (double (inc samples)))
+              :exact? false
+              :trials samples})))))))
+
+(defn- sym-field [sym kw ns-kw]
+  (or (get sym kw) (get sym ns-kw)))
+
+(def ^:private canonical-non-var-kinds
+  #{:symbol.kind/function
+    :symbol.kind/macro
+    :symbol.kind/method
+    :symbol.kind/class
+    :symbol.kind/interface
+    :symbol.kind/record
+    :symbol.kind/protocol
+    :symbol.kind/multi
+    :symbol.kind/struct})
+
+(defn detect-label-drift
+  "Audit corpus relevance selectors against current graph symbols for missing
+  symbols, thin re-export variable aliases, and canonical-definition shadows."
+  [corpus symbols-by-qname]
+  (let [queries (if (map? corpus) (:queries corpus) (vec corpus))
+        normalized-by-qname (reduce-kv
+                             (fn [m k v]
+                               (let [entries (if (sequential? v) v [v])]
+                                 (assoc m k (first entries))))
+                             {}
+                             symbols-by-qname)
+        all-syms (mapcat (fn [[_ v]] (if (sequential? v) v [v])) symbols-by-qname)
+        canonical-by-name (reduce
+                           (fn [m s]
+                             (let [k (sym-field s :kind :symbol/kind)
+                                   n (sym-field s :name :symbol/name)
+                                   qn (sym-field s :qualified-name :symbol/qualified-name)]
+                               (if (and n qn (contains? canonical-non-var-kinds k))
+                                 (update m n (fnil conj []) qn)
+                                 m)))
+                           {}
+                           all-syms)
+        findings
+        (vec
+         (mapcat
+          (fn [q]
+            (let [qid (:id q)
+                  rel (normalized-relevance (:relevance q))]
+              (mapcat
+               (fn [sel]
+                 (let [qname (or (:qualified-name sel) (:identity sel))
+                       sym (when qname (get normalized-by-qname qname))
+                       grade (:grade sel)]
+                   (if-not sym
+                     [{:query-id qid
+                       :qualified-name qname
+                       :grade grade
+                       :issue :missing-symbol
+                       :detail "Qualified name not found in graph symbol index"}]
+                     (let [kind (sym-field sym :kind :symbol/kind)
+                           doc (sym-field sym :doc :symbol/doc)
+                           sname (sym-field sym :name :symbol/name)
+                           alias? (and (= :symbol.kind/variable kind)
+                                       (string? doc)
+                                       (str/starts-with? doc "Alias for "))
+                           alias-target (when alias?
+                                          (second (re-find #"^Alias for ([^\s.]+)" doc)))
+                           target-sym (when alias-target
+                                        (get normalized-by-qname alias-target))
+                           canonical-siblings (->> (get canonical-by-name sname)
+                                                   (remove #{qname})
+                                                   sort
+                                                   vec)
+                           alias-finding (when alias?
+                                           {:query-id qid
+                                            :qualified-name qname
+                                            :grade grade
+                                            :issue :reexport-alias
+                                            :detail (str "Variable re-export alias: " doc)})
+                           shadow-finding (cond
+                                            (and alias? target-sym)
+                                            {:query-id qid
+                                             :qualified-name qname
+                                             :grade grade
+                                             :issue :canonical-shadow
+                                             :detail (str "Shadows canonical symbol " alias-target)}
+
+                                            (and (= :symbol.kind/variable kind)
+                                                 (seq canonical-siblings))
+                                            {:query-id qid
+                                             :qualified-name qname
+                                             :grade grade
+                                             :issue :canonical-shadow
+                                             :detail (str "Variable shadows canonical symbol(s): "
+                                                          (str/join ", " canonical-siblings))})]
+                       (keep identity [alias-finding shadow-finding])))))
+               rel)))
+          queries))]
+    {:checked-queries (count queries)
+     :checked-selectors (long (reduce + 0 (map #(count (normalized-relevance (:relevance %))) queries)))
+     :drift-count (count findings)
+     :findings findings}))

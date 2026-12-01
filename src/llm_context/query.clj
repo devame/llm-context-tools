@@ -729,7 +729,7 @@
   ([graph config term semantic-attempt options-or-mode]
    (let [{:keys [mode source-preference intent-rerank? seed-mode max-seeds
                  intent-advisory candidate-reranker precomputed-lexical-results
-                 precomputed-rerank-query]}
+                 precomputed-rerank-query ranking-weights include-features?]}
          (if (map? options-or-mode)
            options-or-mode
            {:mode options-or-mode})
@@ -778,8 +778,10 @@
                          graph config term [] semantic-attempt mode)
            :hybrid (hybrid/fuse-with-metadata
                     graph config term lexical-results semantic-attempt mode
-                    {:source-preference source-preference
-                     :router-strategy router-strategy}))
+                    (cond-> {:source-preference source-preference
+                             :router-strategy router-strategy
+                             :include-features? (boolean include-features?)}
+                      ranking-weights (assoc :ranking-weights ranking-weights))))
          aggregate-evidence
          (graph-read/aggregates-for-symbols
           db (mapv :id (:results response)))
@@ -830,7 +832,13 @@
              (exact-relationship-count graph (:results qualified))})
            plan)]
      (assoc response
-            :results (:results qualified)
+            :results (cond-> (:results qualified)
+                       include-features?
+                       (->> (mapv (fn [c]
+                                    (if (map? (:features c))
+                                      (assoc-in c [:features :z-reranker]
+                                                (double (or (:rerank-z-score c) 0.0)))
+                                      c)))))
             :retrieval
             (assoc (:retrieval response)
                    :requested-source-preference requested
@@ -857,7 +865,9 @@
                                               intent-rerank?
                                               semantic-timeout-ms seed-mode
                                               max-seeds intent-advisory
-                                              candidate-reranker]
+                                              candidate-reranker
+                                              ranking-weights
+                                              include-features?]
                                        :or {mode retrieval-mode/default
                                             source-preference :none}}]
    (let [mode (retrieval-mode/normalize mode)
@@ -883,10 +893,12 @@
        semantic-client config term
        {:mode mode :semantic-timeout-ms semantic-timeout-ms
         :candidate-count (:semantic-candidate-count plan)})
-      {:mode mode :source-preference source-preference
-       :intent-rerank? intent-rerank? :seed-mode seed-mode
-       :max-seeds max-seeds :intent-advisory intent-advisory
-       :candidate-reranker candidate-reranker}))))
+      (cond-> {:mode mode :source-preference source-preference
+               :intent-rerank? intent-rerank? :seed-mode seed-mode
+               :max-seeds max-seeds :intent-advisory intent-advisory
+               :candidate-reranker candidate-reranker
+               :include-features? (boolean include-features?)}
+        ranking-weights (assoc :ranking-weights ranking-weights))))))
 
 (defn cljc-sibling-ids
   "Return distinct IDs sharing [qualified-name kind] in the same .cljc file,

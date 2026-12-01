@@ -894,13 +894,14 @@
     "files" ((resolve-fn 'llm-context.query/files-command) graph args)
     "search"
     (let [{:keys [term mode source-preference intent-rerank?
-                  semantic-timeout-ms]}
+                  semantic-timeout-ms explain?]}
           ((resolve-fn 'llm-context.query/parse-search-args) args)]
       ((resolve-fn 'llm-context.query/search-explain)
        graph semantic-client settings term
        {:mode mode :source-preference source-preference
         :intent-rerank? intent-rerank?
-        :semantic-timeout-ms semantic-timeout-ms}))
+        :semantic-timeout-ms semantic-timeout-ms
+        :include-features? (boolean explain?)}))
     "callers" ((resolve-fn 'llm-context.query/callers)
                graph (require-argument subcommand args))
     "callees" ((resolve-fn 'llm-context.query/callees-command) graph args)

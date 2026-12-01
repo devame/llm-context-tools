@@ -47,11 +47,12 @@
     "files" (query/files-command graph args)
     "search"
     (let [{:keys [term mode source-preference intent-rerank?
-                  semantic-timeout-ms]} (query-search-options args)]
+                  semantic-timeout-ms explain?]} (query-search-options args)]
       (query/search-explain graph semantic-client settings term
                             {:mode mode :source-preference source-preference
                              :intent-rerank? intent-rerank?
-                             :semantic-timeout-ms semantic-timeout-ms}))
+                             :semantic-timeout-ms semantic-timeout-ms
+                             :include-features? (boolean explain?)}))
     "callers" (query/callers graph (argument))
     "callees" (query/callees-command graph args)
     "trace" (query/trace-command graph settings args)
@@ -303,7 +304,7 @@
     :query
     (if (= "search" (:subcommand request))
       (let [{:keys [term mode source-preference intent-rerank?
-                    semantic-timeout-ms]}
+                    semantic-timeout-ms explain?]}
             (query-search-options (:args request))
             plan (intent/analyze
                   term {:seed-mode (if intent-rerank?
@@ -373,7 +374,8 @@
                          (get-in settings [:context :intent-seed-mode]))
             :precomputed-lexical-results
             (when (and lex-attempt (= (:gen lex-attempt) @generation))
-              (:results lex-attempt))})))
+              (:results lex-attempt))
+            :include-features? (boolean explain?)})))
       (read-consistently
        graph generation true
        #(query-value % (:client runtime) settings
