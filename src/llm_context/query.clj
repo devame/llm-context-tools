@@ -173,14 +173,14 @@
          (mapv (fn [symbol]
                  (let [ft (lexical/symbol-field-tokens symbol)
                        bm25f (lexical/bm25f-score terms corpus-stats idf-weights ft)]
-                   {:symbol symbol :bm25f bm25f}))
+                   {:symbol symbol :ft ft :bm25f bm25f}))
                candidate-recs)
          max-bm25f (reduce max 0.0 (map :bm25f scored-prelim))
          max-fts (reduce max 0.0
                          (filter #(Double/isFinite (double %))
                                  (vals fulltext-scores)))]
      (->> scored-prelim
-          (map (fn [{:keys [symbol bm25f]}]
+          (map (fn [{:keys [symbol ft bm25f]}]
                  (let [id (:id symbol)
                        exact? (or (contains? exact-ids id)
                                   (lexical/exact-identifier-match? term symbol))
@@ -204,15 +204,18 @@
                                          (Double/isFinite (double raw-fts)))
                                   (/ (double raw-fts) max-fts)
                                   0.0)
-                       lit-spec (if lit?
-                                  (* 0.25 (lexical/literal-specificity lit-count symbol))
-                                  0.0)
                        lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
-                                    lit-spec
                                     (if (and lit? (lexical/verbatim-literal-match? term symbol))
                                       0.08
                                       0.0))
-                       blended (+ (* 0.85 norm-bm25f) (* 0.15 norm-fts) lit-bonus shape-bonus)
+                       blended (if lit?
+                                 (+ (* 0.90 (lexical/corpus-flat-coverage terms idf-weights ft))
+                                    (* 0.10 norm-fts)
+                                    lit-bonus
+                                    shape-bonus)
+                                 (+ (* 0.85 norm-bm25f)
+                                    (* 0.15 norm-fts)
+                                    shape-bonus))
                        score (if (or exact? lit?)
                                blended
                                (->> blended

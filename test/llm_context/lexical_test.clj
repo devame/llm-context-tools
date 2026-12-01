@@ -150,4 +150,13 @@
     (is (> (get weights "wasm") (get weights "choos")))
     (is (> bm-s1 bm-s2))
     (is (> (lexical/bigram-bonus bterms bweights (lexical/symbol-field-tokens bigram-hit))
-           (lexical/bigram-bonus bterms bweights (lexical/symbol-field-tokens bigram-miss))))))
+           (lexical/bigram-bonus bterms bweights (lexical/symbol-field-tokens bigram-miss))))
+    (let [flat-terms ["date" "command" "rule"]
+          flat-weights {"date" 1.0 "command" 1.0 "rule" 1.0}
+          name-only {:name "date-command-rules" :qualified-name "x/date-command-rules"}
+          lits-only {:name "normalize-cl-options" :qualified-name "y/normalize-cl-options"
+                     :literals "DATE_COMMAND_RULES :date-command-rules"}]
+      (is (= 1.0 (lexical/corpus-flat-coverage
+                  flat-terms flat-weights (lexical/symbol-field-tokens name-only))))
+      (is (= 1.0 (lexical/corpus-flat-coverage
+                  flat-terms flat-weights (lexical/symbol-field-tokens lits-only)))))))

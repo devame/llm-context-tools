@@ -756,3 +756,52 @@
         (is (= ["symbol:prep" "symbol:alias"]
                (mapv :id (filter #(#{"symbol:prep" "symbol:alias"} (:id %))
                                  (:results direct)))))))))
+
+(deftest tier1-literal-scoring-preserves-multi-option-handlers
+  (let [root (Files/createTempDirectory "llm-context-lit-tier1-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        backend-file {:entity/type :entity.type/file :file/id "file:backend/shared/evaluator/state.janet"
+                      :file/path "backend/shared/evaluator/state.janet" :file/language :language/janet
+                      :file/content-hash (ids/content-hash "state")
+                      :file/size 300 :file/modified-at 1}
+        ui-file {:entity/type :entity.type/file :file/id "file:frontend/src/cljs/cl_viz/ui/date_commands.cljs"
+                 :file/path "frontend/src/cljs/cl_viz/ui/date_commands.cljs" :file/language :language/clojurescript
+                 :file/content-hash (ids/content-hash "date-ui")
+                 :file/size 200 :file/modified-at 1}
+        many-lits (apply str (interpose " "
+                                        ["BYPASSED_LINES" "DATA_AREAS" "DATE_COMMAND_RULES"
+                                         "DLYJOB_LOOP_REPEAT" "HAPPY_PATH_MODE" "JOB_SWITCHES"
+                                         "LOOP_LIMITS" "MONMSG_CONFIG" ":bypassed-lines"
+                                         ":data-areas" ":date-command-rules" ":dlyjob-loop-repeat"
+                                         ":happy-path-mode" ":loop-limits" ":monmsg-config"]))
+        normalize-fn {:entity/type :entity.type/symbol :symbol/id "symbol:normalize"
+                      :symbol/name "normalize-cl-options"
+                      :symbol/qualified-name "backend/shared/evaluator/state/normalize-cl-options"
+                      :symbol/kind :symbol.kind/function :symbol/file (:file/id backend-file)
+                      :symbol/platform :janet :symbol/analyzer :test
+                      :symbol/scope :scope/top-level :symbol/role :role/definition
+                      :symbol/indexable? true
+                      :symbol/doc "Separate evaluator options and user overrides from ordinary CL variables."
+                      :symbol/literals many-lits
+                      :symbol/body-terms "normalize options initial vars monmsg config happy path mode date command rules limits"
+                      :source/start-line 1 :source/start-column 1
+                      :source/end-line 10 :source/end-column 1}
+        ui-rules-fn {:entity/type :entity.type/symbol :symbol/id "symbol:ui-rules"
+                     :symbol/name "rules"
+                     :symbol/qualified-name "cl-viz.ui.date-commands/rules"
+                     :symbol/kind :symbol.kind/function :symbol/file (:file/id ui-file)
+                     :symbol/platform :cljs :symbol/analyzer :test
+                     :symbol/scope :scope/top-level :symbol/role :role/definition
+                     :symbol/indexable? true
+                     :symbol/literals ":date-command-rules"
+                     :symbol/body-terms "rules date command rules settings store"
+                     :source/start-line 1 :source/start-column 1
+                     :source/end-line 5 :source/end-column 1}]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph backend-file [normalize-fn])
+      (store/replace-file! graph ui-file [ui-rules-fn])
+      (is (= "symbol:normalize"
+             (:id (first (query/symbols graph "DATE_COMMAND_RULES" 10)))))
+      (is (= "symbol:normalize"
+             (:id (first (query/symbols graph ":date-command-rules" 10))))))))

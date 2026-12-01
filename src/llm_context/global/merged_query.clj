@@ -122,6 +122,7 @@
                           (let [ft (or field-tokens (lexical/symbol-field-tokens rec))
                                 bm25f (lexical/bm25f-score tokens effective-stats weights ft)]
                             {:rec rec
+                             :ft ft
                              :bm25f bm25f
                              :text-sub? text-sub?
                              :exact? exact?
@@ -131,20 +132,18 @@
               vec)
          max-bm25f (reduce max 0.0 (map :bm25f matched))]
      (->> matched
-          (map (fn [{:keys [rec bm25f text-sub? exact? lit? lit-count sub?]}]
+          (map (fn [{:keys [rec ft bm25f text-sub? exact? lit? lit-count sub?]}]
                  (let [norm-bm25f (if (pos? max-bm25f)
                                     (/ (double bm25f) (double max-bm25f))
                                     0.0)
                        shape-bonus (lexical/intent-shape-bonus term rec)
-                       lit-spec (if lit?
-                                  (* 0.25 (lexical/literal-specificity lit-count rec))
-                                  0.0)
                        lit-bonus (+ (* 0.05 (min 3 (max 0 (dec (or lit-count 0)))))
-                                    lit-spec
                                     (if (and lit? (lexical/verbatim-literal-match? term rec))
                                       0.08
                                       0.0))
                        base-score (+ (cond
+                                       lit? (+ (if text-sub? 2.0 0.0)
+                                               (lexical/corpus-flat-coverage tokens weights ft))
                                        (pos? bm25f) (+ (if text-sub? 0.25 0.0) norm-bm25f)
                                        text-sub? 1.0
                                        sub? 0.5
@@ -208,11 +207,11 @@
            (mapv (fn [h]
                    (let [ft (lexical/symbol-field-tokens h)
                          bm25f (lexical/bm25f-score terms corpus-stats weights ft)]
-                     {:h h :bm25f bm25f}))
+                     {:h h :ft ft :bm25f bm25f}))
                  combined)
            max-bm25f (reduce max 0.0 (map :bm25f scored-prelim))]
        (->> scored-prelim
-            (map (fn [{:keys [h bm25f]}]
+            (map (fn [{:keys [h ft bm25f]}]
                    (let [exact? (lexical/exact-identifier-match? term h)
                          lit-count (lexical/exact-literal-match-count term h)
                          lit? (pos? lit-count)
@@ -230,18 +229,18 @@
                                       (/ (double bm25f) (double max-bm25f))
                                       0.0)
                          shape-bonus (lexical/intent-shape-bonus term h)
-                         lit-spec (if lit?
-                                    (* 0.25 (lexical/literal-specificity lit-count h))
-                                    0.0)
                          lit-bonus (+ (* 0.05 (min 3 (max 0 (dec lit-count))))
-                                      lit-spec
                                       (if (and lit? (lexical/verbatim-literal-match? term h))
                                         0.08
                                         0.0))
-                         blended (+ (* 0.85 norm-bm25f)
-                                    (* 0.15 (/ 1.0 (inc (double (::rank h)))))
-                                    lit-bonus
-                                    shape-bonus)
+                         blended (if lit?
+                                   (+ (lexical/corpus-flat-coverage terms weights ft)
+                                      (* 0.15 (/ 1.0 (inc (double (::rank h)))))
+                                      lit-bonus
+                                      shape-bonus)
+                                   (+ (* 0.85 norm-bm25f)
+                                      (* 0.15 (/ 1.0 (inc (double (::rank h)))))
+                                      shape-bonus))
                          score (if (or exact? lit?)
                                  blended
                                  (->> blended
