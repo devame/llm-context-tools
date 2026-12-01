@@ -8,7 +8,7 @@ FIXTURE_DIR="$ROOT_DIR/quality/release-corpus"
 CHECKER="$ROOT_DIR/script/verify-release-graph.clj"
 EXPECTED_VERSION=${EXPECTED_VERSION:-$(sed -n 's/^(def value "\(.*\)")$/\1/p' \
   "$ROOT_DIR/src/llm_context/version.clj")}
-EXPECTED_GRAPH_FORMAT=4
+EXPECTED_GRAPH_FORMAT=5
 
 [[ "$EXPECTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "could not determine the repository release version" >&2

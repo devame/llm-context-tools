@@ -32,7 +32,7 @@
 (deftest full-replacement-preserves-only-compatible-semantic-state
   (let [settings (config/defaults)
         analyzers {:clj-kondo {:configuration-fingerprint "config:a"}}
-        active {:llm-context/graph-format 4
+        active {:llm-context/graph-format 5
                 :llm-context/analyzer-version "2025.10.23"
                 :llm-context/analyzer-configuration-fingerprint "config:a"
                 :llm-context/semantic-fingerprint-version 1

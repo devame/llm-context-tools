@@ -3,8 +3,8 @@
             [clojure.string :as str]
             [llm-context.lexical :as lexical]))
 
-(def graph-format-version 4)
-(def search-schema-version 3)
+(def graph-format-version 5)
+(def search-schema-version 4)
 
 (def entity-types #{:entity.type/file :entity.type/symbol :entity.type/edge
                     :entity.type/reference :entity.type/topic
@@ -339,24 +339,34 @@
          distinct
          (str/join "\n"))))
 
-(defn symbol-search-grams
-  "Return deterministic one-, two-, and three-character grams for bounded
-  identifier substring and typo candidate selection."
+(defn symbol-name-search-text
+  "Build the identifier full-text document stored for a symbol (raw and
+  normalized symbol/qualified names, split words, and stems) for native
+  Datalevin prefix and fuzzy `symbol-names` search."
   [symbol]
-  (->> ((juxt :symbol/name :symbol/qualified-name) symbol)
-       (filter #(and (string? %) (seq %)))
-       (map str/lower-case)
-       (mapcat (fn [value]
-                 (for [width (range 1 (inc (min 3 (count value))))
-                       start (range (inc (- (count value) width)))]
-                   (subs value start (+ start width)))))
-       set))
+  (let [raw-values (->> ((juxt :symbol/name :symbol/qualified-name) symbol)
+                        (filter #(and (string? %) (seq %))))
+        expanded (mapcat (fn [value] [value (normalized-identifier value)]) raw-values)
+        tokens (->> raw-values
+                    (mapcat lexical/words)
+                    (remove str/blank?)
+                    distinct)
+        stems (->> tokens
+                   (map lexical/stem)
+                   (remove str/blank?)
+                   distinct)
+        joined-words (when (seq tokens) (str/join " " tokens))
+        joined-stems (when (seq stems) (str/join " " stems))]
+    (->> (concat expanded [joined-words joined-stems])
+         (remove str/blank?)
+         distinct
+         (str/join "\n"))))
 
 (defn with-symbol-search-text [entity]
   (if (= :entity.type/symbol (:entity/type entity))
     (assoc entity
            :symbol/search-text (symbol-search-text entity)
-           :symbol/search-grams (symbol-search-grams entity))
+           :symbol/name-search-text (symbol-name-search-text entity))
     entity))
 
 (defn with-derived-attributes [entity]
@@ -396,7 +406,8 @@
                               :db/index true}
    :semantic.dirty/created-at {:db/valueType :db.type/long}
    :semantic.dirty/last-error-at {:db/valueType :db.type/long}
-   :semantic.dirty/last-error {:db/valueType :db.type/string}
+   :semantic.dirty/last-error {:db/valueType :db.type/string
+                               :db/noindex true}
 
    :semantic.job/id {:db/valueType :db.type/string
                      :db/unique :db.unique/identity}
@@ -420,7 +431,8 @@
                               :db/index true}
    :semantic.job/accepted-at {:db/valueType :db.type/long
                               :db/index true}
-   :semantic.job/last-error {:db/valueType :db.type/string}
+   :semantic.job/last-error {:db/valueType :db.type/string
+                             :db/noindex true}
    :semantic.job/updated-at {:db/valueType :db.type/long}
 
    :semantic.indexed/id {:db/valueType :db.type/string
@@ -446,7 +458,8 @@
                               :db/index true}
    :semantic.watermark/last-success-at {:db/valueType :db.type/long}
    :semantic.watermark/last-error-at {:db/valueType :db.type/long}
-   :semantic.watermark/last-error {:db/valueType :db.type/string}
+   :semantic.watermark/last-error {:db/valueType :db.type/string
+                                   :db/noindex true}
    :semantic.watermark/graph-revision {:db/valueType :db.type/string}
    :semantic.watermark/index-generation {:db/valueType :db.type/string}
 
@@ -489,19 +502,26 @@
                      :db/index true}
    :symbol/macro? {:db/valueType :db.type/boolean
                    :db/index true}
-   :symbol/arglists {:db/valueType :db.type/string}
+   :symbol/arglists {:db/valueType :db.type/string
+                     :db/noindex true}
    :symbol/file {:db/valueType :db.type/ref
                  :db/index true}
-   :symbol/signature {:db/valueType :db.type/string}
-   :symbol/doc {:db/valueType :db.type/string}
-   :symbol/literals {:db/valueType :db.type/string}
-   :symbol/body-terms {:db/valueType :db.type/string}
+   :symbol/signature {:db/valueType :db.type/string
+                      :db/noindex true}
+   :symbol/doc {:db/valueType :db.type/string
+                :db/noindex true}
+   :symbol/literals {:db/valueType :db.type/string
+                     :db/noindex true}
+   :symbol/body-terms {:db/valueType :db.type/string
+                       :db/noindex true}
    :symbol/search-text {:db/valueType :db.type/string
+                        :db/noindex true
                         :db/fulltext true
                         :db.fulltext/domains ["symbols"]}
-   :symbol/search-grams {:db/valueType :db.type/string
-                         :db/cardinality :db.cardinality/many
-                         :db/index true}
+   :symbol/name-search-text {:db/valueType :db.type/string
+                             :db/noindex true
+                             :db/fulltext true
+                             :db.fulltext/domains ["symbol-names"]}
 
    :edge/id {:db/valueType :db.type/string
              :db/unique :db.unique/identity}
@@ -570,6 +590,7 @@
    :aggregate/analyzer {:db/valueType :db.type/keyword
                         :db/index true}
    :aggregate/search-text {:db/valueType :db.type/string
+                           :db/noindex true
                            :db/fulltext true
                            :db.fulltext/domains ["aggregates"]}
 
@@ -600,4 +621,5 @@
    :source/end-column {:db/valueType :db.type/long}
    :source/start-byte {:db/valueType :db.type/long}
    :source/end-byte {:db/valueType :db.type/long}
-   :source/snippet {:db/valueType :db.type/string}})
+   :source/snippet {:db/valueType :db.type/string
+                    :db/noindex true}})

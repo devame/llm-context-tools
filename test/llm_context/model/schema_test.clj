@@ -74,15 +74,19 @@
     (is (clojure.string/includes? text "evaluat"))
     (is (clojure.string/includes? text "pars"))))
 
-(deftest symbol-search-grams-cover-short-and-qualified-substrings
-  (let [grams (schema/symbol-search-grams
-               {:symbol/name "safeFields"
-                :symbol/qualified-name "sample.edn/safe-fields!"})]
-    (is (contains? grams "s"))
-    (is (contains? grams "fi"))
-    (is (contains? grams "saf"))
-    (is (contains? grams "/sa"))
-    (is (not-any? #(> (count %) 3) grams))))
+(deftest symbol-name-search-text-covers-normalized-names-and-stems
+  (let [text (schema/symbol-name-search-text
+              {:symbol/name "safeFields"
+               :symbol/qualified-name "sample.edn/safe-fields!"})]
+    (is (clojure.string/includes? text "safeFields"))
+    (is (clojure.string/includes? text "safe fields"))
+    (is (clojure.string/includes? text "sample edn safe fields"))
+    (is (clojure.string/includes? text "safe field")))
+  (doseq [attr [:symbol/arglists :symbol/signature :symbol/doc :symbol/literals
+                :symbol/body-terms :symbol/search-text :symbol/name-search-text
+                :aggregate/search-text :source/snippet]]
+    (is (true? (get-in schema/datalevin-schema [attr :db/noindex]))))
+  (is (nil? (:symbol/search-grams schema/datalevin-schema))))
 
 (deftest diagnostic-references-are-not-traversable-edges
   (let [reference {:entity/type :entity.type/reference
@@ -104,8 +108,8 @@
                    :edge/confidence 0.0
                    :edge/evidence :tree-sitter-syntax})))))
 
-(deftest graph-format-four-has-explicit-symbol-aggregate-and-range-contracts
-  (is (= 4 schema/graph-format-version))
+(deftest graph-format-five-has-explicit-symbol-aggregate-and-range-contracts
+  (is (= 5 schema/graph-format-version))
   (testing "semantic symbols cannot silently omit their role or scope"
     (is (thrown? clojure.lang.ExceptionInfo
                  (schema/validate-entity!

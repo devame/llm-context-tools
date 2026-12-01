@@ -519,7 +519,7 @@
                     [?s :symbol/kind ?k]
                     [(contains? #{:symbol.kind/namespace :symbol.kind/module} ?k)]
                     [?s :symbol/id ?sid]
-                    [?s :symbol/doc ?doc]]
+                    [(get-else $ ?s :symbol/doc "") ?doc]]
                   db file-eid)]
     (some->> rows
              (sort-by first)
