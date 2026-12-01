@@ -136,13 +136,13 @@
                              :llm_file_id "file:src/a.clj"
                              :llm_document_hash "sha256:document"
                              :llm_model_revision (:model-revision settings)
-                             :llm_document_version 4
+                             :llm_document_version 5
                              :llm_chunk_index 0
                              :llm_chunk_count 1}]})])
          requests)]
     (is (= [(dissoc document-chunk :text)]
            (index/indexed-documents client ["symbol:a" "symbol:b"])))
-    (is (= "/indices/llm-context-v4/metadata/get"
+    (is (= "/indices/llm-context-v5/metadata/get"
            (:path (first @requests))))
     (is (= "llm_symbol_id IN (?, ?)"
            (get-in (first @requests) [:body :condition])))))

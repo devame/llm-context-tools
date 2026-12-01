@@ -37,8 +37,8 @@
                 :llm-context/analyzer-configuration-fingerprint "config:a"
                 :llm-context/semantic-fingerprint-version 1
                 :llm-context/janet-catalog-version 1
-                :llm-context/semantic-document-version 4
-                :llm-context/semantic-index-name "llm-context-v4"}
+                :llm-context/semantic-document-version 5
+                :llm-context/semantic-index-name "llm-context-v5"}
         reset-count (atom 0)
         persist! (fn [metadata]
                    (with-redefs [store/graph-metadata (constantly metadata)

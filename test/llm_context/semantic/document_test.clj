@@ -17,10 +17,10 @@
 (def lateon
   (get-in (config/defaults) [:semantic :lateon-code]))
 
-(deftest semantic-document-contract-is-version-four
-  (is (= 4 document/current-document-version))
-  (is (= 4 (:document-version lateon)))
-  (is (= "llm-context-v4" (:index-name lateon))))
+(deftest semantic-document-contract-is-version-five
+  (is (= 5 document/current-document-version))
+  (is (= 5 (:document-version lateon)))
+  (is (= "llm-context-v5" (:index-name lateon))))
 
 (defn file [path source language]
   {:entity/type :entity.type/file
@@ -260,7 +260,7 @@
       (store/replace-file! graph file symbols)
       (store/write-graph-metadata!
        graph {:analyzer-name "fixture" :analyzer-version "1"
-              :janet-catalog-version "1" :semantic-document-version 4
+              :janet-catalog-version "1" :semantic-document-version 5
               :semantic-index-name "fixture"})
       (:counts
        (db-support/with-operation-counts
@@ -289,7 +289,7 @@
   (let [small (document-build-operation-counts 10)
         large (document-build-operation-counts 200)]
     (is (= small large))
-    (is (= 8 (:query large)))
+    (is (= 9 (:query large)))
     (is (= 1 (:pull large)))
     (is (= 1 (:pull-many large)))
     (is (zero? (:transact large)))))
@@ -510,3 +510,73 @@
           (is (= 1 (:reused-count after)))
           (is (= 2 (:delta-doc-count after)))
           (is (identical? after cached)))))))
+
+(deftest compact-tail-header-drops-verbose-metadata-on-continuation-chunks
+  (let [lines (map #(str "  (step-" % " x \"payload-" % "\")\n") (range 28))
+        source (str "(defn pipeline [x]\n" (apply str lines) "  x)")
+        f (file "src/pipeline.clj" source :language/clojure)
+        sym (assoc (symbol-entity f "symbol:pipeline" "pipeline" 1 1 30 5)
+                   :symbol/doc "Long pipeline documentation explaining orchestration details."
+                   :symbol/qualified-name "sample/pipeline")
+        rels [{:kind :edge.kind/calls :target "sample/validate-input"}
+              {:kind :edge.kind/calls :target "sample/emit-output"}]
+        settings (assoc lateon :max-document-bytes 500 :chunk-overlap-lines 1)
+        built (document/build settings sym f source rels []
+                              {:called-by ["sample/api-entry"]
+                               :effects ["io/write"]})
+        chunks (:chunks built)
+        c0 (:text (first chunks))
+        c1 (:text (second chunks))
+        body-of (fn [chunk-text]
+                  (second (str/split chunk-text #"\n\nSource:\n" 2)))]
+    (is (< 1 (count chunks)))
+    (is (every? #(<= (count (.getBytes ^String (:text %)
+                                      java.nio.charset.StandardCharsets/UTF_8))
+                     (:max-document-bytes settings))
+                chunks))
+    (is (str/includes? c0 "Documentation: Long pipeline"))
+    (is (str/includes? c0 "Calls: sample/emit-output, sample/validate-input"))
+    (is (str/includes? c0 "Called by: sample/api-entry"))
+    (is (not (str/includes? c1 "Documentation:")))
+    (is (not (str/includes? c1 "Calls:")))
+    (is (not (str/includes? c1 "Called by:")))
+    (is (str/includes? c1 "Qualified name: sample/pipeline"))
+    (is (str/includes? c1 "Chunk: 2/"))
+    (is (> (count (body-of c1)) (count (body-of c0))))))
+
+(deftest thin-dispatcher-callee-summaries-respect-size-kind-and-limit
+  (let [short-src "(defn dispatch [x]\n  (helper x))"
+        short-file (file "src/dispatch.clj" short-src :language/clojure)
+        short-sym (assoc (symbol-entity short-file "symbol:dispatch" "dispatch" 1 1 2 14)
+                         :symbol/qualified-name "sample/dispatch")
+        long-lines (mapv #(str "  (let [v" % " (str \"long-padding-value-for-threshold-" % "\")] v" % ")")
+                         (range 27))
+        long-src (str "(defn monolithic [x]\n" (str/join "\n" long-lines) "\n  x)")
+        long-file (file "src/mono.clj" long-src :language/clojure)
+        long-sym (assoc (symbol-entity long-file "symbol:mono" "monolithic" 1 1 29 5)
+                        :symbol/qualified-name "sample/monolithic")
+        ns-sym (assoc (symbol-entity short-file "symbol:ns" "sample" 1 1 2 14)
+                      :symbol/kind :symbol.kind/namespace
+                      :symbol/qualified-name "sample")
+        summaries (mapv #(document/format-callee-summary
+                         {:qualified-name (str "sample/fn-" %)
+                          :doc (str "Step " % " handler.")})
+                        (reverse (range 8)))
+        short-doc (document/build lateon short-sym short-file short-src [] []
+                                  {:callee-summaries summaries})
+        long-doc (document/build lateon long-sym long-file long-src [] []
+                                 {:callee-summaries summaries})
+        ns-doc (document/build lateon ns-sym short-file short-src [] []
+                               {:callee-summaries summaries})
+        short-text (get-in short-doc [:chunks 0 :text])
+        long-text (get-in long-doc [:chunks 0 :text])
+        ns-text (get-in ns-doc [:chunks 0 :text])]
+    (is (true? (document/thin-dispatcher? short-sym short-src)))
+    (is (false? (document/thin-dispatcher? long-sym long-src)))
+    (is (false? (document/thin-dispatcher? ns-sym short-src)))
+    (is (str/includes? short-text "Callee summaries:\n"))
+    (is (str/includes? short-text "sample/fn-0: Step 0 handler."))
+    (is (str/includes? short-text "sample/fn-5: Step 5 handler."))
+    (is (not (str/includes? short-text "sample/fn-6")))
+    (is (not (str/includes? long-text "Callee summaries:")))
+    (is (not (str/includes? ns-text "Callee summaries:")))))

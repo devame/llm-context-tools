@@ -47,10 +47,10 @@
    :quantization :auto
    :cuda-library-paths []
    :index-path ".llm-context/semantic/next-plaid"
-   :index-name "llm-context-v4"
+   :index-name "llm-context-v5"
    :nbits 4
    :start-from-scratch 0
-   :document-version 4
+   :document-version 5
    :max-document-bytes 6000
    :chunk-overlap-lines 8
    :pool-factor 2

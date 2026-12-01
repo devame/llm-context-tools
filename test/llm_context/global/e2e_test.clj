@@ -423,7 +423,7 @@
                 proj (project/context (str local-ws))
                 settings (config/defaults)
                 sem-index-dir (.resolve (.resolve local-ws ".llm-context/semantic/next-plaid")
-                                        "llm-context-v4")
+                                        "llm-context-v5")
                 router-index-dir (.resolve (.resolve local-ws ".llm-context/query-router/next-plaid")
                                            "llm-context-query-shapes-v1")
                 chunk-meta (.resolve sem-index-dir "0.metadata.json")
@@ -451,7 +451,7 @@
                     :file-id fid
                     :document-hash "sha256:0000000000000000000000000000000000000000000000000000000000000000"
                     :model-revision (get-in settings [:semantic :lateon-code :model-revision])
-                    :document-version (get-in settings [:semantic :lateon-code :document-version] 4)
+                    :document-version (get-in settings [:semantic :lateon-code :document-version] 5)
                     :chunk-count 1
                     :updated-at now}))
                 (semantic-state/record-watermark!
@@ -503,7 +503,7 @@
                       wm (semantic-state/watermark global-g :lateon-code)]
                   (is (= (:semantic-index-name imported)
                          (:llm-context/semantic-index-name meta)))
-                  (is (not= "llm-context-v4" (:llm-context/semantic-index-name meta)))
+                  (is (not= "llm-context-v5" (:llm-context/semantic-index-name meta)))
                   (is (= :idle (:semantic.watermark/state wm)))
                   (is (= "gen-import-test-1" (:semantic.watermark/index-generation wm)))
                   (is (nil? (:semantic.watermark/last-error wm)))
@@ -1015,3 +1015,100 @@
     (is (< (Math/abs (- (* 1.0 0.878) (:score (last scaled-large)))) 1e-6))
     (is (< (Math/abs (- 3.0 (:score (first custom-scaled)))) 1e-6))
     (is (= small-ov (merged-query/calibrate-overlay-semantic-scores [] small-ov)))))
+
+(deftest v5-thin-dispatcher-base-and-overlay-document-hash-parity
+  (let [tmp (temp-dir "llm-context-e2e-v5-parity-")
+        rt (.resolve tmp "rt")
+        dd (.resolve tmp "dd")]
+    (try
+      (let [bare (.resolve tmp "origin.git")
+            seed (.resolve tmp "seed")
+            ws-a (.resolve tmp "ws-a")
+            ws-c (.resolve tmp "ws-c")
+            docs-atom (atom {})
+            search-calls (atom [])
+            encoded-docs (atom [])
+            client (scoring-semantic-client docs-atom search-calls)
+            encode-fn (fn [texts opts]
+                        (when (= :document (:input-type opts))
+                          (swap! encoded-docs into texts))
+                        (deterministic-encode-fn texts opts))
+            settings (-> (config/defaults)
+                         (assoc-in [:semantic :providers] [:lateon-code])
+                         (assoc-in [:semantic :lateon-code :enabled] true)
+                         (assoc-in [:semantic :lateon-code :idle-poll-ms] 50)
+                         (assoc-in [:context :query-router :enabled] false)
+                         (assoc-in [:context :candidate-reranker :enabled] false))]
+        (Files/createDirectories bare (make-array FileAttribute 0))
+        (git! bare "init" "--bare" "-b" "main")
+        (git! tmp "clone" (str bare) (str seed))
+        (configure-git-user! seed)
+        (Files/createDirectories (.resolve seed "src/app") (make-array FileAttribute 0))
+        (spit (str (.resolve seed "src/app/callee.clj"))
+              (str "(ns app.callee)\n\n"
+                   "(defn verify-hmac-bearer\n"
+                   "  \"Verify cryptographic HMAC bearer signature.\"\n"
+                   "  [tok]\n"
+                   "  tok)\n"))
+        (spit (str (.resolve seed "src/app/dispatch.clj"))
+              (str "(ns app.dispatch\n"
+                   "  (:require [app.callee :as callee]))\n\n"
+                   "(defn route-auth\n"
+                   "  \"Dispatch auth token check.\"\n"
+                   "  [tok]\n"
+                   "  (callee/verify-hmac-bearer tok))\n\n"
+                   "(defn sibling-flag [] :v1)\n"))
+        (git! seed "add" ".")
+        (git! seed "commit" "-m" "initial")
+        (git! seed "push" "-u" "origin" "main")
+        (doseq [c [ws-a ws-c]]
+          (git! tmp "clone" (str bare) (str c))
+          (configure-git-user! c))
+        (with-test-daemon rt dd
+          {:settings settings
+           :encode-fn encode-fn
+           :runtime-factory (fn [_ _]
+                              {:status :ready
+                               :client client
+                               :client-for-index (fn [_] client)
+                               :endpoint "http://127.0.0.1:0"
+                               :inference {:accelerator :cpu :quantization :int8}})}
+          (fn [_]
+            (req (str rt) ws-c {:op :query :subcommand "stats" :args []})
+            (let [deadline (+ (System/currentTimeMillis) 15000)]
+              (loop []
+                (let [st (req (str rt) ws-c {:op :semantic-status})]
+                  (when-not (and (= :complete (get-in st [:value :completeness]))
+                                 (>= (get-in st [:value :indexed] 0) 5))
+                    (when (>= (System/currentTimeMillis) deadline)
+                      (throw (ex-info "Timed out waiting for base semantic indexing in v5 parity test" st)))
+                    (Thread/sleep 50)
+                    (recur)))))
+            ;; Untouched thin dispatcher route-auth calls callee/verify-hmac-bearer in base DB;
+            ;; editing sibling-flag puts dispatch.clj in overlay and must reuse route-auth's v5 hash.
+            (spit (str (.resolve ws-a "src/app/dispatch.clj"))
+                  (str "(ns app.dispatch\n"
+                       "  (:require [app.callee :as callee]))\n\n"
+                       "(defn route-auth\n"
+                       "  \"Dispatch auth token check.\"\n"
+                       "  [tok]\n"
+                       "  (callee/verify-hmac-bearer tok))\n\n"
+                       "(defn sibling-flag [] :v2)\n"))
+            (reset! encoded-docs [])
+            (let [res (req (str rt) ws-a
+                           {:op :query :subcommand "search"
+                            :args ["cryptographic hmac bearer signature" "--mode" "lateon-only" "--explain"]})
+                  hits (get-in res [:value :results])
+                  ret (get-in res [:value :retrieval])
+                  route-hit (first (filter #(= "app.dispatch/route-auth" (:qualified-name %)) hits))]
+              (is (= :complete (:overlay-semantic-freshness ret)))
+              ;; app.dispatch namespace + route-auth reuse exact base v5 hashes
+              (is (>= (:overlay-reused-base-symbols ret) 2))
+              ;; Only modified sibling-flag needed delta encoding
+              (is (= 1 (count @encoded-docs)))
+              (is (str/includes? (first @encoded-docs) "sibling-flag"))
+              ;; Thin dispatcher route-auth is discoverable via callee summary docstring via base LateOn
+              (is route-hit "Expected route-auth hit via v5 callee summary enrichment")
+              (is (contains? (:matched-by route-hit) :lateon))))))
+      (finally
+        (delete-tree! tmp)))))

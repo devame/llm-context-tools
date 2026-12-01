@@ -48,7 +48,12 @@
        (take 8)
        vec))
 
-(def current-document-version 4)
+(def current-document-version 5)
+
+(def ^:private thin-dispatcher-max-lines 25)
+(def ^:private thin-dispatcher-max-bytes 900)
+(def ^:private max-callee-summaries 6)
+(def ^:private callee-summary-max-chars 80)
 
 (def ^:private legacy-excluded-symbol-kinds
   #{:symbol.kind/module :symbol.kind/namespace})
@@ -140,10 +145,63 @@
                (str ", ... " (- member-count (count shown)) " omitted")))]))
    aggregates))
 
+(defn thin-dispatcher?
+  "True for non-container symbols whose extracted body is at most 25 lines or
+  at most 900 UTF-8 bytes, eligible for compact callee docstring enrichment."
+  [symbol body]
+  (and (not (contains? container-kinds (:symbol/kind symbol)))
+       (let [text (or body "")]
+         (or (<= (count (str/split-lines text)) thin-dispatcher-max-lines)
+             (<= (utf8-size text) thin-dispatcher-max-bytes)))))
+
+(defn format-callee-summary
+  "Format one deterministic compact callee summary (`qualified-name: brief`) from
+  the target's docstring or signature, or nil when neither adds detail."
+  [{:keys [qualified-name doc signature]}]
+  (when-let [qname (some-> qualified-name str/trim not-empty)]
+    (let [clean (fn [s max-len]
+                  (when-let [t (some-> s str/trim not-empty)]
+                    (let [collapsed (str/replace t #"\s+" " ")
+                          first-sent (second (re-find #"^(.+?[.!?])(?:\s|$)" collapsed))
+                          picked (or (when (and first-sent (<= (count first-sent) (count collapsed)))
+                                       first-sent)
+                                     collapsed)]
+                      (if (> (count picked) max-len)
+                        (str (subs picked 0 (- max-len 3)) "...")
+                        picked))))
+          brief (or (clean doc callee-summary-max-chars)
+                    (clean signature callee-summary-max-chars))]
+      (when brief
+        (str qname ": " brief)))))
+
+(defn- callee-summary-lines [callee-summaries]
+  (let [shown (->> callee-summaries
+                   (remove str/blank?)
+                   distinct
+                   sort
+                   (take max-callee-summaries)
+                   vec)]
+    (when (seq shown)
+      [(str "Callee summaries:\n"
+            (str/join "\n" (map #(str "  " %) shown)))])))
+
+(defn- compact-tail-header
+  "Compact metadata header repeated on tail chunks (`index > 0`), preserving
+  symbol identity without duplicating verbose docstrings or call lists."
+  [symbol file]
+  (->> [(label-value "Language" (language-name (:file/language file)))
+        (label-value "Kind" (some-> (:symbol/kind symbol) name
+                                    (str/replace #"^symbol.kind/" "")))
+        (label-value "Qualified name" (:symbol/qualified-name symbol))
+        (label-value "File" (:file/path file))
+        (label-value "Signature" (:symbol/signature symbol))]
+       (remove nil?)
+       (str/join "\n")))
+
 (defn- document-header
   ([symbol file relationships aggregates]
    (document-header symbol file relationships aggregates nil))
-  ([symbol file relationships aggregates {:keys [module-doc called-by effects]}]
+  ([symbol file relationships aggregates {:keys [module-doc called-by effects callee-summaries]}]
    (->> (concat
          [(label-value "Language" (language-name (:file/language file)))
           (label-value "Kind" (some-> (:symbol/kind symbol) name
@@ -162,6 +220,7 @@
                        (when (seq called-by) (str/join ", " called-by)))
           (label-value "Effects"
                        (when (seq effects) (str/join ", " effects)))]
+         (callee-summary-lines callee-summaries)
          (aggregate-lines aggregates))
         (remove nil?)
         (str/join "\n"))))
@@ -205,12 +264,13 @@
              suffix)
         (first (split-long-piece metadata limit))))))
 
-(defn- chunk-pieces [pieces limit overlap]
+(defn- chunk-pieces [pieces limit-0 limit-tail overlap]
   (loop [start 0
          chunks []]
     (if (>= start (count pieces))
       chunks
-      (let [end (loop [index start
+      (let [limit (if (empty? chunks) limit-0 limit-tail)
+            end (loop [index start
                        size 0]
                   (if (< index (count pieces))
                     (let [piece-size (utf8-size (nth pieces index))]
@@ -224,12 +284,9 @@
                          (max (inc start) (- end overlap)))]
         (recur next-start (conj chunks chunk))))))
 
-(defn- render-chunks [header source {:keys [max-document-bytes
-                                             chunk-overlap-lines]}]
+(defn- render-chunks [header tail-header source {:keys [max-document-bytes
+                                                          chunk-overlap-lines]}]
   (let [separator "\n\nSource:\n"
-        ;; Preserve every header that already fit document version 3. Only
-        ;; previously unindexable metadata is capped, reserving a useful source
-        ;; window without rehashing existing valid documents.
         source-reserve (min 512 (max 1 (quot max-document-bytes 4)))
         existing-header-limit (- max-document-bytes (utf8-size separator) 65)
         header-limit (if (<= (utf8-size header) existing-header-limit)
@@ -240,20 +297,29 @@
         _ (when-not (pos? header-limit)
             (throw (ex-info "Semantic document byte limit is too small"
                             {:max-document-bytes max-document-bytes})))
-        header (bounded-metadata header header-limit)
-        prefix (str header separator)
-        ;; Reserve enough space for a stable chunk annotation even when the
-        ;; total chunk count has several digits.
-        source-limit (- max-document-bytes (utf8-size prefix) 64)]
-    (let [pieces (source-pieces source source-limit)
+        header-0 (bounded-metadata header header-limit)
+        prefix-0 (str header-0 separator)
+        source-limit-0 (- max-document-bytes (utf8-size prefix-0) 64)
+        tail-raw (or tail-header "")
+        tail-limit (if (<= (utf8-size tail-raw) existing-header-limit)
+                     existing-header-limit
+                     (min 2048
+                          (- max-document-bytes (utf8-size separator) 64
+                             source-reserve)))
+        tail-header-bounded (bounded-metadata tail-raw tail-limit)
+        prefix-tail (str tail-header-bounded separator)
+        source-limit-tail (- max-document-bytes (utf8-size prefix-tail) 64)
+        piece-limit (max 1 (min source-limit-0 source-limit-tail))]
+    (let [pieces (source-pieces source piece-limit)
           bodies (if (seq pieces)
-                   (chunk-pieces pieces source-limit chunk-overlap-lines)
+                   (chunk-pieces pieces source-limit-0 source-limit-tail chunk-overlap-lines)
                    [""])
           total (count bodies)]
       (mapv (fn [index body]
-              (let [annotation (when (> total 1)
+              (let [chunk-header (if (zero? index) header-0 tail-header-bounded)
+                    annotation (when (> total 1)
                                  (str "Chunk: " (inc index) "/" total "\n"))]
-                (str header "\n"
+                (str chunk-header "\n"
                      annotation
                      "\nSource:\n"
                      body)))
@@ -280,8 +346,12 @@
                {:configured-version (:document-version lateon)
                 :required-version current-document-version})))
    (let [body (extract-range source symbol)
-         header (document-header symbol file relationships aggregates enrichment)
-         chunks (render-chunks header body lateon)
+         effective-enrichment (cond-> (or enrichment {})
+                                (not (thin-dispatcher? symbol body))
+                                (dissoc :callee-summaries))
+         header (document-header symbol file relationships aggregates effective-enrichment)
+         tail-header (compact-tail-header symbol file)
+         chunks (render-chunks header tail-header body lateon)
          hash (document-hash lateon chunks)
          total (count chunks)]
     {:symbol-id (:symbol/id symbol)
@@ -479,6 +549,40 @@
                        (production-caller-qnames
                         (map (fn [[_ q p]] [q p]) rows))]))))))
 
+(defn- callee-summaries-for-symbols
+  "Batch-load compact outgoing callee summaries for all symbols in a file in
+  constant database cardinality."
+  [db symbol-ids]
+  (if-not (seq symbol-ids)
+    {}
+    (->> (d/q '[:find ?symbol-id ?to-qname ?to-doc ?to-sig
+                :in $ [?symbol-id ...]
+                :where
+                [?from :symbol/id ?symbol-id]
+                [?edge :edge/from ?from]
+                [?edge :edge/kind ?k]
+                [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                [?edge :edge/to ?to]
+                [?to :symbol/id ?to-id]
+                [(not= ?symbol-id ?to-id)]
+                [?to :symbol/qualified-name ?to-qname]
+                [(get-else $ ?to :symbol/doc "") ?to-doc]
+                [(get-else $ ?to :symbol/signature "") ?to-sig]]
+              db (vec symbol-ids))
+         (group-by first)
+         (into {}
+               (map (fn [[sid rows]]
+                      [sid (->> rows
+                                (keep (fn [[_ qname doc sig]]
+                                        (format-callee-summary
+                                         {:qualified-name qname
+                                          :doc doc
+                                          :signature sig})))
+                                distinct
+                                sort
+                                (take max-callee-summaries)
+                                vec)]))))))
+
 (defn- effects-for-symbols [db symbol-ids]
   (if-not (seq symbol-ids)
     {}
@@ -534,6 +638,7 @@
         aggregates (graph-read/aggregates-for-symbols db symbol-ids)
         module-doc (module-doc-for-file db (:db/id file))
         called-by (called-by-for-symbols db symbol-ids)
+        callee-summaries (callee-summaries-for-symbols db symbol-ids)
         effects (effects-for-symbols db symbol-ids)
         results
         (mapv
@@ -546,6 +651,7 @@
                        (get aggregates sid [])
                        {:module-doc module-doc
                         :called-by (get called-by sid)
+                        :callee-summaries (get callee-summaries sid)
                         :effects (get effects sid)})}
                (catch clojure.lang.ExceptionInfo error
                  {:diagnostic
