@@ -61,4 +61,18 @@ Across five graph format iterations (`graph-format-version 5`) and four semantic
 
 ## Offline Ablation Baseline (`bench/retrieval-corpus`)
 
-_Pending initial `clojure -M:ablation --corpus bench/retrieval-corpus/project bench/retrieval-corpus/queries.edn` run during verification._
+Command run cleanly after final edits:
+
+```sh
+clojure -M:ablation --corpus bench/retrieval-corpus/project bench/retrieval-corpus/queries.edn
+```
+
+Observed results (`:corpus-version 2`, `:query-count 24`, `:semantic-channel :offline-placeholder` with neutral `0.0` placeholder semantic scores on the 9-file / 46-symbol synthetic corpus):
+
+- **`:fts-only-baseline`**: `nDCG@10 = 0.973155`, `MRR = 1.0`, `Hit@1 = 1.0`, `Hit@10 = 1.0`
+- **`ablation` baseline** (`default-ranking-weights`): `nDCG@10 = 0.973931`, `MRR = 1.0`, `Hit@1 = 1.0`, `Hit@10 = 1.0`
+- **Measurable positive drop on leave-one-out ablation**:
+  - `:ppr` (`:ppr-weight 0.0`): `nDCG@10 = 0.973217` (`delta-ndcg = -7.149e-4`, `delta-mrr = 0.0`)
+- **`:zero-impact-groups`** (on this small offline fixture): `[:alias-damping :bm25f :caller-centrality :container-damping :contrastive-damping :field-coverage :hub :intent-shape :prf :private-damping :semantic :set-bonus]`
+
+Note: Because `:semantic-channel` is `:offline-placeholder` (`cal-sem = 0.0`) and base lexical RRF already saturates MRR at `1.0` on this 46-symbol fixture, larger multi-repo discrimination should use `clojure -M:ablation --dataset <edn-file>` over captured `--explain` telemetry with live LateOn scores before pruning active ranking signals.
