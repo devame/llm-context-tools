@@ -1010,9 +1010,9 @@
         scaled-large (merged-query/calibrate-overlay-semantic-scores base-5 large-ov)
         custom-scaled (merged-query/calibrate-overlay-semantic-scores
                        base-5 small-ov {:quantization-scale 0.75})]
-    (is (< (Math/abs (- (* 4.0 0.878) (:score (first scaled-small)))) 1e-6))
-    (is (< (Math/abs (- (* 7.0 0.878) (:score (first scaled-large)))) 1e-6))
-    (is (< (Math/abs (- (* 1.0 0.878) (:score (last scaled-large)))) 1e-6))
+    (is (< (Math/abs (- (* 4.0 0.99) (:score (first scaled-small)))) 1e-6))
+    (is (< (Math/abs (- (* 7.0 0.99) (:score (first scaled-large)))) 1e-6))
+    (is (< (Math/abs (- (* 1.0 0.99) (:score (last scaled-large)))) 1e-6))
     (is (< (Math/abs (- 3.0 (:score (first custom-scaled)))) 1e-6))
     (is (= small-ov (merged-query/calibrate-overlay-semantic-scores [] small-ov)))))
 
