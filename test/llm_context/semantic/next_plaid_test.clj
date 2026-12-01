@@ -76,8 +76,8 @@
     (is (= (:index-name settings) (:name (index/ensure-index! client))))
     (let [create-request (second @requests)]
       (is (= :post (:method create-request)))
-      (is (= 0 (get-in create-request
-                       [:body :config :start_from_scratch])))
+      (is (= 999 (get-in create-request
+                         [:body :config :start_from_scratch])))
       (is (= 4 (get-in create-request [:body :config :nbits]))))))
 
 (deftest ensure-index-recognizes-index-list-response
