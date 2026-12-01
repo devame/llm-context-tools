@@ -61,24 +61,33 @@
    "write" "writ" "writes" "writ" "written" "writ" "writing" "writ" "writer" "writ"
    "choose" "choos" "chooses" "choos" "chosen" "choos" "choosing" "choos"})
 
+(defn- undouble [s]
+  (let [len (count s)]
+    (if (> len 3)
+      (let [c (nth s (dec len))]
+        (if (and (= c (nth s (- len 2)))
+                 (not (or (= c \l) (= c \s) (= c \z))))
+          (subs s 0 (dec len))
+          s))
+      s)))
+
 (defn stem
   "Conservative English suffix stripping: dispatched -> dispatch,
   statements -> statement, copies -> copy, running -> run. Words of four
   characters or fewer are left alone."
   [word]
   (let [w (str/lower-case (or word ""))
-        n (count w)
-        undouble (fn [s]
-                   (if (and (> (count s) 3)
-                            (= (nth s (dec (count s))) (nth s (- (count s) 2)))
-                            (not (#{\l \s \z} (last s))))
-                     (subs s 0 (dec (count s)))
-                     s))]
+        n (count w)]
     (or (get code-stem-overrides w)
         (cond
           (<= n 4) w
           (str/ends-with? w "ies") (str (subs w 0 (- n 3)) "y")
-          (re-find #"(sses|xes|ches|shes|zes)$" w) (subs w 0 (- n 2))
+          (or (str/ends-with? w "sses")
+              (str/ends-with? w "xes")
+              (str/ends-with? w "ches")
+              (str/ends-with? w "shes")
+              (str/ends-with? w "zes"))
+          (subs w 0 (- n 2))
           (and (str/ends-with? w "s") (not (str/ends-with? w "ss"))
                (not (str/ends-with? w "us")) (not (str/ends-with? w "is")))
           (subs w 0 (dec n))
@@ -230,6 +239,60 @@
            distinct
            vec))))
 
+(defn- tokenize-lit-query [trimmed]
+  (into []
+        (comp (map #(str/replace % #"^[\"'`(\[]+|[\"'`),\]]+$" ""))
+              (remove str/blank?))
+        (str/split trimmed #"\s+")))
+
+(defn- literal-spellings [s]
+  (let [lower (str/lower-case (str/trim (or s "")))]
+    (when-not (str/blank? lower)
+      (let [bare (str/replace lower #"^:+" "")
+            norm (str/replace bare "_" "-")]
+        (into #{} (remove str/blank?) [lower bare norm])))))
+
+(declare predicate-intent-pattern mutation-intent-pattern conversion-intent-pattern)
+
+(defn prepare-query-matcher
+  "Pre-parse `term` once outside per-candidate scoring loops so identifier,
+  literal, and shape checks reuse normalized strings, token splits, and regexes."
+  [term]
+  (let [raw (str/trim (or term ""))
+        norm (normalize-identifier raw)
+        tokens (when-not (str/blank? raw) (tokenize-lit-query raw))
+        multi? (str/includes? raw " ")
+        lit-inputs (when (seq tokens)
+                     (if multi? (cons raw tokens) tokens))
+        query-spellings (if (seq lit-inputs)
+                          (into #{} (mapcat literal-spellings) lit-inputs)
+                          #{})
+        raw-lit-targets (if (seq lit-inputs)
+                          (into #{} (map str/lower-case) lit-inputs)
+                          #{})]
+    {:raw raw
+     :norm norm
+     :single-token? (and (not (str/blank? raw))
+                         (not (re-find #"\s" raw)))
+     :query-spellings query-spellings
+     :raw-lit-targets raw-lit-targets
+     :pred-intent? (and (not (str/blank? raw))
+                        (boolean (re-find predicate-intent-pattern raw)))
+     :mut-intent? (and (not (str/blank? raw))
+                       (boolean (re-find mutation-intent-pattern raw)))
+     :conv-intent? (and (not (str/blank? raw))
+                        (boolean (re-find conversion-intent-pattern raw)))}))
+
+(defn exact-identifier-match?*
+  "True when pre-parsed `matcher` matches `symbol`'s id, name, or qualified-name."
+  [{:keys [raw norm]} symbol]
+  (and (not (str/blank? raw))
+       (or (= raw (:id symbol))
+           (= raw (:name symbol))
+           (= raw (:qualified-name symbol))
+           (= norm (normalize-identifier (:name symbol)))
+           (= norm (normalize-identifier (:qualified-name symbol))))))
+
 (defn exact-identifier-match?
   "True when `term` matches `symbol`'s id, name, or qualified-name verbatim
   or after case/underscore-to-hyphen normalization."
@@ -243,37 +306,25 @@
              (= norm (normalize-identifier (:name symbol)))
              (= norm (normalize-identifier (:qualified-name symbol)))))))
 
-(defn- literal-spellings [s]
-  (let [lower (str/lower-case (str/trim (or s "")))]
-    (when-not (str/blank? lower)
-      (let [bare (str/replace lower #"^:+" "")
-            norm (str/replace bare "_" "-")]
-        (into #{} (remove str/blank?) [lower bare norm])))))
+(defn exact-literal-match-count*
+  "Count distinct indexed body literals on `symbol` matching pre-parsed `matcher`."
+  [{:keys [query-spellings]} symbol]
+  (if (empty? query-spellings)
+    0
+    (let [lits (literal-tokens symbol)]
+      (if (empty? lits)
+        0
+        (long
+         (count
+          (filter (fn [l]
+                    (some query-spellings (literal-spellings l)))
+                  lits)))))))
 
 (defn exact-literal-match-count
   "Count distinct indexed body literals on `symbol` matching the query or any
   whitespace token in it (case- and :/_/-/normalized)."
   [term symbol]
-  (let [lits (literal-tokens symbol)
-        trimmed (str/trim (or term ""))]
-    (if (or (empty? lits) (str/blank? trimmed))
-      0
-      (let [tokens (into []
-                         (comp (map #(str/replace % #"^[\"'`(\[]+|[\"'`),\]]+$" ""))
-                               (remove str/blank?))
-                         (str/split trimmed #"\s+"))
-            query-spellings (into #{}
-                                  (mapcat literal-spellings)
-                                  (if (str/includes? trimmed " ")
-                                    (cons trimmed tokens)
-                                    tokens))]
-        (if (empty? query-spellings)
-          0
-          (long
-           (count
-            (filter (fn [l]
-                      (some query-spellings (literal-spellings l)))
-                    lits))))))))
+  (exact-literal-match-count* (prepare-query-matcher term) symbol))
 
 (defn exact-literal-match?
   "True when the query or any whitespace token in it matches one of the
@@ -281,23 +332,19 @@
   [term symbol]
   (pos? (exact-literal-match-count term symbol)))
 
+(defn verbatim-literal-match?*
+  "True when any indexed body literal on `symbol` matches pre-parsed `matcher`'s raw targets."
+  [{:keys [raw-lit-targets]} symbol]
+  (when (seq raw-lit-targets)
+    (let [lits (literal-tokens symbol)]
+      (when (seq lits)
+        (boolean (some #(contains? raw-lit-targets (str/lower-case %)) lits))))))
+
 (defn verbatim-literal-match?
   "True when any indexed body literal on `symbol` equals the trimmed query or
   any whitespace token in it case-insensitively before separator normalization."
   [term symbol]
-  (let [lits (literal-tokens symbol)
-        trimmed (str/trim (or term ""))]
-    (when (and (seq lits) (not (str/blank? trimmed)))
-      (let [tokens (into []
-                         (comp (map #(str/replace % #"^[\"'`(\[]+|[\"'`),\]]+$" ""))
-                               (remove str/blank?))
-                         (str/split trimmed #"\s+"))
-            raw-targets (into #{}
-                              (map str/lower-case)
-                              (if (str/includes? trimmed " ")
-                                (cons trimmed tokens)
-                                tokens))]
-        (boolean (some #(contains? raw-targets (str/lower-case %)) lits))))))
+  (verbatim-literal-match?* (prepare-query-matcher term) symbol))
 
 (defn literal-specificity
   "Length-normalized literal concentration in (0, 1] rewarding focused
@@ -328,17 +375,36 @@
          (remove str/blank?)
          vec)))
 
+(defn- build-field-stats [field-tokens]
+  (let [fields (reduce (fn [m [fk toks]]
+                         (if (seq toks)
+                           (assoc m fk {:tokens toks
+                                        :len (count toks)
+                                        :freqs (frequencies toks)
+                                        :set (set toks)})
+                           m))
+                       {}
+                       field-tokens)
+        all-stems (into #{} (mapcat (fn [[_ {:keys [tokens]}]] tokens)) fields)]
+    {:fields fields :all-stems all-stems}))
+
+(defn- field-stats [field-tokens]
+  (if-let [d (::field-stats (meta field-tokens))]
+    (force d)
+    (build-field-stats field-tokens)))
+
 (defn symbol-field-tokens
   "Map field keywords (:name :qname :doc :file :sig :lits :body) to ordered
   vectors of stemmed tokens preserving multiplicity and token adjacency."
   [symbol]
-  {:name (tokenize-field (or (:name symbol) (:symbol/name symbol)) false)
-   :qname (tokenize-field (or (:qualified-name symbol) (:symbol/qualified-name symbol)) false)
-   :doc (tokenize-field (or (:doc symbol) (:symbol/doc symbol)) true)
-   :file (tokenize-field (symbol-file-str symbol) true)
-   :sig (tokenize-field (or (:signature symbol) (:symbol/signature symbol)) false)
-   :lits (tokenize-field (or (:literals symbol) (:symbol/literals symbol)) false)
-   :body (tokenize-field (or (:body-terms symbol) (:symbol/body-terms symbol)) true)})
+  (let [m {:name (tokenize-field (or (:name symbol) (:symbol/name symbol)) false)
+           :qname (tokenize-field (or (:qualified-name symbol) (:symbol/qualified-name symbol)) false)
+           :doc (tokenize-field (or (:doc symbol) (:symbol/doc symbol)) true)
+           :file (tokenize-field (symbol-file-str symbol) true)
+           :sig (tokenize-field (or (:signature symbol) (:symbol/signature symbol)) false)
+           :lits (tokenize-field (or (:literals symbol) (:symbol/literals symbol)) false)
+           :body (tokenize-field (or (:body-terms symbol) (:symbol/body-terms symbol)) true)}]
+    (with-meta m {::field-stats (delay (build-field-stats m))})))
 
 (defn- compute-avgdl [len-sums non-empty]
   (into {}
@@ -483,17 +549,17 @@
   (if (empty? terms)
     0.0
     (let [avgdl (:avgdl corpus-stats)
+          {:keys [fields]} (field-stats field-tokens)
           active-fields
           (keep (fn [[fk weight b]]
-                  (let [toks (get field-tokens fk)]
-                    (when (seq toks)
-                      (let [len (double (count toks))
-                            avg (double (max 1.0 (double (get avgdl fk 1.0))))
-                            norm (+ (- 1.0 (double b)) (* (double b) (/ len avg)))]
-                        {:weight (double weight)
-                         :norm norm
-                         :freqs (frequencies toks)
-                         :toks toks}))))
+                  (when-let [fstat (get fields fk)]
+                    (let [len (double (:len fstat))
+                          avg (double (max 1.0 (double (get avgdl fk 1.0))))
+                          norm (+ (- 1.0 (double b)) (* (double b) (/ len avg)))]
+                      {:weight (double weight)
+                       :norm norm
+                       :freqs (:freqs fstat)
+                       :toks (:tokens fstat)})))
                 bm25f-field-specs)]
       (if-not (seq active-fields)
         0.0
@@ -531,10 +597,7 @@
   [terms idf-weights field-tokens]
   (if (empty? terms)
     0.0
-    (let [field-sets (into {}
-                           (map (fn [[fk _]]
-                                  [fk (set (get field-tokens fk))]))
-                           coverage-field-weights)]
+    (let [{:keys [fields]} (field-stats field-tokens)]
       (loop [remaining terms
              matched 0.0
              total 0.0]
@@ -545,10 +608,10 @@
                 long-t? (>= (count t) 5)
                 best-field (reduce
                             (fn [best [fk fw]]
-                              (let [fset (get field-sets fk)
+                              (let [fset (:set (get fields fk))
                                     fw (double fw)]
                                 (cond
-                                  (<= fw best) best
+                                  (or (nil? fset) (<= fw best)) best
                                   (contains? fset t) fw
                                   (and long-t? (some #(str/starts-with? % t) fset))
                                   (* constants/prefix-coverage-multiplier fw)
@@ -565,7 +628,7 @@
   [terms idf-weights field-tokens]
   (if (empty? terms)
     0.0
-    (let [all-stems (into #{} (mapcat val) field-tokens)]
+    (let [all-stems (:all-stems (field-stats field-tokens))]
       (loop [remaining terms
              matched 0.0
              total 0.0]
@@ -591,6 +654,22 @@
 
 (def ^:private conversion-intent-pattern
   #"(?i)\b(?:convert\w*|transform\w*|turn\w*|serializ\w*|encod\w*|decod\w*|into)\b")
+
+(defn intent-shape-bonus*
+  "Apply pre-parsed intent shape flags from `matcher` to `symbol`."
+  [{:keys [pred-intent? mut-intent? conv-intent?]} symbol]
+  (let [sym-name (str (:name symbol))]
+    (if (str/blank? sym-name)
+      0.0
+      (cond-> 0.0
+        (and pred-intent? (str/ends-with? sym-name "?"))
+        (+ constants/shape-bonus-predicate)
+
+        (and mut-intent? (str/ends-with? sym-name "!"))
+        (+ constants/shape-bonus-mutation)
+
+        (and conv-intent? (str/includes? sym-name "->"))
+        (+ constants/shape-bonus-conversion)))))
 
 (defn intent-shape-bonus
   "Small lexical bonus when query phrasing matches idiomatic Clojure/Janet

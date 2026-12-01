@@ -179,16 +179,13 @@
         ^MethodHandle accept-fn (:accept @libc-handles)
         ^MethodHandle shutdown-fn (:shutdown @libc-handles)
         ^MethodHandle close-fn (:close @libc-handles)
-        accept-arena (Arena/ofShared)
-        accept-errno (.allocate accept-arena capture-state-layout)
+        accept-errno (.allocate (Arena/ofAuto) capture-state-layout)
         resource (reify Closeable
                    (close [_]
                      (when (compare-and-set! closed? false true)
                        (try (.invokeWithArguments shutdown-fn (object-array [(int listen-fd) (int 2)]))
                             (catch Throwable _))
-                       (try (.invokeWithArguments close-fn (object-array [(int listen-fd)]))
-                            (finally
-                              (.close accept-arena))))))]
+                       (.invokeWithArguments close-fn (object-array [(int listen-fd)])))))]
     (->Listener
      resource
      (fn []

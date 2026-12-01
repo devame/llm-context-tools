@@ -25,6 +25,7 @@
   (-file-path [db file-id])
   (-symbol-by-id [db id])
   (-exact-symbols [db term] [db term limit])
+  (-exact-symbols-batch [db terms limit])
   (-symbols-by-ids [db ids])
   (-symbol-summaries-by-ids [db ids])
   (-file-symbols [db file-path])
@@ -34,6 +35,7 @@
   (-outgoing-call-targets [db source-ids visited limit])
   (-topics-by-ids [db ids])
   (-reference-summary [db symbol-ids])
+  (-reference-summaries-by-symbol [db symbol-ids])
   (-effects-for-symbols [db symbol-ids])
   (-production-caller-counts [db symbol-ids])
   (-entry-points [db])
@@ -363,6 +365,40 @@
               rec)))
         (symbol-record (d/pull db symbol-pull [:symbol/id id]))))))
 
+(defn exact-symbols-batch
+  "Resolve exact :symbol/id, :symbol/name, or :symbol/qualified-name matches
+  across `terms` using three batched prepared queries."
+  [db terms limit]
+  (if (satisfies? OverlayReadable db)
+    (-exact-symbols-batch db terms limit)
+    (let [terms (vec (distinct (remove str/blank? terms)))]
+      (if (empty? terms)
+        []
+        (let [eids (->> (concat
+                         (prepared-q db '[:find [?symbol ...]
+                                          :in $ [?term ...]
+                                          :where [?symbol :symbol/id ?term]]
+                                     terms)
+                         (prepared-q db '[:find [?symbol ...]
+                                          :in $ [?term ...]
+                                          :where [?symbol :symbol/name ?term]]
+                                     terms)
+                         (prepared-q db '[:find [?symbol ...]
+                                          :in $ [?term ...]
+                                          :where [?symbol :symbol/qualified-name ?term]]
+                                     terms))
+                        distinct
+                        vec)
+              rec-cache (some-> (canonical-snapshot-cache db) :symbol-records)
+              sorted (->> (if (seq eids) (d/pull-many db symbol-pull eids) [])
+                          (keep symbol-record)
+                          (map (fn [rec]
+                                 (when rec-cache
+                                   (.putIfAbsent ^ConcurrentHashMap rec-cache (:id rec) rec))
+                                 rec))
+                          (sort-by (juxt :qualified-name :id)))]
+          (vec (if limit (take limit sorted) sorted)))))))
+
 (defn exact-symbols
   ([db term]
    (if (satisfies? OverlayReadable db)
@@ -371,30 +407,7 @@
   ([db term limit]
    (if (satisfies? OverlayReadable db)
      (-exact-symbols db term limit)
-     (let [eids (->> (concat
-                      (prepared-q db '[:find [?symbol ...]
-                                       :in $ ?term
-                                       :where [?symbol :symbol/id ?term]]
-                                  term)
-                      (prepared-q db '[:find [?symbol ...]
-                                       :in $ ?term
-                                       :where [?symbol :symbol/name ?term]]
-                                  term)
-                      (prepared-q db '[:find [?symbol ...]
-                                       :in $ ?term
-                                       :where [?symbol :symbol/qualified-name ?term]]
-                                  term))
-                     distinct
-                     vec)
-           rec-cache (some-> (canonical-snapshot-cache db) :symbol-records)
-           sorted (->> (if (seq eids) (d/pull-many db symbol-pull eids) [])
-                       (keep symbol-record)
-                       (map (fn [rec]
-                              (when rec-cache
-                                (.putIfAbsent ^ConcurrentHashMap rec-cache (:id rec) rec))
-                              rec))
-                       (sort-by (juxt :qualified-name :id)))]
-       (vec (if limit (take limit sorted) sorted))))))
+     (exact-symbols-batch db [term] limit))))
 
 (defn symbols-by-ids [db ids]
   (if (satisfies? OverlayReadable db)
@@ -747,14 +760,16 @@
     (-topics-by-ids db ids)
     (if-not (seq ids)
       {}
-      (->> (d/q '[:find ?id ?kind ?key ?platform
-                  :in $ [?id ...]
-                  :where
-                  [?topic :topic/id ?id]
-                  [?topic :topic/kind ?kind]
-                  [?topic :topic/key ?key]
-                  [?topic :topic/platform ?platform]]
-                db (vec ids))
+      (->> (prepared-q
+            db
+            '[:find ?id ?kind ?key ?platform
+              :in $ [?id ...]
+              :where
+              [?topic :topic/id ?id]
+              [?topic :topic/kind ?kind]
+              [?topic :topic/key ?key]
+              [?topic :topic/platform ?platform]]
+            (vec ids))
            (map (fn [[id kind key platform]]
                   [id {:id id :kind kind :key key :platform platform}]))
            (into {})))))
@@ -766,13 +781,37 @@
       {}
       (into
        (sorted-map)
-       (d/q '[:find ?classification (count ?reference)
-              :in $ [?symbol-id ...]
-              :where
-              [?symbol :symbol/id ?symbol-id]
-              [?reference :reference/symbol ?symbol]
-              [?reference :reference/classification ?classification]]
-            db (vec symbol-ids))))))
+       (prepared-q
+        db
+        '[:find ?classification (count ?reference)
+          :in $ [?symbol-id ...]
+          :where
+          [?symbol :symbol/id ?symbol-id]
+          [?reference :reference/symbol ?symbol]
+          [?reference :reference/classification ?classification]]
+        (vec symbol-ids))))))
+
+(defn reference-summaries-by-symbol
+  "Return `{symbol-id {classification count}}` for `symbol-ids` using one
+  prepared query so context packing can reuse per-symbol counts across slices."
+  [db symbol-ids]
+  (if (satisfies? OverlayReadable db)
+    (-reference-summaries-by-symbol db symbol-ids)
+    (let [ids (vec (distinct (remove nil? symbol-ids)))]
+      (if (empty? ids)
+        {}
+        (reduce (fn [acc [sid cls cnt]]
+                  (assoc-in acc [sid cls] (long cnt)))
+                {}
+                (prepared-q
+                 db
+                 '[:find ?symbol-id ?classification (count ?reference)
+                   :in $ [?symbol-id ...]
+                   :where
+                   [?symbol :symbol/id ?symbol-id]
+                   [?reference :reference/symbol ?symbol]
+                   [?reference :reference/classification ?classification]]
+                 ids))))))
 
 (defn effects-for-symbols [db symbol-ids]
   (if (satisfies? OverlayReadable db)

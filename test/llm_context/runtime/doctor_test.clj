@@ -35,7 +35,7 @@
                                         (make-array java.nio.file.attribute.FileAttribute 0))
         checks (doctor/check (project/context (str root)) (local-defaults))]
     (is (:ok? (first (filter #(= :datalevin (:check %)) checks))))
-    (is (= #{:cuda-host :project-service}
+    (is (= #{:cuda-host :query-router-model :project-service}
            (->> checks
                 (remove :required?)
                 (map :check)

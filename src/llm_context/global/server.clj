@@ -408,14 +408,16 @@
                                          :semantic-timeout-ms (:semantic-timeout-ms options)
                                          :candidate-count (:candidate-count plan)}))
                           ov-sem-future (when ov
-                                          (future
-                                            (try
-                                              (overlay-semantic/search-overlay-semantic
-                                               pool (:graph base-handle) ov settings term
-                                               {:top-k (:candidate-count plan)
-                                                :timeout-ms (:semantic-timeout-ms options)})
-                                              (catch Throwable _
-                                                {:candidates [] :overlay-semantic-freshness :unavailable}))))
+                                          (let [{:keys [positive contrastive?]} (lexical/split-contrastive-query term)
+                                                ov-term (if contrastive? positive term)]
+                                            (future
+                                              (try
+                                                (overlay-semantic/search-overlay-semantic
+                                                 pool (:graph base-handle) ov settings ov-term
+                                                 {:top-k (:candidate-count plan)
+                                                  :timeout-ms (:semantic-timeout-ms options)})
+                                                (catch Throwable _
+                                                  {:candidates [] :overlay-semantic-freshness :unavailable})))))
                           adv-future (when (:intent-rerank? options)
                                        (future (advisory-attempt (semantic-pool/query-router pool) term)))
                           reranker (semantic-pool/candidate-reranker pool)
@@ -464,7 +466,7 @@
                         g ov options
                         (fn [_] (merged-query/resolve-symbol-focus
                                   g ov (:focus options)
-                                  (max 1 (quot (:max-tokens options 8000) 8))))))))]
+                                  (min 32 (max 1 (quot (:max-tokens options 8000) 8))))))))]
               (if (= :markdown (:format options))
                 (context/markdown packet)
                 packet))

@@ -67,10 +67,9 @@
             pos-term (if contrastive? positive term)
             terms (vec (or query-terms (lexical/query-terms pos-term)))
             idf-weights (lexical/corpus-idf corpus-stats terms)
-            norm-needle (lexical/normalize-identifier term)
-            trimmed (str/trim (or term ""))
-            single-token? (and (not (str/blank? trimmed))
-                               (not (re-find #"\s" trimmed)))
+            matcher (lexical/prepare-query-matcher term)
+            norm-needle (:norm matcher)
+            single-token? (:single-token? matcher)
             ft-fn (or field-tokens-fn lexical/symbol-field-tokens)
             aux-fn (or aux-score-fn (constantly 0.0))
             exact-set (set exact-ids)
@@ -84,8 +83,8 @@
         (->> prelim
              (map (fn [{:keys [cand ft bm25f]}]
                     (let [exact? (or (contains? exact-set (:id cand))
-                                     (lexical/exact-identifier-match? term cand))
-                          lit-count (lexical/exact-literal-match-count term cand)
+                                     (lexical/exact-identifier-match?* matcher cand))
+                          lit-count (lexical/exact-literal-match-count* matcher cand)
                           lit? (pos? lit-count)
                           norm-sub? (and single-token?
                                          (not exact?)
@@ -99,11 +98,11 @@
                           norm-bm25f (if (pos? max-bm25f)
                                        (/ (double bm25f) max-bm25f)
                                        0.0)
-                          shape-bonus (lexical/intent-shape-bonus term cand)
+                          shape-bonus (lexical/intent-shape-bonus* matcher cand)
                           lit-bonus (+ (* constants/lexical-lit-repeat-step
                                           (min constants/lexical-lit-repeat-cap
                                                (max 0 (dec lit-count))))
-                                       (if (and lit? (lexical/verbatim-literal-match? term cand))
+                                       (if (and lit? (lexical/verbatim-literal-match?* matcher cand))
                                          constants/lexical-verbatim-lit-bonus
                                          0.0))
                           flat-cov (if lit?

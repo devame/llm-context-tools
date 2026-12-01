@@ -150,11 +150,7 @@
          {:keys [positive contrastive?]} (lexical/split-contrastive-query term)
          pos-term (if contrastive? positive term)
          variants (lexical/identifier-variants term)
-         exact (->> variants
-                    (mapcat #(graph-read/exact-symbols db % candidate-limit))
-                    distinct
-                    (take fetch-limit)
-                    vec)
+         exact (graph-read/exact-symbols-batch db variants fetch-limit)
          primary-fts-q (lexical/fulltext-query pos-term)
          fulltext-query
          '[:find ?id ?score
@@ -212,12 +208,17 @@
                            (map first))
          primary-ids (distinct (concat (map :id exact) fulltext-ids))
          norm-needle (lexical/normalize-identifier term)
-         trimmed (str/trim (or term ""))
-         single-token? (and (not (str/blank? trimmed))
-                            (not (re-find #"\s" trimmed)))
+         deduped-variants (:out
+                           (reduce (fn [{:keys [seen out] :as acc} v]
+                                     (let [nv (lexical/normalize-identifier v)]
+                                       (if (or (str/blank? nv) (contains? seen nv))
+                                         acc
+                                         {:seen (conj seen nv) :out (conj out v)})))
+                                   {:seen #{} :out []}
+                                   variants))
          substring-ids
          (when-not (seq primary-ids)
-           (->> variants
+           (->> deduped-variants
                 (mapcat #(lexical-candidates graph % candidate-limit))
                 (keep (fn [{:keys [id name qualified-name]}]
                         (when (or (str/includes?
@@ -538,11 +539,10 @@
    (let [mode (retrieval-mode/normalize mode)
          candidate-limit (or (get-in config
                                      [:semantic :lateon-code :candidate-count])
-                             100)
-         lexical-results (symbols graph term candidate-limit)]
+                             100)]
      (case mode
        :fts-only
-       (:results (hybrid/fts-explain lexical-results))
+       (:results (hybrid/fts-explain (symbols graph term candidate-limit)))
 
        (:lateon-only :hybrid)
        (:results
@@ -571,35 +571,37 @@
                           {:candidate-count (:candidate-count options)
                            :timeout-ms (:semantic-timeout-ms options)}))))))
 
+(defn merge-intent-candidates
+  "Deduplicate and merge symbol + aggregate candidate channels in O(N) using an
+  ID->index lookup table."
+  [candidates limit]
+  (->> candidates
+       (reduce (fn [{:keys [seen results]} candidate]
+                 (let [id (:id candidate)]
+                   (if-let [idx (get seen id)]
+                     {:seen seen
+                      :results (update results idx
+                                       #(merge-with
+                                         (fn [left right]
+                                           (if (and (set? left) (set? right))
+                                             (set/union left right)
+                                             (or right left)))
+                                         % candidate))}
+                     {:seen (assoc seen id (count results))
+                      :results (conj results candidate)})))
+               {:seen {} :results []})
+       :results
+       (take limit)
+       vec))
+
 (defn intent-lexical-results
   "Retrieve bounded lexical and (when intent-rerank? is set) aggregate candidates."
   [graph term limit enabled?]
   (let [channels (if enabled?
-                   [(symbols graph term limit)
-                    (aggregate-symbols graph term limit)]
-                   [(symbols graph term limit)])]
-    (->> channels
-         (apply concat)
-         (reduce (fn [{:keys [seen results]} candidate]
-                   (if (contains? seen (:id candidate))
-                     (update {:seen seen :results results} :results
-                             (fn [values]
-                               (mapv (fn [existing]
-                                       (if (= (:id existing) (:id candidate))
-                                         (merge-with
-                                          (fn [left right]
-                                            (if (and (set? left) (set? right))
-                                              (set/union left right)
-                                              (or right left)))
-                                          existing candidate)
-                                         existing))
-                                     values)))
-                     {:seen (conj seen (:id candidate))
-                      :results (conj results candidate)}))
-                 {:seen #{} :results []})
-         :results
-         (take limit)
-         vec)))
+                   (concat (symbols graph term limit)
+                           (aggregate-symbols graph term limit))
+                   (symbols graph term limit))]
+    (merge-intent-candidates channels limit)))
 
 (defn prose-search-query?
   "True when `term` is a multi-word query with more than 2 content stems."

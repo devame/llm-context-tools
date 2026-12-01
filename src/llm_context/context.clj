@@ -7,7 +7,7 @@
             [llm-context.model.schema :as schema]
             [llm-context.query :as query]
             [llm-context.store :as store])
-  (:import [java.util Comparator PriorityQueue]))
+  (:import [java.util Comparator HashMap PriorityQueue]))
 
 (def edge-costs
   {:edge.kind/calls 1.0
@@ -62,8 +62,10 @@
                 (:qualified right) (:id right)]))))
 
 (defn- node-records [db ids]
-  (merge (graph-read/symbols-by-ids db ids)
-         (graph-read/topics-by-ids db ids)))
+  (let [syms (graph-read/symbols-by-ids db ids)]
+    (if (some #(str/starts-with? (str %) "topic:") ids)
+      (merge syms (graph-read/topics-by-ids db ids))
+      syms)))
 
 (defn- traverse
   [db seeds {:keys [depth max-nodes directions edge-kinds query-terms candidate-scores]}]
@@ -74,7 +76,8 @@
         catalog (atom seed-catalog)
         best (atom {})
         discovered (atom (set seeds))
-        depth-truncated? (atom false)]
+        depth-truncated? (atom false)
+        cov-cache (HashMap.)]
     (doseq [[seed-index seed] (map-indexed vector seeds)
             :let [symbol (get seed-catalog seed)]]
       (.add queue {:id seed :cost 0.0 :seed-index seed-index
@@ -94,14 +97,15 @@
               (let [selected (conj selected entry)]
                 (if (>= (:depth entry) depth)
                   (do
-                    (when (some
-                           (fn [step]
-                             (not (contains? @discovered
-                                             (node-neighbor step id))))
-                           (graph-read/adjacent-exact
-                            db [id] {:directions directions
-                                     :edge-kinds edge-kinds :limit 20}))
-                      (reset! depth-truncated? true))
+                    (when-not @depth-truncated?
+                      (when (some
+                             (fn [step]
+                               (not (contains? @discovered
+                                               (node-neighbor step id))))
+                             (graph-read/adjacent-exact
+                              db [id] {:directions directions
+                                       :edge-kinds edge-kinds :limit 20}))
+                        (reset! depth-truncated? true)))
                     (recur selected))
                   (let [steps
                         (graph-read/adjacent-exact
@@ -119,8 +123,13 @@
                              (remove #(contains? @best %))
                              distinct
                              vec)
-                        neighbors (node-records db neighbor-ids)]
-                    (swap! catalog merge neighbors)
+                        cur-catalog @catalog
+                        uncached-ids (into [] (remove #(contains? cur-catalog %)) neighbor-ids)
+                        fetched (when (seq uncached-ids)
+                                  (node-records db uncached-ids))
+                        neighbors (merge (select-keys cur-catalog neighbor-ids) fetched)]
+                    (when (seq fetched)
+                      (swap! catalog merge fetched))
                     (swap! discovered into neighbor-ids)
                     (doseq [step steps
                             :let [neighbor-id (node-neighbor step id)
@@ -130,14 +139,21 @@
                       (let [base-cost (double (get edge-costs (:kind step) 2.0))
                             step-cost (if (and intent-mode? (not= :topic (:to-type step)))
                                         (let [lex-rel (if (seq query-terms)
-                                                        (lexical/coverage
-                                                         query-terms
-                                                         [(:name neighbor)
-                                                          (:qualified-name neighbor)
-                                                          (:signature neighbor)
-                                                          (:doc neighbor)
-                                                          (:literals neighbor)
-                                                          (:body-terms neighbor)])
+                                                        (let [cached (.get cov-cache neighbor-id)]
+                                                          (if (some? cached)
+                                                            (double cached)
+                                                            (let [score
+                                                                  (double
+                                                                   (lexical/coverage
+                                                                    query-terms
+                                                                    [(:name neighbor)
+                                                                     (:qualified-name neighbor)
+                                                                     (:signature neighbor)
+                                                                     (:doc neighbor)
+                                                                     (:literals neighbor)
+                                                                     (:body-terms neighbor)]))]
+                                                              (.put cov-cache neighbor-id score)
+                                                              score)))
                                                         0.0)
                                               sem-rel (double (get candidate-scores neighbor-id 0.0))
                                               rel (min 1.5 (+ (* 0.8 lex-rel) (* 1.0 sem-rel)))]
@@ -312,10 +328,53 @@
       (:retrieval focus-resolution)
       (update :retrieval #(select-keys % [:status :mode])))))
 
+(defn- prefetch-packet-metadata [db symbol-ids]
+  (let [ids (vec (distinct (remove nil? symbol-ids)))]
+    (if (empty? ids)
+      {:agg-by-owner {} :containers-by-id {} :effects-by-sym {} :ref-summaries-by-sym {}}
+      {:agg-by-owner (graph-read/aggregates-for-symbols db ids)
+       :containers-by-id (into {} (map (juxt :id identity))
+                               (graph-read/containers-for-symbols db ids))
+       :effects-by-sym (group-by :symbol-id (graph-read/effects-for-symbols db ids))
+       :ref-summaries-by-sym (graph-read/reference-summaries-by-symbol db ids)})))
+
+(defn- format-symbol-entry [sym entry compact-level]
+  (let [sym (dissoc sym :literals :body-terms)
+        doc (:doc sym)]
+    (if (>= compact-level 3)
+      (assoc (select-keys sym [:id :name :qualified-name :kind :file :line :signature])
+             :path-cost (:cost entry))
+      (cond-> (assoc sym
+                     :path-cost (:cost entry)
+                     :selected-path (if (>= compact-level 2)
+                                      []
+                                      (:path entry)))
+        (and (>= compact-level 2) (string? doc)
+             (> (count doc) compact-symbol-doc-chars))
+        (assoc :doc (truncate-text doc compact-symbol-doc-chars))))))
+
+(defn- format-topic-entry [topic entry]
+  (assoc topic
+         :path-cost (:cost entry)
+         :selected-path (:path entry)))
+
+(defn- merge-ref-summaries [ref-summaries-by-sym symbol-ids]
+  (let [acc (HashMap.)]
+    (doseq [sid symbol-ids
+            :let [m (get ref-summaries-by-sym sid)]
+            :when m
+            [k v] m]
+      (.put acc k (+ (long (or (.get acc k) 0)) (long v))))
+    (if (zero? (.size acc))
+      (sorted-map)
+      (into (sorted-map) acc))))
+
 (defn- packet-for-entries
   ([focus focus-resolution max-tokens traversal selected db]
-   (packet-for-entries focus focus-resolution max-tokens traversal selected db 0))
+   (packet-for-entries focus focus-resolution max-tokens traversal selected db 0 nil))
   ([focus focus-resolution max-tokens traversal selected db compact-level]
+   (packet-for-entries focus focus-resolution max-tokens traversal selected db compact-level nil))
+  ([focus focus-resolution max-tokens traversal selected db compact-level metadata]
    (let [selected-ids (set (map :id selected))
          seed-ids (set (map :id (:selected focus-resolution)))
          set-plan? (= :set (get-in focus-resolution [:retrieval :query-plan :shape]))
@@ -325,6 +384,7 @@
                                  selected)
          catalog (:catalog traversal)
          symbol-ids (mapv :id selected-symbols)
+         distinct-symbol-ids (distinct symbol-ids)
          relationships
          (->> selected
               (mapcat :path)
@@ -335,7 +395,9 @@
                       (sorted-map))
               vals vec)
          agg-by-owner (when (<= compact-level 2)
-                        (graph-read/aggregates-for-symbols db symbol-ids))
+                        (if metadata
+                          (select-keys (:agg-by-owner metadata) distinct-symbol-ids)
+                          (graph-read/aggregates-for-symbols db symbol-ids)))
          seed-aggregate-ids (when agg-by-owner
                               (->> (select-keys agg-by-owner seed-ids)
                                    vals (apply concat) (map :id) set))
@@ -344,10 +406,29 @@
                           (compact-aggregates seed-aggregate-ids set-plan? compact-level))
                       [])
          containers (if (<= compact-level 2)
-                      (compact-containers
-                       (graph-read/containers-for-symbols db symbol-ids)
-                       seed-ids selected-ids compact-level)
+                      (let [raw (if metadata
+                                  (->> distinct-symbol-ids
+                                       (keep #(get (:containers-by-id metadata) %))
+                                       (sort-by :name)
+                                       vec)
+                                  (graph-read/containers-for-symbols db symbol-ids))]
+                        (compact-containers raw seed-ids selected-ids compact-level))
                       [])
+         effects (if (>= compact-level 3)
+                   []
+                   (if metadata
+                     (->> distinct-symbol-ids
+                          (mapcat #(get (:effects-by-sym metadata) %))
+                          (sort-by (juxt :symbol-id :line :kind))
+                          vec)
+                     (graph-read/effects-for-symbols db symbol-ids)))
+         ref-diag (if (>= compact-level 3)
+                    {}
+                    {:references
+                     (if metadata
+                       (merge-ref-summaries (:ref-summaries-by-sym metadata)
+                                            distinct-symbol-ids)
+                       (graph-read/reference-summary db symbol-ids))})
          packet
          {:packet/version 4
           :focus focus
@@ -365,38 +446,19 @@
                                     (long (* max-tokens 0.10)))}))
           :symbols
           (mapv (fn [entry]
-                  (let [sym (dissoc (get catalog (:id entry)) :literals :body-terms)
-                        doc (:doc sym)]
-                    (if (>= compact-level 3)
-                      (assoc (select-keys sym [:id :name :qualified-name :kind :file :line :signature])
-                             :path-cost (:cost entry))
-                      (cond-> (assoc sym
-                                     :path-cost (:cost entry)
-                                     :selected-path (if (>= compact-level 2)
-                                                      []
-                                                      (:path entry)))
-                        (and (>= compact-level 2) (string? doc)
-                             (> (count doc) compact-symbol-doc-chars))
-                        (assoc :doc (truncate-text doc compact-symbol-doc-chars))))))
+                  (format-symbol-entry (get catalog (:id entry)) entry compact-level))
                 selected-symbols)
           :topics
           (if (>= compact-level 3)
             []
             (mapv (fn [entry]
-                    (assoc (get catalog (:id entry))
-                           :path-cost (:cost entry)
-                           :selected-path (:path entry)))
+                    (format-topic-entry (get catalog (:id entry)) entry))
                   selected-topics))
           :relationships relationships
           :aggregates aggregates
           :containers containers
-          :effects (if (>= compact-level 3)
-                     []
-                     (graph-read/effects-for-symbols db symbol-ids))
-          :diagnostics (if (>= compact-level 3)
-                         {}
-                         {:references
-                          (graph-read/reference-summary db symbol-ids)})
+          :effects effects
+          :diagnostics ref-diag
           :truncation
           {:graph? (:graph-truncated? traversal)
            :token-budget? (< (count selected) (count (:order traversal)))}}]
@@ -404,6 +466,135 @@
          (assoc :truncated? (boolean
                              (some true? (vals (:truncation packet)))))
          (assoc-in [:budget :estimated-tokens] (estimate-tokens packet))))))
+
+(defn- make-packet-estimator
+  [focus focus-resolution max-tokens traversal db compact-level metadata]
+  (let [catalog (:catalog traversal)
+        order-count (count (:order traversal))
+        seed-ids (set (map :id (:selected focus-resolution)))
+        set-plan? (= :set (get-in focus-resolution [:retrieval :query-plan :shape]))
+        agg-by-owner (when (<= compact-level 2) (:agg-by-owner metadata))
+        seed-aggregate-ids (when agg-by-owner
+                             (->> (select-keys agg-by-owner seed-ids)
+                                  vals (apply concat) (map :id) set))
+        containers-by-id (when (<= compact-level 2) (:containers-by-id metadata))
+        effects-by-sym (when (<= compact-level 2) (:effects-by-sym metadata))
+        ref-summaries-by-sym (when (<= compact-level 2) (:ref-summaries-by-sym metadata))
+        empty-pkt (-> (packet-for-entries focus focus-resolution max-tokens
+                                          traversal [] db compact-level metadata)
+                      (update :budget dissoc :estimated-tokens))
+        base-chars (long (count (pr-str empty-pkt)))
+        node-cache (HashMap.)
+        edge-cache (HashMap.)
+        entry-costs
+        (fn [entry]
+          (let [id (:id entry)]
+            (or (.get node-cache id)
+                (let [is-sym? (str/starts-with? id "symbol:")
+                      rec (get catalog id)
+                      sym-c (if is-sym?
+                              (+ 1 (count (pr-str (format-symbol-entry rec entry compact-level))))
+                              0)
+                      top-c (if (and (not is-sym?) (< compact-level 3))
+                              (+ 1 (count (pr-str (format-topic-entry rec entry))))
+                              0)
+                      aggs (when (and is-sym? (<= compact-level 2) agg-by-owner)
+                             (compact-aggregates (get agg-by-owner id)
+                                                 seed-aggregate-ids set-plan? compact-level))
+                      agg-c (if (seq aggs)
+                              (reduce + 0 (map #(+ 1 (count (pr-str %))) aggs))
+                              0)
+                      effs (when (and is-sym? (<= compact-level 2))
+                             (get effects-by-sym id))
+                      eff-c (if (seq effs)
+                              (reduce + 0 (map #(+ 1 (count (pr-str %))) effs))
+                              0)
+                      res {:id id
+                           :sym? is-sym?
+                           :sym-chars sym-c
+                           :top-chars top-c
+                           :agg-chars agg-c
+                           :agg-cnt (long (count aggs))
+                           :eff-chars eff-c
+                           :eff-cnt (long (count effs))
+                           :container? (boolean (and is-sym? containers-by-id
+                                                     (contains? containers-by-id id)))}]
+                  (.put node-cache id res)
+                  res))))
+        edge-chars
+        (fn [rel]
+          (let [eid (:edge-id rel)]
+            (or (.get edge-cache eid)
+                (let [c (+ 1 (long (count (pr-str rel))))]
+                  (.put edge-cache eid c)
+                  c))))
+        init-state
+        (fn []
+          {:cnt 0 :sym-sum 0 :sym-cnt 0 :top-sum 0 :top-cnt 0
+           :agg-sum 0 :agg-cnt 0 :eff-sum 0 :eff-cnt 0
+           :rel-sum 0 :rel-cnt 0 :seen-edges #{}
+           :selected-ids #{} :sym-ids [] :has-containers? false})
+        add-entry
+        (fn [state entry]
+          (let [c (entry-costs entry)
+                next-ids (conj (:selected-ids state) (:id entry))
+                [rel-sum rel-cnt seen-edges]
+                (reduce (fn [[rs rc se] rel]
+                          (let [eid (:edge-id rel)]
+                            (if (and (not (contains? se eid))
+                                     (contains? next-ids (:from rel))
+                                     (contains? next-ids (:to rel)))
+                              [(+ rs (long (edge-chars rel))) (inc rc) (conj se eid)]
+                              [rs rc se])))
+                        [(:rel-sum state) (:rel-cnt state) (:seen-edges state)]
+                        (:path entry))]
+            {:cnt (inc (:cnt state))
+             :sym-sum (+ (:sym-sum state) (long (:sym-chars c)))
+             :sym-cnt (if (:sym? c) (+ (:sym-cnt state) 1) (:sym-cnt state))
+             :top-sum (+ (:top-sum state) (long (:top-chars c)))
+             :top-cnt (if (pos? (:top-chars c)) (+ (:top-cnt state) 1) (:top-cnt state))
+             :agg-sum (+ (:agg-sum state) (long (:agg-chars c)))
+             :agg-cnt (+ (:agg-cnt state) (long (:agg-cnt c)))
+             :eff-sum (+ (:eff-sum state) (long (:eff-chars c)))
+             :eff-cnt (+ (:eff-cnt state) (long (:eff-cnt c)))
+             :rel-sum rel-sum
+             :rel-cnt rel-cnt
+             :seen-edges seen-edges
+             :selected-ids next-ids
+             :sym-ids (if (:sym? c) (conj (:sym-ids state) (:id entry)) (:sym-ids state))
+             :has-containers? (or (:has-containers? state) (:container? c))}))
+        state-tokens
+        (fn [state]
+          (let [sym-d (if (pos? (:sym-cnt state)) (dec (:sym-sum state)) 0)
+                top-d (if (pos? (:top-cnt state)) (dec (:top-sum state)) 0)
+                agg-d (if (pos? (:agg-cnt state)) (dec (:agg-sum state)) 0)
+                eff-d (if (pos? (:eff-cnt state)) (dec (:eff-sum state)) 0)
+                rel-d (if (pos? (:rel-cnt state)) (dec (:rel-sum state)) 0)
+                cont-d (if (and (:has-containers? state) (<= compact-level 2))
+                         (let [raw (->> (distinct (:sym-ids state))
+                                        (keep #(get containers-by-id %))
+                                        (sort-by :name)
+                                        vec)]
+                           (max 0 (- (count (pr-str (compact-containers
+                                                     raw seed-ids (:selected-ids state)
+                                                     compact-level)))
+                                     2)))
+                         0)
+                ref-d (if (and (<= compact-level 2) (seq (:sym-ids state)))
+                        (let [merged (merge-ref-summaries ref-summaries-by-sym
+                                                          (distinct (:sym-ids state)))]
+                          (if (seq merged)
+                            (- (count (pr-str merged)) 2)
+                            0))
+                        0)
+                total-chars (+ base-chars sym-d top-d agg-d eff-d rel-d cont-d ref-d
+                               (if (== (:cnt state) order-count) 2 0))]
+            (long (Math/ceil (/ (double total-chars) 4.0)))))]
+    {:init-state init-state
+     :add-entry add-entry
+     :state-tokens state-tokens
+     :state-for-entries (fn [entries]
+                          (reduce add-entry (init-state) entries))}))
 
 (defn- entry-connected?
   [selected-ids {:keys [id path]}]
@@ -414,17 +605,44 @@
 
 (defn- largest-fitting-prefix
   ([focus focus-resolution max-tokens traversal order db]
-   (largest-fitting-prefix focus focus-resolution max-tokens traversal order db 0))
+   (largest-fitting-prefix focus focus-resolution max-tokens traversal order db 0 nil nil))
   ([focus focus-resolution max-tokens traversal order db compact-level]
-   (loop [low 1 high (count order) best nil]
-     (if (> low high)
-       best
-       (let [middle (quot (+ low high) 2)
-             packet (packet-for-entries focus focus-resolution max-tokens
-                                        traversal (subvec order 0 middle) db compact-level)]
-         (if (<= (get-in packet [:budget :estimated-tokens]) max-tokens)
-           (recur (inc middle) high {:count middle :packet packet})
-           (recur low (dec middle) best)))))))
+   (largest-fitting-prefix focus focus-resolution max-tokens traversal order db compact-level nil nil))
+  ([focus focus-resolution max-tokens traversal order db compact-level metadata estimator]
+   (let [est (or estimator
+                 (make-packet-estimator focus focus-resolution max-tokens
+                                        traversal db compact-level metadata))
+         state-for-entries (:state-for-entries est)
+         state-tokens (:state-tokens est)
+         est-k (loop [low 1 high (count order) best 0]
+                 (if (> low high)
+                   best
+                   (let [middle (quot (+ low high) 2)
+                         tok (state-tokens (state-for-entries (subvec order 0 middle)))]
+                     (if (<= tok max-tokens)
+                       (recur (inc middle) high middle)
+                       (recur low (dec middle) best)))))]
+     (loop [k (if (pos? est-k) est-k 1)]
+       (let [packet (packet-for-entries focus focus-resolution max-tokens
+                                        traversal (subvec order 0 k) db compact-level metadata)
+             exact-tokens (get-in packet [:budget :estimated-tokens])]
+         (cond
+           (<= exact-tokens max-tokens)
+           (if (and (= k est-k) (< k (count order)))
+             ;; Check if exact-tokens allows 1 more entry if incremental estimate overcounted by 1 char.
+             (let [next-k (inc k)
+                   next-pkt (packet-for-entries focus focus-resolution max-tokens
+                                                traversal (subvec order 0 next-k) db compact-level metadata)]
+               (if (<= (get-in next-pkt [:budget :estimated-tokens]) max-tokens)
+                 {:count next-k :packet next-pkt}
+                 {:count k :packet packet}))
+             {:count k :packet packet})
+
+           (> k 1)
+           (recur (dec k))
+
+           :else
+           nil))))))
 
 (defn- symbol-stem-set [sym]
   (if-not sym
@@ -450,17 +668,34 @@
         redundancy (+ file-pen (* 0.25 max-jac))]
     (- (* 0.72 rel) (* 0.28 redundancy))))
 
+(defn- finalize-tail-packet
+  [focus focus-resolution max-tokens traversal db compact-level metadata best-packet snapshots]
+  (loop [snaps snapshots]
+    (if (<= (count snaps) 1)
+      best-packet
+      (let [accepted (peek snaps)
+            candidate (packet-for-entries focus focus-resolution max-tokens
+                                          traversal accepted db compact-level metadata)]
+        (if (<= (get-in candidate [:budget :estimated-tokens]) max-tokens)
+          candidate
+          (recur (pop snaps)))))))
+
 (defn- select-fitting-packet
   "Pack the longest fitting traversal prefix, then skip oversized candidates (or
   apply MMR-guided selection in :intent mode) so smaller connected neighbors
   still use remaining token headroom."
   ([focus focus-resolution max-tokens traversal db]
-   (select-fitting-packet focus focus-resolution max-tokens traversal db 0))
+   (select-fitting-packet focus focus-resolution max-tokens traversal db 0 nil))
   ([focus focus-resolution max-tokens traversal db compact-level]
-   (let [order (vec (:order traversal))]
+   (select-fitting-packet focus focus-resolution max-tokens traversal db compact-level nil))
+  ([focus focus-resolution max-tokens traversal db compact-level metadata]
+   (let [order (vec (:order traversal))
+         estimator (make-packet-estimator focus focus-resolution max-tokens
+                                          traversal db compact-level metadata)
+         {:keys [add-entry state-tokens state-for-entries]} estimator]
      (when-let [{best-k :count best-packet :packet}
                 (largest-fitting-prefix focus focus-resolution max-tokens
-                                        traversal order db compact-level)]
+                                        traversal order db compact-level metadata estimator)]
        (cond
          (= best-k (count order))
          best-packet
@@ -474,20 +709,24 @@
                stem-sets (into {}
                                (map (fn [e]
                                       [(:id e) (symbol-stem-set (get catalog (:id e)))]))
-                               (concat accepted pool))]
+                               (concat accepted pool))
+               init-st (state-for-entries accepted)]
            (loop [remaining pool
                   accepted accepted
                   selected-ids (set (map :id accepted))
                   file-counts (frequencies (keep #(some-> (get catalog (:id %)) :file) accepted))
                   accepted-stems (mapv #(get stem-sets (:id %) #{}) accepted)
-                  best-packet best-packet]
-             (let [headroom (- (long max-tokens)
-                               (long (get-in best-packet [:budget :estimated-tokens])))]
+                  est-state init-st
+                  cur-tokens (long (get-in best-packet [:budget :estimated-tokens]))
+                  snapshots [accepted]]
+             (let [headroom (- (long max-tokens) cur-tokens)]
                (if (or (empty? remaining) (< headroom min-tail-pack-headroom))
-                 best-packet
+                 (finalize-tail-packet focus focus-resolution max-tokens traversal
+                                       db compact-level metadata best-packet snapshots)
                  (let [connected (filterv #(entry-connected? selected-ids %) remaining)]
                    (if (empty? connected)
-                     best-packet
+                     (finalize-tail-packet focus focus-resolution max-tokens traversal
+                                           db compact-level metadata best-packet snapshots)
                      (let [chosen (first
                                    (sort-by
                                     (fn [e]
@@ -496,48 +735,56 @@
                                     connected))
                            entry (dissoc chosen ::tail-idx)
                            next-remaining (filterv #(not= (:id %) (:id entry)) remaining)
-                           next-accepted (conj accepted entry)
-                           candidate (packet-for-entries
-                                      focus focus-resolution max-tokens
-                                      traversal next-accepted db compact-level)]
-                       (if (<= (get-in candidate [:budget :estimated-tokens]) max-tokens)
-                         (let [f (some-> (get catalog (:id entry)) :file)]
+                           next-state (add-entry est-state entry)
+                           next-tokens (long (state-tokens next-state))]
+                       (if (<= next-tokens max-tokens)
+                         (let [next-accepted (conj accepted entry)
+                               f (some-> (get catalog (:id entry)) :file)]
                            (recur next-remaining
                                   next-accepted
                                   (conj selected-ids (:id entry))
                                   (cond-> file-counts f (update f (fnil inc 0)))
                                   (conj accepted-stems (get stem-sets (:id entry) #{}))
-                                  candidate))
+                                  next-state
+                                  next-tokens
+                                  (conj snapshots next-accepted)))
                          (recur next-remaining
                                 accepted
                                 selected-ids
                                 file-counts
                                 accepted-stems
-                                best-packet)))))))))
+                                est-state
+                                cur-tokens
+                                snapshots)))))))))
 
          :else
-         (loop [remaining (seq (take max-tail-pack-candidates
-                                     (subvec order (inc best-k))))
-                accepted (subvec order 0 best-k)
-                selected-ids (set (map :id accepted))
-                best-packet best-packet]
-           (let [headroom (- (long max-tokens)
-                             (long (get-in best-packet [:budget :estimated-tokens])))]
-             (if (or (empty? remaining) (< headroom min-tail-pack-headroom))
-               best-packet
-               (let [entry (first remaining)]
-                 (if-not (entry-connected? selected-ids entry)
-                   (recur (next remaining) accepted selected-ids best-packet)
-                   (let [next-accepted (conj accepted entry)
-                         candidate (packet-for-entries
-                                    focus focus-resolution max-tokens
-                                    traversal next-accepted db compact-level)]
-                     (if (<= (get-in candidate [:budget :estimated-tokens]) max-tokens)
-                       (recur (next remaining)
-                              next-accepted
-                              (conj selected-ids (:id entry))
-                              candidate)
-                       (recur (next remaining) accepted selected-ids best-packet)))))))))))))
+         (let [accepted (subvec order 0 best-k)
+               init-st (state-for-entries accepted)]
+           (loop [remaining (seq (take max-tail-pack-candidates
+                                       (subvec order (inc best-k))))
+                  accepted accepted
+                  selected-ids (set (map :id accepted))
+                  est-state init-st
+                  cur-tokens (long (get-in best-packet [:budget :estimated-tokens]))
+                  snapshots [accepted]]
+             (let [headroom (- (long max-tokens) cur-tokens)]
+               (if (or (empty? remaining) (< headroom min-tail-pack-headroom))
+                 (finalize-tail-packet focus focus-resolution max-tokens traversal
+                                       db compact-level metadata best-packet snapshots)
+                 (let [entry (first remaining)]
+                   (if-not (entry-connected? selected-ids entry)
+                     (recur (next remaining) accepted selected-ids est-state cur-tokens snapshots)
+                     (let [next-state (add-entry est-state entry)
+                           next-tokens (long (state-tokens next-state))]
+                       (if (<= next-tokens max-tokens)
+                         (let [next-accepted (conj accepted entry)]
+                           (recur (next remaining)
+                                  next-accepted
+                                  (conj selected-ids (:id entry))
+                                  next-state
+                                  next-tokens
+                                  (conj snapshots next-accepted)))
+                         (recur (next remaining) accepted selected-ids est-state cur-tokens snapshots))))))))))))))
 
 (defn- focus-candidate [rank matched-by symbol]
   {:id (:id symbol)
@@ -654,7 +901,7 @@
                edge-kinds default-edge-kinds}}
    focus-resolution]
   (let [db (store/database graph)
-        max-nodes (max 1 (quot max-tokens 8))
+        max-nodes (min 256 (max 1 (quot max-tokens 8)))
         seeds (mapv :id (:selected focus-resolution))
         existing (graph-read/symbols-by-ids db seeds)
         missing (vec (remove #(contains? existing %) seeds))]
@@ -674,21 +921,26 @@
                               :directions (set directions)
                               :edge-kinds (set edge-kinds)
                               :query-terms query-terms
-                              :candidate-scores candidate-scores})]
+                              :candidate-scores candidate-scores})
+          all-symbol-ids (into []
+                               (comp (map :id)
+                                     (filter #(str/starts-with? (str %) "symbol:")))
+                               (:order traversal))
+          metadata (delay (prefetch-packet-metadata db all-symbol-ids))]
       (or (select-fitting-packet
-           focus focus-resolution max-tokens traversal db 0)
+           focus focus-resolution max-tokens traversal db 0 @metadata)
           (let [res-1 (compact-focus-resolution focus-resolution 1)]
             (select-fitting-packet
-             focus res-1 max-tokens traversal db 1))
+             focus res-1 max-tokens traversal db 1 @metadata))
           (let [res-2 (compact-focus-resolution focus-resolution 2)]
             (select-fitting-packet
-             focus res-2 max-tokens traversal db 2))
+             focus res-2 max-tokens traversal db 2 @metadata))
           (let [res-3 (compact-focus-resolution focus-resolution 3)]
             (or (select-fitting-packet
-                 focus res-3 max-tokens traversal db 3)
+                 focus res-3 max-tokens traversal db 3 nil)
                 (let [minimum (packet-for-entries
                                focus res-3 Long/MAX_VALUE
-                               traversal (subvec (vec (:order traversal)) 0 1) db 3)
+                               traversal (subvec (vec (:order traversal)) 0 1) db 3 nil)
                       tokens (get-in minimum [:budget :estimated-tokens])]
                   (throw
                    (ex-info
@@ -699,8 +951,8 @@
 (defn build
   [graph {:keys [focus max-tokens] :as options
           :or {max-tokens 8000}}]
-  (let [max-nodes (max 1 (quot max-tokens 8))
-        resolution (resolve-symbol-focus graph focus max-nodes)]
+  (let [max-nodes (min 256 (max 1 (quot max-tokens 8)))
+        resolution (resolve-symbol-focus graph focus (min 32 max-nodes))]
     (build-from-seeds graph options resolution)))
 
 (defn markdown [packet]

@@ -50,37 +50,41 @@
     (let [qt (int q-tokens)
           dt (int d-tokens)
           dim (int q-dim)
-          dim4 (int (bit-and dim -4))]
+          dim4 (int (bit-and dim (int -4)))
+          c1 (int 1)
+          c2 (int 2)
+          c3 (int 3)
+          c4 (int 4)]
       (loop [qi (int 0)
              total 0.0]
         (if (= qi qt)
           total
-          (let [q-off (int (* qi dim))
+          (let [q-off (unchecked-multiply-int qi dim)
                 best (loop [di (int 0)
                             mx Double/NEGATIVE_INFINITY]
                        (if (= di dt)
                          mx
-                         (let [d-off (int (* di dim))
+                         (let [d-off (unchecked-multiply-int di dim)
                                s (loop [i (int 0)
                                         a0 0.0 a1 0.0 a2 0.0 a3 0.0]
                                    (if (< i dim4)
-                                     (let [q0 (int (+ q-off i))
-                                           d0 (int (+ d-off i))]
-                                       (recur (unchecked-add-int i (int 4))
+                                     (let [q0 (unchecked-add-int q-off i)
+                                           d0 (unchecked-add-int d-off i)]
+                                       (recur (unchecked-add-int i c4)
                                               (+ a0 (* (double (aget q-vals q0))
                                                        (double (aget d-vals d0))))
-                                              (+ a1 (* (double (aget q-vals (unchecked-add-int q0 (int 1))))
-                                                       (double (aget d-vals (unchecked-add-int d0 (int 1))))))
-                                              (+ a2 (* (double (aget q-vals (unchecked-add-int q0 (int 2))))
-                                                       (double (aget d-vals (unchecked-add-int d0 (int 2))))))
-                                              (+ a3 (* (double (aget q-vals (unchecked-add-int q0 (int 3))))
-                                                       (double (aget d-vals (unchecked-add-int d0 (int 3))))))))
+                                              (+ a1 (* (double (aget q-vals (unchecked-add-int q0 c1)))
+                                                       (double (aget d-vals (unchecked-add-int d0 c1)))))
+                                              (+ a2 (* (double (aget q-vals (unchecked-add-int q0 c2)))
+                                                       (double (aget d-vals (unchecked-add-int d0 c2)))))
+                                              (+ a3 (* (double (aget q-vals (unchecked-add-int q0 c3)))
+                                                       (double (aget d-vals (unchecked-add-int d0 c3)))))))
                                      (loop [j i
                                             rem (+ (+ a0 a1) (+ a2 a3))]
                                        (if (< j dim)
                                          (recur (unchecked-inc-int j)
-                                                (+ rem (* (double (aget q-vals (int (+ q-off j))))
-                                                          (double (aget d-vals (int (+ d-off j)))))))
+                                                (+ rem (* (double (aget q-vals (unchecked-add-int q-off j)))
+                                                          (double (aget d-vals (unchecked-add-int d-off j))))))
                                          rem))))]
                            (recur (unchecked-inc-int di) (max mx s)))))]
             (recur (unchecked-inc-int qi) (+ total best))))))))
@@ -295,9 +299,7 @@
         ver (long (or (:document-version lateon) semantic-document/current-document-version))
         base-wm-key (when base-graph
                       (let [wm (semantic-state/watermark base-graph reconcile/provider)]
-                        [(:semantic.watermark/state wm)
-                         (:semantic.watermark/graph-revision wm)
-                         (:semantic.watermark/last-success-at wm)
+                        [(:semantic.watermark/graph-revision wm)
                          (:semantic.watermark/index-generation wm)]))
         cache-atom (:semantic-delta-cache overlay)
         cached (when cache-atom @cache-atom)]
@@ -368,8 +370,9 @@
                  (= ver (long (or (:document-version disk) -1))))
           (let [decoded (into {}
                               (map (fn [[k v]]
-                                     (let [emb (decode-embedding (:embedding v))
-                                           entry (assoc v :embedding emb)]
+                                     (let [b64 (:embedding v)
+                                           emb (decode-embedding b64)
+                                           entry (assoc v :embedding emb :embedding-b64 b64)]
                                        (when-let [chunk (:chunk v)]
                                          (semantic-pool/put-cached-embedding!
                                           pool (embedding-cache-key lateon chunk) emb))
@@ -380,17 +383,26 @@
             decoded)
           {})))))
 
+(defn- with-cached-b64 [chunks-map]
+  (into {}
+        (map (fn [[k v]]
+               (let [b64 (or (:embedding-b64 v) (encode-embedding (:embedding v)))]
+                 [k (assoc v :embedding-b64 b64)])))
+        chunks-map))
+
 (defn- save-cached-embeddings! [overlay lateon chunks-map]
   (let [rev (:model-revision lateon)
-        ver (long (or (:document-version lateon) semantic-document/current-document-version))]
+        ver (long (or (:document-version lateon) semantic-document/current-document-version))
+        enriched (with-cached-b64 chunks-map)]
     (when-let [cache-atom (:embeddings-cache overlay)]
       (reset! cache-atom
-              {:model-revision rev :document-version ver :chunks chunks-map}))
+              {:model-revision rev :document-version ver :chunks enriched}))
     (when-let [p (:embeddings-path overlay)]
       (let [disk-chunks (into {}
                               (map (fn [[k v]]
-                                     [k (assoc v :embedding (encode-embedding (:embedding v)))]))
-                              chunks-map)]
+                                     [k (-> (dissoc v :embedding-b64)
+                                            (assoc :embedding (:embedding-b64 v)))]))
+                              enriched)]
         (repo/write-edn-atomic!
          (Paths/get p (make-array String 0))
          {:version embeddings-version
@@ -409,9 +421,11 @@
              ov-entry (get cached cid)]
          (cond
            lru-emb
-           {:ready (assoc ready cid {:document-hash (:document-hash chunk)
-                                     :chunk chunk
-                                     :embedding lru-emb})
+           {:ready (assoc ready cid
+                          (cond-> {:document-hash (:document-hash chunk)
+                                   :chunk chunk
+                                   :embedding lru-emb}
+                            (:embedding-b64 ov-entry) (assoc :embedding-b64 (:embedding-b64 ov-entry))))
             :missing missing}
 
            (and ov-entry (= (:document-hash chunk) (:document-hash ov-entry)))
@@ -465,7 +479,8 @@
                                              (assoc m (:id chunk)
                                                     {:document-hash (:document-hash chunk)
                                                      :chunk chunk
-                                                     :embedding emb}))
+                                                     :embedding emb
+                                                     :embedding-b64 (encode-embedding emb)}))
                                            acc
                                            (map vector batch embs))
                           next-encoded (inc encoded-batches)]

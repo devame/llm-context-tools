@@ -78,8 +78,8 @@
    :query-timeout-ms 1500
    :candidate-count 100
    :n-ivf-probe 8
-   :centroid-score-threshold nil
-   :n-full-scores 4096
+   :centroid-score-threshold 0.4
+   :n-full-scores 512
    :lease-ms 120000
    :visibility-timeout-ms 180000
    :visibility-poll-ms 250
@@ -98,16 +98,16 @@
   :intent-rerank true
   :intent-candidate-count 100
   :candidate-reranker
-  {:enabled true
+  {:enabled false
    :blend-weight 0.22
    :candidate-count 30
    :query-timeout-ms 5000
-   :search-enabled true
+   :search-enabled false
    :search-candidate-count 15
    :search-timeout-ms 250
    :document-cache-size 2048}
   :query-router
-  {:enabled true
+  {:enabled false
    :next-plaid-version "1.7.0"
    :next-plaid-command ["next-plaid-api"]
    :model "mixedbread-ai/mxbai-edge-colbert-v0-32m"

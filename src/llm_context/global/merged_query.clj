@@ -139,6 +139,19 @@
          (take limit)
          (mapv #(dissoc % ::score)))))
 
+(defn- merged-field-tokens-fn [base-db overlay]
+  (let [ov-by-id (:lexical-entries-by-id overlay)
+        ov-entries (:lexical-entries overlay)]
+    (fn [h]
+      (let [id (:id h)]
+        (or (when ov-by-id (get (force ov-by-id) id))
+            (when ov-entries
+              (some (fn [e] (when (= id (:id (:rec e))) (:field-tokens e)))
+                    (force ov-entries)))
+            (if (contains? (:symbols-by-id overlay) id)
+              (lexical/symbol-field-tokens h)
+              (graph-read/symbol-field-tokens-cached base-db h)))))))
+
 (defn symbols
   ([base-graph overlay term] (symbols base-graph overlay term 128))
   ([base-graph overlay term limit]
@@ -158,10 +171,7 @@
        (pipeline/rank-lexical-candidates
         term combined
         {:corpus-stats corpus-stats
-         :field-tokens-fn (fn [h]
-                            (if (contains? ov-ids (:id h))
-                              (lexical/symbol-field-tokens h)
-                              (graph-read/symbol-field-tokens-cached base-db h)))
+         :field-tokens-fn (merged-field-tokens-fn base-db overlay)
          :aux-score-fn #(/ 1.0 (inc (double (::rank %))))
          :strip-keys [::rank]
          :lit-cov-weight 1.0
@@ -490,7 +500,8 @@
             rejected-count (- (count raw) surviving-count)
             remaining-ms (- effective-timeout (- (System/currentTimeMillis) started))]
         (if (and (pos? rejected-count)
-                 (< surviving-count target-k)
+                 (or (< surviving-count (min target-k 40))
+                     (>= rejected-count 10))
                  (>= (count raw) target-k)
                  (>= remaining-ms 150))
           (let [overfetch-k (min 200 (+ target-k (* 2 rejected-count)))
@@ -524,15 +535,9 @@
                                             (remove #(or (contains? tombstones (:file-id %))
                                                          (contains? ov-ids (:id %)))))]
                           (concat ov-agg base-agg)))]
-      (->> (concat lexical-sym lexical-agg)
-           (reduce (fn [{:keys [seen results]} c]
-                     (if (contains? seen (:id c))
-                       {:seen seen :results results}
-                       {:seen (conj seen (:id c)) :results (conj results c)}))
-                   {:seen #{} :results []})
-           :results
-           (take candidate-limit)
-           vec))))
+      (query/merge-intent-candidates
+       (concat lexical-sym lexical-agg)
+       candidate-limit))))
 
 (defn calibrate-overlay-semantic-scores
   "Calibrate exact float32 overlay MaxSim scores onto quantized NextPlaid base
@@ -642,6 +647,7 @@
                                                   (cond-> {:semantic-score-by-id sem-score-by-id
                                                            :caller-counts caller-counts
                                                            :corpus-stats corpus-stats
+                                                           :field-tokens-fn (merged-field-tokens-fn base-db overlay)
                                                            :candidate-edges candidate-edges
                                                            :router-strategy router-strategy
                                                            :aggregate-symbol-ids aggregate-symbol-ids

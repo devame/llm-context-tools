@@ -34,6 +34,10 @@
          (get-in loaded [:semantic :lateon-code :cold-ingestion :enabled])))
     (is (= 120000
            (get-in loaded [:semantic :lateon-code :startup-timeout-ms])))
+    (is (= 0.4
+           (get-in loaded [:semantic :lateon-code :centroid-score-threshold])))
+    (is (= 512
+           (get-in loaded [:semantic :lateon-code :n-full-scores])))
     (is (= 4 (get-in loaded [:context :trace-depth])))
     (is (= 200 (get-in loaded [:context :trace-limit])))
     (is (= :auto (get-in loaded [:context :intent-source-preference])))
@@ -41,10 +45,10 @@
     (is (= 4 (get-in loaded [:context :intent-max-seeds])))
     (is (true? (get-in loaded [:context :intent-rerank])))
     (is (= 100 (get-in loaded [:context :intent-candidate-count])))
-    (is (true? (get-in loaded [:context :candidate-reranker :enabled])))
+    (is (false? (get-in loaded [:context :candidate-reranker :enabled])))
     (is (not (contains? (get-in loaded [:context :candidate-reranker]) :mode)))
     (is (= 0.22 (get-in loaded [:context :candidate-reranker :blend-weight])))
-    (is (true? (get-in loaded [:context :candidate-reranker :search-enabled])))
+    (is (false? (get-in loaded [:context :candidate-reranker :search-enabled])))
     (is (= 15 (get-in loaded [:context :candidate-reranker
                               :search-candidate-count])))
     (is (= 250 (get-in loaded [:context :candidate-reranker
@@ -53,6 +57,7 @@
                               :candidate-count])))
     (is (= 5000 (get-in loaded [:context :candidate-reranker
                                 :query-timeout-ms])))
+    (is (false? (get-in loaded [:context :query-router :enabled])))
     (is (= "mixedbread-ai/mxbai-edge-colbert-v0-32m"
            (get-in loaded [:context :query-router :model])))
     (is (= :cpu (get-in loaded [:context :query-router :accelerator])))

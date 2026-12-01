@@ -183,10 +183,8 @@
                                 (:has-caller-counts? features)
                                 (:private? features)
                                 (:caller-centrality features))
-            stage1-score (if score-aware?
-                           (score-stage1-features rw features)
-                           (double (or (:stage1-score features)
-                                       (score-stage1-features rw features))))
+            stage1-score (double (or (:stage1-score features)
+                                     (score-stage1-features rw features)))
             ppr-score (double (or (:ppr features) 0.0))
             hub-score (double (or (:hub features) 0.0))
             prf-score (double (or (:prf features) 0.0))
@@ -412,10 +410,12 @@
           sem-sigma sigma
           sem-min (if (seq sem-values) (reduce min sem-values) 0.0)
           sem-max (if (seq sem-values) (reduce max sem-values) 0.0)
+          ft-fn (or (:field-tokens-fn opts) lexical/symbol-field-tokens)
+          matcher (lexical/prepare-query-matcher term)
           field-token-map (when score-aware?
                             (into {}
                                   (map (fn [{:keys [k enriched]}]
-                                         [k (lexical/symbol-field-tokens enriched)]))
+                                         [k (ft-fn enriched)]))
                                   entries))
           corpus-stats (when score-aware?
                          (or (:corpus-stats opts)
@@ -461,15 +461,15 @@
           stage1-entries
           (mapv
            (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
-             (let [exact? (boolean (some #(lexical/exact-identifier-match? term %)
+             (let [exact? (boolean (some #(lexical/exact-identifier-match?* matcher %)
                                          syms-for-k))
                    lit-count (long (reduce max 0
-                                           (map #(lexical/exact-literal-match-count term %)
+                                           (map #(lexical/exact-literal-match-count* matcher %)
                                                 syms-for-k)))
                    lit? (pos? lit-count)
                    tier (cond exact? 0 lit? 1 :else 2)
                    verbatim-lit? (and lit?
-                                      (boolean (some #(lexical/verbatim-literal-match? term %)
+                                      (boolean (some #(lexical/verbatim-literal-match?* matcher %)
                                                      syms-for-k)))
                    verbatim-lit-bonus (if verbatim-lit? constants/hybrid-verbatim-lit-bonus 0.0)
                    lit-spec-bonus (if lit?
@@ -477,7 +477,7 @@
                                        (lexical/literal-specificity lit-count enriched))
                                     0.0)
                    lit-bonus (+ (* constants/hybrid-lit-repeat-step
-                                   (min constants/hybrid-lit-repeat-cap
+                                   (min constants/lexical-lit-repeat-cap
                                         (max 0 (dec lit-count))))
                                 verbatim-lit-bonus
                                 lit-spec-bonus)
@@ -498,7 +498,7 @@
                    (caller-multipliers rw score-aware? exact? lit? has-caller-counts?
                                        (:private? enriched) caller-centrality)
                    shape-bonus (if (and score-aware? (not exact?) (not lit?))
-                                 (lexical/intent-shape-bonus term enriched)
+                                 (lexical/intent-shape-bonus* matcher enriched)
                                  0.0)
                    field-cov (if (and score-aware? (not exact?) (not lit?))
                                (double (lexical/corpus-idf-coverage terms weights (get field-token-map k)))
@@ -783,6 +783,7 @@
                                     (cond-> {:semantic-score-by-id sem-score-by-id
                                              :caller-counts caller-counts
                                              :corpus-stats corpus-stats
+                                             :field-tokens-fn #(graph-read/symbol-field-tokens-cached db %)
                                              :candidate-edges candidate-edges
                                              :router-strategy router-strategy
                                              :aggregate-symbol-ids aggregate-symbol-ids

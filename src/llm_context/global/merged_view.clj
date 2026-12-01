@@ -82,19 +82,27 @@
       []
       (graph-read/file-symbols base-db file-path))))
 
+(defn- merged-exact-symbols-batch [base-db overlay terms limit]
+  (let [terms (vec (distinct (remove str/blank? terms)))]
+    (if (empty? terms)
+      []
+      (let [ov-matches (->> terms
+                            (mapcat (fn [term]
+                                      (concat (when-let [by-id (get (:symbols-by-id overlay) term)] [by-id])
+                                              (get (:symbols-by-name overlay) term)
+                                              (get (:symbols-by-qname overlay) term))))
+                            distinct)
+            base-matches (->> (graph-read/exact-symbols-batch
+                               base-db terms (when limit (* 2 (long limit))))
+                              (remove #(or (tombstoned-symbol? overlay %)
+                                           (overlay-symbol? overlay (:id %)))))
+            sorted (->> (concat ov-matches base-matches)
+                        distinct
+                        (sort-by (juxt :qualified-name :id)))]
+        (vec (if limit (take limit sorted) sorted))))))
+
 (defn- merged-exact-symbols [base-db overlay term limit]
-  (let [ov-matches (->> (concat (when-let [by-id (get (:symbols-by-id overlay) term)] [by-id])
-                                (get (:symbols-by-name overlay) term)
-                                (get (:symbols-by-qname overlay) term))
-                        distinct)
-        base-matches (->> (if limit
-                            (graph-read/exact-symbols base-db term (* 2 (long limit)))
-                            (graph-read/exact-symbols base-db term))
-                          (remove #(or (tombstoned-symbol? overlay %)
-                                       (overlay-symbol? overlay (:id %)))))
-        sorted (->> (concat ov-matches base-matches)
-                    (sort-by (juxt :qualified-name :id)))]
-    (vec (if limit (take limit sorted) sorted))))
+  (merged-exact-symbols-batch base-db overlay [term] limit))
 
 (defn- merged-topics-by-ids [base-db overlay ids]
   (let [ids (vec (distinct ids))
@@ -134,7 +142,7 @@
     (let [kinds (set edge-kinds)
           tombstone-syms (:tombstone-symbol-ids overlay)
           removed-syms (:removed-symbol-ids overlay)
-          base-limit (max 2000 (* 4 (long limit)))
+          base-limit (max 64 (* 4 (long limit)))
           base-rows (->> (graph-read/adjacent-exact base-db frontier-ids (assoc opts :limit base-limit))
                          (remove (fn [{:keys [from to]}]
                                    (or (contains? tombstone-syms from)
@@ -343,6 +351,36 @@
                                       symbol-ids))]
     (into (sorted-map) (merge-with + base-freqs ov-freqs))))
 
+(defn- merged-reference-summaries-by-symbol [base-db overlay symbol-ids]
+  (let [tombstoned (:tombstone-symbol-ids overlay)
+        suppressed (:suppressed-reference-ids overlay)
+        surviving-ids (vec (remove #(contains? tombstoned %) symbol-ids))
+        base-rows (if (seq surviving-ids)
+                    (graph-read/prepared-q
+                     base-db
+                     '[:find ?sid ?rid ?cls
+                       :in $ [?sid ...]
+                       :where
+                       [?s :symbol/id ?sid]
+                       [?r :reference/symbol ?s]
+                       [?r :reference/id ?rid]
+                       [?r :reference/classification ?cls]]
+                     surviving-ids)
+                    [])
+        by-sym (reduce (fn [acc [sid rid cls]]
+                         (if (contains? suppressed rid)
+                           acc
+                           (update-in acc [sid cls] (fnil inc 0))))
+                       {}
+                       base-rows)]
+    (reduce (fn [acc sid]
+              (reduce (fn [m r]
+                        (update-in m [sid (:reference/classification r)] (fnil inc 0)))
+                      acc
+                      (get-in overlay [:references-by-symbol sid])))
+            by-sym
+            symbol-ids)))
+
 (defn- called-symbol-ids [base-db overlay]
   (let [tombstone-syms (:tombstone-symbol-ids overlay)
         base-call-rows (graph-read/prepared-q
@@ -482,6 +520,8 @@
     (merged-exact-symbols base-db overlay term nil))
   (-exact-symbols [_ term limit]
     (merged-exact-symbols base-db overlay term limit))
+  (-exact-symbols-batch [_ terms limit]
+    (merged-exact-symbols-batch base-db overlay terms limit))
 
   (-symbols-by-ids [_ ids]
     (merged-symbols-by-ids base-db overlay ids))
@@ -509,6 +549,9 @@
 
   (-reference-summary [_ symbol-ids]
     (merged-reference-summary base-db overlay symbol-ids))
+
+  (-reference-summaries-by-symbol [_ symbol-ids]
+    (merged-reference-summaries-by-symbol base-db overlay symbol-ids))
 
   (-effects-for-symbols [_ symbol-ids]
     (merged-effects-for-symbols base-db overlay symbol-ids))

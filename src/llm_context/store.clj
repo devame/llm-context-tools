@@ -6,8 +6,7 @@
   (:import [java.io Closeable]
            [java.nio.file AtomicMoveNotSupportedException Files LinkOption Path
             StandardCopyOption]
-           [java.util Collections WeakHashMap]
-           [java.util.concurrent.atomic AtomicLong]))
+           [java.util Collections WeakHashMap]))
 
 (defprotocol GraphStore
   (database [store] "Return an immutable database value for querying.")
@@ -58,6 +57,8 @@
                  attribute)))
        set))
 
+(def ^:private max-canonical-tx-history 64)
+
 (def ^:private canonical-versions
   (Collections/synchronizedMap (WeakHashMap.)))
 
@@ -66,40 +67,98 @@
     (nil? target) nil
     (instance? datalevin.db.DB target) (.-store ^datalevin.db.DB target)
     (satisfies? GraphStore target) (db-store-obj (database target))
+    (d/conn? target) (db-store-obj (d/db target))
     (instance? clojure.lang.IDeref target) (db-store-obj @target)
     :else target))
 
+(defn- current-db [target]
+  (cond
+    (nil? target) nil
+    (instance? datalevin.db.DB target) target
+    (satisfies? GraphStore target) (database target)
+    (d/conn? target) (d/db target)
+    (instance? clojure.lang.IDeref target) (current-db @target)
+    :else nil))
+
 (defn register-store-version!
-  "Ensure a canonical-graph mutation counter exists for `connection`."
+  "Ensure an MVCC-safe canonical-graph version tracker exists for `connection`."
   [connection]
-  (when-let [store-obj (db-store-obj (d/db connection))]
-    (locking canonical-versions
-      (or (.get canonical-versions store-obj)
-          (let [counter (AtomicLong. 1)]
-            (.put canonical-versions store-obj counter)
-            counter)))))
+  (let [db (d/db connection)]
+    (when-let [store-obj (db-store-obj db)]
+      (let [init-tx (long (or (:max-tx db) 0))]
+        (locking canonical-versions
+          (or (.get canonical-versions store-obj)
+              (let [tracker (atom {:txs [init-tx] :in-flight 0})]
+                (.put canonical-versions store-obj tracker)
+                tracker)))))))
+
+(defn- push-canonical-tx [txs tx]
+  (let [tx (long tx)]
+    (if (= tx (long (peek txs)))
+      txs
+      (let [v (conj txs tx)]
+        (if (> (count v) max-canonical-tx-history)
+          (subvec v (- (count v) max-canonical-tx-history))
+          v)))))
 
 (defn bump-canonical-version!
-  "Increment the canonical-graph mutation counter for `target`. Operational
+  "Record the latest canonical transaction for `target`. Operational
   `:semantic.*` queue writes do not call this, preserving read caches."
   [target]
-  (when-let [store-obj (db-store-obj target)]
-    (when-let [^AtomicLong counter (locking canonical-versions
-                                     (.get canonical-versions store-obj))]
-      (.incrementAndGet counter))))
+  (when-let [db (current-db target)]
+    (when-let [store-obj (db-store-obj db)]
+      (when-let [tracker (locking canonical-versions
+                           (.get canonical-versions store-obj))]
+        (let [tx (long (or (:max-tx db) 0))]
+          (swap! tracker update :txs push-canonical-tx tx))))))
+
+(defn with-canonical-write!
+  "Bracket a canonical write on `target` so concurrent readers never share a
+  canonical cache key while a canonical mutation is in flight, and record the
+  committed canonical `max-tx` upon completion."
+  [target f]
+  (let [db0 (current-db target)
+        store-obj (db-store-obj db0)
+        tracker (when store-obj
+                  (locking canonical-versions
+                    (.get canonical-versions store-obj)))]
+    (when tracker
+      (swap! tracker update :in-flight (fnil inc 0)))
+    (try
+      (f)
+      (finally
+        (when tracker
+          (let [tx (long (or (:max-tx (current-db target))
+                             (:max-tx db0)
+                             0))]
+            (swap! tracker
+                   (fn [state]
+                     {:txs (push-canonical-tx (:txs state) tx)
+                      :in-flight (max 0 (dec (long (:in-flight state 0))))}))))))))
 
 (defn canonical-version
-  "Return the canonical-graph mutation version for `db`, falling back to
-  `[max-tx max-eid]` for unregistered test connections."
+  "Return the latest canonical `max-tx` at or before `db`'s `max-tx`, falling
+  back to `[max-tx max-eid]` while a canonical write is in flight or when `db`
+  is unregistered or older than retained canonical history."
   [db]
   (when (instance? datalevin.db.DB db)
     (let [store-obj (.-store ^datalevin.db.DB db)
-          ^AtomicLong counter (when store-obj
-                                (locking canonical-versions
-                                  (.get canonical-versions store-obj)))]
-      (if counter
-        (.get counter)
-        [(:max-tx db) (:max-eid db)]))))
+          tracker (when store-obj
+                    (locking canonical-versions
+                      (.get canonical-versions store-obj)))]
+      (if-not tracker
+        [(:max-tx db) (:max-eid db)]
+        (let [{:keys [txs in-flight]} @tracker
+              db-tx (long (or (:max-tx db) 0))]
+          (if (pos? (long in-flight))
+            [(:max-tx db) (:max-eid db)]
+            (or (loop [i (dec (count txs))]
+                  (when (>= i 0)
+                    (let [c-tx (long (nth txs i))]
+                      (if (<= c-tx db-tx)
+                        c-tx
+                        (recur (dec i))))))
+                [(:max-tx db) (:max-eid db)])))))))
 
 (defn- existing-identity-eids
   "Resolve a set of canonical identities via O(1) lookup-ref point lookups."
@@ -460,47 +519,50 @@
   explicit recovery state instead of advertising whatever batches happened
   to commit as a queryable graph."
   [store]
-  (d/transact!
+  (with-canonical-write!
    (:connection store)
-   [{:llm-context/meta-key graph-metadata-key
-     :llm-context/graph-format schema/graph-format-version
-     :llm-context/analyzer-name graph-update-analyzer-name
-     :llm-context/replacement-strategy replacement-strategy}])
-  (bump-canonical-version! (:connection store)))
+   #(d/transact!
+     (:connection store)
+     [{:llm-context/meta-key graph-metadata-key
+       :llm-context/graph-format schema/graph-format-version
+       :llm-context/analyzer-name graph-update-analyzer-name
+       :llm-context/replacement-strategy replacement-strategy}])))
 
 (defn write-graph-metadata!
   [store {:keys [analyzer-name analyzer-version janet-catalog-version
                  analyzer-configuration-fingerprint
                  semantic-fingerprint-version semantic-document-version
                  semantic-index-name]}]
-  (d/transact!
+  (with-canonical-write!
    (:connection store)
-   [(cond-> {:llm-context/meta-key graph-metadata-key
-             :llm-context/graph-format schema/graph-format-version
-             :llm-context/analyzer-name analyzer-name
-             :llm-context/replacement-strategy replacement-strategy
-             :llm-context/analyzer-version analyzer-version
-             :llm-context/janet-catalog-version janet-catalog-version
-             :llm-context/semantic-document-version semantic-document-version
-             :llm-context/semantic-index-name semantic-index-name}
-      semantic-fingerprint-version
-      (assoc :llm-context/semantic-fingerprint-version
-             semantic-fingerprint-version)
-      analyzer-configuration-fingerprint
-      (assoc :llm-context/analyzer-configuration-fingerprint
-             analyzer-configuration-fingerprint))])
-  (bump-canonical-version! (:connection store)))
+   #(d/transact!
+     (:connection store)
+     [(cond-> {:llm-context/meta-key graph-metadata-key
+               :llm-context/graph-format schema/graph-format-version
+               :llm-context/analyzer-name analyzer-name
+               :llm-context/replacement-strategy replacement-strategy
+               :llm-context/analyzer-version analyzer-version
+               :llm-context/janet-catalog-version janet-catalog-version
+               :llm-context/semantic-document-version semantic-document-version
+               :llm-context/semantic-index-name semantic-index-name}
+        semantic-fingerprint-version
+        (assoc :llm-context/semantic-fingerprint-version
+               semantic-fingerprint-version)
+        analyzer-configuration-fingerprint
+        (assoc :llm-context/analyzer-configuration-fingerprint
+               analyzer-configuration-fingerprint))])))
 
 (defn update-semantic-index-name!
   "Update only :llm-context/semantic-index-name on the analysis-format metadata
   entity without modifying any other compatibility attributes."
   [store index-name]
   (when (and (string? index-name) (seq index-name) (graph-metadata store))
-    (d/transact!
+    (with-canonical-write!
      (:connection store)
-     [{:llm-context/meta-key graph-metadata-key
-       :llm-context/semantic-index-name index-name}])
-    (bump-canonical-version! (:connection store))
+     #(d/transact!
+       (:connection store)
+       [{:llm-context/meta-key graph-metadata-key
+         :llm-context/semantic-index-name index-name}]))
     index-name))
 
 (defn reset-semantic-state!
@@ -903,8 +965,9 @@
     (validate-identities! entities)
     (validate-relationships! (d/db connection) entities false)
     (when (seq entities)
-      (d/transact! connection (entities->tx (d/db connection) entities #{}))
-      (bump-canonical-version! connection)
+      (with-canonical-write!
+       connection
+       #(d/transact! connection (entities->tx (d/db connection) entities #{})))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-all! [this entities]
@@ -928,22 +991,24 @@
           asserted-identities (set (map entity-identity ordered))
           existing-identity-index
           (canonical-identity-index (d/db connection))]
-      ;; Upsert first. This restores any identities lost by an interrupted
-      ;; earlier replacement and is safe to repeat after every committed batch.
-      (transact-upsert-batches! connection ordered existing-identity-index
-                                batch-size
-                                max-transaction-weight before-transaction
-                                on-progress)
-      ;; Compute removals only after the desired snapshot has landed. A retry
-      ;; can therefore never mistake an as-yet-unrestored desired identity for
-      ;; stale data.
-      (let [stale (keep (fn [[identity eid]]
-                          (when-not (contains? asserted-identities identity)
-                            eid))
-                        existing-identity-index)]
-        (transact-stale-cleanup-batches! connection stale batch-size
-                                         before-transaction on-progress))
-      (bump-canonical-version! connection)
+      (with-canonical-write!
+       connection
+       (fn []
+         ;; Upsert first. This restores any identities lost by an interrupted
+         ;; earlier replacement and is safe to repeat after every committed batch.
+         (transact-upsert-batches! connection ordered existing-identity-index
+                                   batch-size
+                                   max-transaction-weight before-transaction
+                                   on-progress)
+         ;; Compute removals only after the desired snapshot has landed. A retry
+         ;; can therefore never mistake an as-yet-unrestored desired identity for
+         ;; stale data.
+         (let [stale (keep (fn [[identity eid]]
+                             (when-not (contains? asserted-identities identity)
+                               eid))
+                           existing-identity-index)]
+           (transact-stale-cleanup-batches! connection stale batch-size
+                                            before-transaction on-progress))))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-file! [this file entities]
@@ -965,8 +1030,7 @@
           _ (validate-identities! all-entities)
           _ (validate-relationships! db all-entities false old-symbol-ids)
           tx (file-replacement-tx db file entities)]
-      (d/transact! connection tx)
-      (bump-canonical-version! connection)
+      (with-canonical-write! connection #(d/transact! connection tx))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-file-and-mark! [this file entities dirty-markers]
@@ -989,9 +1053,9 @@
           _ (validate-relationships! db all-entities false old-symbol-ids)
           graph-tx (file-replacement-tx db file entities)
           markers (dirty-marker-tx db dirty-markers)]
-      (d/transact! connection
-                   (vec (concat graph-tx markers)))
-      (bump-canonical-version! connection)
+      (with-canonical-write!
+       connection
+       #(d/transact! connection (vec (concat graph-tx markers))))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (delete-file! [this file-id]
@@ -1001,8 +1065,7 @@
           tx (cond-> owned
                file (conj [:db/retractEntity file]))]
       (when (seq tx)
-        (d/transact! connection tx)
-        (bump-canonical-version! connection)
+        (with-canonical-write! connection #(d/transact! connection tx))
         (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
 
   (delete-file-and-mark! [this file-id dirty-markers]
@@ -1014,8 +1077,7 @@
           marker-tx (dirty-marker-tx db dirty-markers)
           tx (vec (concat graph-tx marker-tx))]
       (when (seq tx)
-        (d/transact! connection tx)
-        (bump-canonical-version! connection)
+        (with-canonical-write! connection #(d/transact! connection tx))
         (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
 
   (prune-orphan-topics! [_]
@@ -1031,9 +1093,10 @@
                     db))
           topics (remove referenced topics)]
       (when (seq topics)
-        (d/transact! connection
-                     (mapv (fn [topic] [:db/retractEntity topic]) topics))
-        (bump-canonical-version! connection))
+        (with-canonical-write!
+         connection
+         #(d/transact! connection
+                       (mapv (fn [topic] [:db/retractEntity topic]) topics))))
       (count topics)))
 
   (query [_ query-form inputs]

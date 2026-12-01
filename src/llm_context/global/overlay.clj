@@ -371,6 +371,13 @@
                                 :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
                                 :field-tokens (lexical/symbol-field-tokens rec)}))))
                    raw-symbols))
+           :lexical-entries-by-id
+           (delay
+             (into {}
+                   (keep (fn [sym]
+                           (when-let [rec (get symbols-by-id (:symbol/id sym))]
+                             [(:id rec) (lexical/symbol-field-tokens rec)])))
+                   raw-symbols))
            :overlay-lexical-stats
            (delay (lexical/build-corpus-stats sym-records))
            :tombstoned-lexical-stats
