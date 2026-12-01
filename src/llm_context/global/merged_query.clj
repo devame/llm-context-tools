@@ -651,11 +651,12 @@
 
 (defn calibrate-overlay-semantic-scores
   "Calibrate exact float32 overlay MaxSim scores onto quantized NextPlaid base
-  scores using the empirically measured ~0.878 multiplicative quantization ratio
-  when both pools are non-empty, preserving relative ordering cleanly."
+  scores using the empirically measured ~0.99 multiplicative quantization ratio
+  (measured with trained 4-bit PLAID residuals) when both pools are non-empty,
+  preserving relative ordering cleanly."
   ([fresh-base ov-cands]
    (calibrate-overlay-semantic-scores fresh-base ov-cands {}))
-  ([fresh-base ov-cands {:keys [quantization-scale] :or {quantization-scale 0.878}}]
+  ([fresh-base ov-cands {:keys [quantization-scale] :or {quantization-scale 0.99}}]
    (if (or (empty? fresh-base) (empty? ov-cands))
      (vec ov-cands)
      (let [scale (double quantization-scale)]
