@@ -186,8 +186,8 @@
     (is (= 5000 (:timeout-ms (first @requests))))
     (is (= 8 (get-in (first @requests)
                      [:body :params :n_ivf_probe])))
-    (is (nil? (get-in (first @requests)
-                      [:body :params :centroid_score_threshold])))))
+    (is (= 0.4 (get-in (first @requests)
+                       [:body :params :centroid_score_threshold])))))
 
 (deftest direct-encoding-decodes-compact-little-endian-floats
   (let [requests (atom [])

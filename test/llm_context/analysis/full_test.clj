@@ -140,7 +140,7 @@
               :analyzer-phase-start :analyzer-phase-complete
               :analyzer-phase-start :analyzer-phase-complete
               :analyzer-phase-start :analyzer-phase-complete
-              :parse-complete :staging-complete
+              :parse-complete
               :persist-start :storage-sample :persist-progress
               :analyzer-finalize-start :analyzer-finalize-complete
               :semantic-reconcile-start :semantic-reconcile-complete
@@ -183,7 +183,9 @@
               "llm-context-full-staging-resume-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         project (project/context (str root))
-        settings (assoc-in (config/defaults) [:store :minimum-free-space-bytes] 0)
+        settings (-> (config/defaults)
+                     (assoc-in [:store :minimum-free-space-bytes] 0)
+                     (assoc-in [:analysis :resumable-staging] true))
         source {:relative-path "src/app.clj" :content "(ns app)"
                 :size 8 :modified-at 1 :language :language/clojure}
         output {:file {:entity/type :entity.type/file

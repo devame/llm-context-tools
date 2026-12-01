@@ -514,8 +514,7 @@
                :db/unique :db.unique/identity}
    :effect/kind {:db/valueType :db.type/keyword}
    :effect/symbol {:db/valueType :db.type/ref}
-   :effect/detail {:db/valueType :db.type/string
-                   :db/noindex true}
+   :effect/detail {:db/valueType :db.type/string}
    :effect/confidence {:db/valueType :db.type/double
                        :db/noindex true}
 

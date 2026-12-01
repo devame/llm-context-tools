@@ -240,8 +240,11 @@
           files)))
 
 (defn- closure-candidate
-  [graph project config progress {:keys [files diagnostics]}]
-  (let [active (active-manifests graph project)
+  ([graph project config progress]
+   (closure-candidate graph project config progress
+                      (files/discover project config supported-languages)))
+  ([graph project config progress {:keys [files diagnostics]}]
+   (let [active (active-manifests graph project)
         old-files (:files active)]
     (when (and active (= (set (keys old-files))
                          (set (keys (graph-read/files-by-path
@@ -324,7 +327,7 @@
                      :reused (count unaffected-paths)})
              :analyzers (expected-analyzers project)
              :diagnostics (vec (concat diagnostics (:diagnostics fresh)
-                                       (mapcat :diagnostics outputs)))}))))))
+                                       (mapcat :diagnostics outputs)))})))))))
 
 (defn commit-candidate!
   "Persist only changed/deleted files from a fully prepared candidate. The

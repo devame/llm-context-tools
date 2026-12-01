@@ -9,7 +9,8 @@
   (let [root (Files/createTempDirectory
               "llm-context-staging-"
               (make-array java.nio.file.attribute.FileAttribute 0))]
-    [(project/context (str root)) (config/defaults)]))
+    [(project/context (str root))
+     (assoc-in (config/defaults) [:analysis :resumable-staging] true)]))
 
 (def output
   {:file {:file/path "src/app.clj" :file/content-hash "sha256:content"}

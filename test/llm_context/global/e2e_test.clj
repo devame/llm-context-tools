@@ -687,21 +687,25 @@
       (finally
         (delete-tree! tmp)))))
 
-(defn- big-clj-source [edited-fn00? include-fn19? shift-lines?]
-  (str "(ns app.big)\n\n"
-       (when shift-lines? "\n\n\n")
-       "(defn fn-00\n"
-       (if edited-fn00?
-         "  \"Modified stage zero behavior for overfetchtok urgent calibration.\"\n"
-         "  \"Baseline stage zero behavior for bigpipeline coreflow overfetchtok urgent calibration.\"\n")
-       "  [x]\n  (+ x " (if edited-fn00? 100 0) "))\n\n"
-       (str/join
-        "\n"
-        (for [i (range 1 (if include-fn19? 20 19))]
-          (format (str "(defn fn-%02d\n"
-                       "  \"Process stage %02d for bigpipeline coreflow overfetchtok%s.\"\n"
-                       "  [x]\n  (+ x %d))\n")
-                  i i (if (= i 19) " urgent" "") i)))))
+(defn- big-clj-source
+  ([edited-fn00? include-fn19? shift-lines?]
+   (big-clj-source edited-fn00? include-fn19? shift-lines? false))
+  ([edited-fn00? include-fn19? shift-lines? edit-batch?]
+   (str "(ns app.big)\n\n"
+        (when shift-lines? "\n\n\n")
+        "(defn fn-00\n"
+        (if edited-fn00?
+          "  \"Modified stage zero behavior for overfetchtok urgent calibration.\"\n"
+          "  \"Baseline stage zero behavior for bigpipeline coreflow overfetchtok urgent calibration.\"\n")
+        "  [x]\n  (+ x " (if edited-fn00? 100 0) "))\n\n"
+        (str/join
+         "\n"
+         (for [i (range 1 (if include-fn19? 20 19))]
+           (format (str "(defn fn-%02d\n"
+                        "  \"Process stage %02d for bigpipeline coreflow overfetchtok%s.\"\n"
+                        "  [x]\n  (+ x %d))\n")
+                   i i (if (or (<= i 9) (= i 19)) " urgent" "")
+                   (if (and edit-batch? (<= i 9)) (+ 100 i) i)))))))
 
 (defn- scoring-semantic-client [docs-atom search-calls-atom]
   (reify semantic-index/SemanticIndex
@@ -875,11 +879,22 @@
                               :args ["overfetchtok urgent" "--mode" "lateon-only" "--explain"]})
                     ret (get-in res [:value :retrieval])
                     top-ks (mapv :top-k @search-calls)]
+                (is (not (:base-overfetched? ret)))
+                (is (= [100] top-ks))
+                ;; fn-00 (modified) and fn-19 (deleted) rejected in base without redundant over-fetch
+                (is (= 2 (:rejected-stale-candidate-count ret))))
+              (spit (str (.resolve ws-a "src/app/big.clj")) (big-clj-source true false true true))
+              (reset! search-calls [])
+              (let [res (req (str rt) ws-a
+                             {:op :query :subcommand "search"
+                              :args ["overfetchtok urgent" "--mode" "lateon-only" "--explain"]})
+                    ret (get-in res [:value :retrieval])
+                    top-ks (mapv :top-k @search-calls)]
                 (is (true? (:base-overfetched? ret)))
-                (is (= 104 (:base-overfetch-candidate-count ret)))
-                (is (= [100 104] top-ks))
-                ;; fn-00 (modified) and fn-19 (deleted) rejected in base
-                (is (= 2 (:rejected-stale-candidate-count ret))))))))
+                (is (= 122 (:base-overfetch-candidate-count ret)))
+                (is (= [100 122] top-ks))
+                ;; fn-00..fn-09 (modified) and fn-19 (deleted) rejected in base
+                (is (= 11 (:rejected-stale-candidate-count ret))))))))
       (finally
         (delete-tree! tmp)))))
 
