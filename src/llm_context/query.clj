@@ -114,12 +114,15 @@
    (let [db (store/database graph)
          candidate-limit (long (or limit 128))
          fetch-limit (min 320 (* 3 candidate-limit))
+         {:keys [positive contrastive?]} (lexical/split-contrastive-query term)
+         pos-term (if contrastive? positive term)
          variants (lexical/identifier-variants term)
          exact (->> variants
                     (mapcat #(graph-read/exact-symbols db % candidate-limit))
                     distinct
                     (take fetch-limit)
                     vec)
+         primary-fts-q (lexical/fulltext-query pos-term)
          fulltext-query
          [':find '?id '?score
           ':in '$ '?query
@@ -134,12 +137,42 @@
           ':limit fetch-limit]
          fulltext-rows
          (fulltext-or-literal
-          #(store/query graph fulltext-query [(lexical/fulltext-query term)]))
+          #(store/query graph fulltext-query [primary-fts-q]))
+         terms (lexical/query-terms pos-term)
+         corpus-stats (graph-read/base-corpus-stats graph)
+         idf-weights (lexical/corpus-idf corpus-stats terms)
+         rescue-rows
+         (when (and (> (count terms) 3) (>= (count fulltext-rows) fetch-limit))
+           (let [top-idf-terms (->> terms
+                                    (sort-by #(- (double (get idf-weights % 0.0))))
+                                    (take 3))
+                 rescue-q (str/join " " top-idf-terms)]
+             (when (and (not (str/blank? rescue-q))
+                        (not= rescue-q primary-fts-q))
+               (fulltext-or-literal
+                #(store/query graph
+                              [':find '?id '?score
+                               ':in '$ '?query
+                               ':where
+                               [(list 'fulltext '$ '?query
+                                      {:domains ["symbols"]
+                                       :display :refs+scores
+                                       :top 48})
+                                '[[?symbol ?attribute ?value ?score]]]
+                               '[?symbol :symbol/id ?id]
+                               ':order-by '[?score :desc ?id :asc]
+                               ':limit 48]
+                              [rescue-q])))))
          fulltext-scores
-         (reduce (fn [scores [id score]]
-                   (update scores id (fnil max Double/NEGATIVE_INFINITY)
-                           (double score)))
-                 {} fulltext-rows)
+         (as-> (reduce (fn [scores [id score]]
+                         (update scores id (fnil max Double/NEGATIVE_INFINITY)
+                                 (double score)))
+                       {} fulltext-rows)
+               m
+           (reduce (fn [scores [id score]]
+                     (update scores id (fnil max Double/NEGATIVE_INFINITY)
+                             (* 0.75 (double score))))
+                   m (or rescue-rows [])))
          fulltext-ids (->> fulltext-scores
                            (sort-by (fn [[id score]] [(- score) id]))
                            (map first))
@@ -166,9 +199,6 @@
                              (concat primary-ids substring-ids))
          candidates (graph-read/symbols-by-ids db candidate-ids)
          candidate-recs (keep #(get candidates %) candidate-ids)
-         terms (lexical/query-terms term)
-         corpus-stats (graph-read/base-corpus-stats graph)
-         idf-weights (lexical/corpus-idf corpus-stats terms)
          scored-prelim
          (mapv (fn [symbol]
                  (let [ft (lexical/symbol-field-tokens symbol)
@@ -546,9 +576,11 @@
         :effective-timeout-ms (or (:semantic-timeout-ms options)
                                   (get-in config [:semantic :lateon-code
                                                   :query-timeout-ms]))}
-       (hybrid/retrieve semantic-client config term mode
-                        {:candidate-count (:candidate-count options)
-                         :timeout-ms (:semantic-timeout-ms options)})))))
+       (let [{:keys [positive contrastive?]} (lexical/split-contrastive-query term)
+             sem-term (if contrastive? positive term)]
+         (hybrid/retrieve semantic-client config sem-term mode
+                          {:candidate-count (:candidate-count options)
+                           :timeout-ms (:semantic-timeout-ms options)}))))))
 
 (defn intent-lexical-results
   "Retrieve bounded lexical and (when intent-rerank? is set) aggregate candidates."
@@ -730,6 +762,12 @@
                            :else (intent-lexical-results
                                   graph term candidate-limit intent-rerank?))
          db (store/database graph)
+         minimum-margin (get-in config [:context :query-router :minimum-margin])
+         confident-advisory (intent/confident-advisory-shape
+                             intent-advisory minimum-margin)
+         router-strategy (when (or (= :auto (:requested-seed-mode plan))
+                                   (and (= :hybrid mode) (prose-search-query? term)))
+                           confident-advisory)
          response
          (case mode
            :fts-only (hybrid/fts-explain lexical-results)
@@ -737,7 +775,8 @@
                          graph config term [] semantic-attempt mode)
            :hybrid (hybrid/fuse-with-metadata
                     graph config term lexical-results semantic-attempt mode
-                    {:source-preference source-preference}))
+                    {:source-preference source-preference
+                     :router-strategy router-strategy}))
          aggregate-evidence
          (graph-read/aggregates-for-symbols
           db (mapv :id (:results response)))
@@ -766,10 +805,8 @@
                     :intent-rerank? intent-rerank?
                     :resolved-source-preference resolved
                     :precomputed-query-embedding precomputed-rerank-query})
-         minimum-margin (get-in config [:context :query-router :minimum-margin])
          advisory-shape (when (= :auto (:requested-seed-mode plan))
-                          (intent/confident-advisory-shape
-                           intent-advisory minimum-margin))
+                          confident-advisory)
          qualification-plan
          (cond-> plan
            advisory-shape (assoc :advisory-shape advisory-shape))
