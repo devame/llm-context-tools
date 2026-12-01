@@ -282,35 +282,8 @@
                       (> (count platforms) 1) (assoc :platforms platforms)))))
                (sort-by (juxt ::tier
                               (comp - :score)
-                              :qualified-name)))
-          diversified (if (and score-aware? prose-query?)
-                        (->> (loop [rem scored
-                                    counts {}
-                                    out (transient [])]
-                               (if-not (seq rem)
-                                 (persistent! out)
-                                 (let [item (first rem)
-                                       f (:file item)
-                                       tier (::tier item)]
-                                   (if (or (not= 2 tier) (str/blank? f))
-                                     (recur (next rem) counts (conj! out item))
-                                     (let [seen-n (long (get counts f 0))
-                                           mult (cond
-                                                  (< seen-n 2) 1.0
-                                                  (= seen-n 2) 0.94
-                                                  (= seen-n 3) 0.88
-                                                  :else 0.82)
-                                           adj (if (= 1.0 mult)
-                                                 item
-                                                 (update item :score #(* mult (double %))))]
-                                       (recur (next rem)
-                                              (assoc counts f (inc seen-n))
-                                              (conj! out adj)))))))
-                             (sort-by (juxt ::tier
-                                            (comp - :score)
-                                            :qualified-name)))
-                        scored)]
-      (mapv #(dissoc % ::tier) diversified))))
+                              :qualified-name)))]
+      (mapv #(dissoc % ::tier) scored))))
 
 (defn fts-results
   "Annotate bounded Datalevin results for the FTS-only ablation."

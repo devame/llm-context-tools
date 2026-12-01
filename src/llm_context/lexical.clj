@@ -577,6 +577,29 @@
                    (+ matched (* w best-field))
                    (+ total w))))))))
 
+(defn corpus-flat-coverage
+  "Corpus-IDF-weighted fraction of query `terms` matched in any field of
+  `field-tokens` without field-weight bias (used for Tier-1 literal matches)."
+  [terms idf-weights field-tokens]
+  (if (empty? terms)
+    0.0
+    (let [all-stems (into #{} (mapcat val) field-tokens)]
+      (loop [remaining terms
+             matched 0.0
+             total 0.0]
+        (if-not (seq remaining)
+          (if (pos? total) (/ matched total) 0.0)
+          (let [t (first remaining)
+                w (double (get idf-weights t 1.0))
+                long-t? (>= (count t) 5)
+                hit (cond
+                      (contains? all-stems t) 1.0
+                      (and long-t? (some #(str/starts-with? % t) all-stems)) 0.8
+                      :else 0.0)]
+            (recur (rest remaining)
+                   (+ matched (* w hit))
+                   (+ total w))))))))
+
 (defn term-idf-weights
   "Smoothed IDF weights for `terms` computed across `symbols` (or precomputed
   stem sets / field-stem maps). Rare terms receive higher weight than ubiquitous

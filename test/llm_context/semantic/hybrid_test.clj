@@ -811,26 +811,21 @@
     (is (= ["symbol:lit-leaf" "symbol:lit-hub"] (mapv :id tier1-literal)))
     (is (= tier1-literal tier1-no-callers))))
 
-(deftest corpus-idf-and-per-file-diversity-decay
+(deftest corpus-idf-ranks-distinctive-terms-over-generic-background
   (let [symbols {"symbol:eval" {:id "symbol:eval"
                                 :name "evaluate-request"
                                 :qualified-name "app.eval/evaluate-request"
                                 :file "src/eval.cljs"
-                                :doc "Evaluate transport request."
+                                :doc "Choose between WASM worker and native evaluation transport."
                                 :kind :symbol.kind/function
                                 :platform :cljs}
-                 "symbol:w1" {:id "symbol:w1" :name "worker-a" :qualified-name "app.worker/worker-a"
-                              :file "src/worker.cljs" :doc "WASM worker transport helper."
-                              :kind :symbol.kind/function :platform :cljs}
-                 "symbol:w2" {:id "symbol:w2" :name "worker-b" :qualified-name "app.worker/worker-b"
-                              :file "src/worker.cljs" :doc "WASM worker transport helper."
-                              :kind :symbol.kind/function :platform :cljs}
-                 "symbol:w3" {:id "symbol:w3" :name "worker-c" :qualified-name "app.worker/worker-c"
-                              :file "src/worker.cljs" :doc "WASM worker transport helper."
-                              :kind :symbol.kind/function :platform :cljs}
-                 "symbol:w4" {:id "symbol:w4" :name "worker-d" :qualified-name "app.worker/worker-d"
-                              :file "src/worker.cljs" :doc "WASM worker transport helper."
-                              :kind :symbol.kind/function :platform :cljs}}
+                 "symbol:generic" {:id "symbol:generic"
+                                   :name "choose-option"
+                                   :qualified-name "app.ui/choose-option"
+                                   :file "src/ui.cljs"
+                                   :doc "Choose option."
+                                   :kind :symbol.kind/function
+                                   :platform :cljs}}
         extra-noise (map (fn [i]
                            {:id (str "bg:" i) :name (str "choose-" i)
                             :qualified-name (str "bg/choose-" i)
@@ -841,12 +836,9 @@
         ranked (hybrid/fuse-ranked-ids
                 symbols
                 "choose WASM worker transport evaluation"
-                ["symbol:w1" "symbol:w2" "symbol:w3" "symbol:w4" "symbol:eval"]
-                ["symbol:w1" "symbol:w2" "symbol:w3" "symbol:w4" "symbol:eval"]
-                {:semantic-score-by-id {"symbol:w1" 15.0 "symbol:w2" 14.9
-                                        "symbol:w3" 14.8 "symbol:w4" 14.7
-                                        "symbol:eval" 14.65}
-                 :corpus-stats corpus-stats})
-        eval-pos (.indexOf (mapv :id ranked) "symbol:eval")
-        w4-pos (.indexOf (mapv :id ranked) "symbol:w4")]
-    (is (< eval-pos w4-pos))))
+                ["symbol:generic" "symbol:eval"]
+                ["symbol:generic" "symbol:eval"]
+                {:semantic-score-by-id {"symbol:generic" 15.0
+                                        "symbol:eval" 14.95}
+                 :corpus-stats corpus-stats})]
+    (is (= "symbol:eval" (:id (first ranked))))))
