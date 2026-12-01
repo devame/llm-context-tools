@@ -13,28 +13,27 @@ hard negatives, and cross-language concepts.
 
 ## Judgment format
 
-`queries.edn` uses corpus format 1:
+`queries.edn` uses corpus format 2:
 
 ```clojure
-{:corpus/version 1
+{:corpus/version 2
  :queries
  [{:id :clojure/authenticate-browser-session
    :language :clojure
    :query-type :behavior
    :query "where is an incoming browser request authenticated?"
-   :relevance {"corpus.auth.session/authenticate-request" 3
-               "corpus.auth.session/decode-session-cookie" 1}
-   :hard-negatives ["corpus.auth.session/authorize-request"]}]}
+   :relevance
+   [{:qualified-name "corpus.auth.session/authenticate-request" :grade 3}
+    {:qualified-name "corpus.auth.session/decode-session-cookie" :grade 1}]
+   :hard-negatives
+   [{:qualified-name "corpus.auth.session/authorize-request"}]}]}
 ```
 
 Relevance grades are positive integers. Grade 3 is the primary answer and
-grade 1 is useful supporting context. Keys are canonical qualified names, not
-generated symbol IDs, so judgments remain stable across graph rebuilds.
-Hard negatives are plausible but wrong answers that should not outrank a
-relevant result.
-
-Repository-specific corpora may use format 2 selectors when qualified names
-alone are not unique:
+grade 1 is useful supporting context. Selectors use canonical qualified names
+(not generated symbol IDs) so judgments remain stable across graph rebuilds,
+and may add `:platform`, `:file`, or `:kind` when qualified names alone are
+not unique (for example `.cljc` cross-platform symbols):
 
 ```clojure
 {:corpus/version 2

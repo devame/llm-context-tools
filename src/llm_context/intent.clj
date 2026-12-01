@@ -84,10 +84,7 @@
                 :else :shape-neutral-retrieval)})))
 
 (defn- relevance-qualified? [candidate]
-  (if (contains? candidate :relevance-qualified?)
-    (true? (:relevance-qualified? candidate))
-    ;; Compatibility for callers constructing pre-separation candidates.
-    (pos? (double (:intent-score candidate 0.0)))))
+  (true? (:relevance-qualified? candidate)))
 
 (defn- materially-qualified? [candidate]
   (true? (:structurally-qualified? candidate)))
@@ -288,24 +285,13 @@
                     :relevance-qualified? (boolean (seq direct))
                     :relevance-reasons relevance-reasons
                     :structurally-qualified? structurally-qualified?
-                    ;; Compatibility aliases remain explicit: qualification is
-                    ;; structural, while reasons retain all reranking evidence.
-                    :intent-qualified? structurally-qualified?
                     :structural-reasons structural-reasons
-                    :evidence-reasons evidence-reasons
-                    :intent-reasons
-                    (vec (concat relevance-reasons evidence-reasons)))))
+                    :evidence-reasons evidence-reasons)))
          preliminary)]
     {:results enriched
      :provider :built-in-structural-qualification
      :status :annotated
      :reordered? false}))
-
-(defn rerank
-  "Compatibility alias for callers of the former deterministic reranker.
-  This function now annotates only and never changes candidate order."
-  [query candidates plan]
-  (qualify query candidates plan))
 
 (defn- namespace-key [candidate]
   (some-> (:qualified-name candidate)

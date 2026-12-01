@@ -1,4 +1,14 @@
-[{:query "where is a user session authenticated?"
-  :expected ["authenticate-user" "auth.core/authenticate-user"]}
- {:query "which function persists a graph transaction?"
-  :expected ["transact!" "llm-context.store/transact!"]}]
+{:corpus/version 2
+ :queries
+ [{:id :example/session-authentication
+   :language :clojure
+   :query-type :behavior
+   :query "where is a user session authenticated?"
+   :relevance [{:qualified-name "auth.core/authenticate-user" :grade 3}]
+   :hard-negatives []}
+  {:id :example/graph-persistence
+   :language :clojure
+   :query-type :behavior
+   :query "which function persists a graph transaction?"
+   :relevance [{:qualified-name "llm-context.store/transact!" :grade 3}]
+   :hard-negatives []}]}

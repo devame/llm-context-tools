@@ -26,19 +26,15 @@
   (lexical/query-terms query-str))
 
 (defn- overlay-lexical-score
-  "IDF-weighted (or unweighted fallback) term coverage of `text`, plus a bonus
-  when the normalized query appears verbatim. Nil when nothing matches."
-  ([text tokens norm-needle]
-   (overlay-lexical-score text tokens norm-needle nil nil))
-  ([text tokens norm-needle weights stems]
-   (let [lower (lexical/normalize-identifier text)]
-     (when (seq lower)
-       (let [covered (if (and (seq weights) stems)
-                       (lexical/weighted-coverage tokens weights stems)
-                       (lexical/coverage tokens [text]))
-             sub? (and (seq norm-needle) (str/includes? lower norm-needle))]
-         (when (or (pos? covered) sub?)
-           (+ (if sub? 2.0 0.0) covered)))))))
+  "Term coverage of `text`, plus a bonus when the normalized query appears
+  verbatim. Nil when nothing matches."
+  [text tokens norm-needle]
+  (let [lower (lexical/normalize-identifier text)]
+    (when (seq lower)
+      (let [covered (lexical/coverage tokens [text])
+            sub? (and (seq norm-needle) (str/includes? lower norm-needle))]
+        (when (or (pos? covered) sub?)
+          (+ (if sub? 2.0 0.0) covered))))))
 
 (defn merged-corpus-stats
   "Return corpus-wide IDF and field avgdl statistics combining `base-graph` and
@@ -81,8 +77,6 @@
                                 :norm-qname (lexical/normalize-identifier (:qualified-name rec))
                                 :norm-search-text (lexical/normalize-identifier search-text)
                                 :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
-                                :stems (lexical/symbol-stems rec)
-                                :field-stems (lexical/symbol-field-stems rec)
                                 :field-tokens (lexical/symbol-field-tokens rec)})))
                          (:raw-symbols overlay)))
          effective-stats (or corpus-stats

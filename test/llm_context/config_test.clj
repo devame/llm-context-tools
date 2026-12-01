@@ -210,8 +210,7 @@
                :exit-threshold 101
                :update-batch-size 512
                :update-concurrency 2
-               :max-inflight-provider-documents 128}
-              :visibility-finalizer {:enabled true}}}}))
+               :max-inflight-provider-documents 128}}}}))
     (let [errors (:errors
                   (ex-data
                    (try (config/load-config context)
@@ -219,8 +218,7 @@
                         (catch clojure.lang.ExceptionInfo error error))))]
       (is (some #(re-find #"ingestion-profile" %) errors))
       (is (some #(re-find #"exit-threshold" %) errors))
-      (is (some #(re-find #"hold at least one request" %) errors))
-      (is (some #(re-find #"pipeline qualification gate" %) errors)))))
+      (is (some #(re-find #"hold at least one request" %) errors)))))
 
 (deftest accelerator-and-quantization-settings-are-validated
   (let [context (temp-project)]

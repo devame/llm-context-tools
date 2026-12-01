@@ -6,7 +6,7 @@
             [clojure.string :as str]))
 
 (def corpus-version 2)
-(def supported-corpus-versions #{1 2})
+(def supported-corpus-versions #{2})
 
 (def ^:private selector-fields
   [:id :qualified-name :name :platform :file :kind])
@@ -14,40 +14,16 @@
 (defn- non-blank-string? [value]
   (and (string? value) (not (str/blank? value))))
 
-(defn- legacy-query? [query]
-  (and (map? query) (nil? (:relevance query))
-       (contains? query :expected)))
-
-(defn- v1-relevance [query]
-  (if (legacy-query? query)
-    (zipmap (:expected query) (repeat 1))
-    (:relevance query)))
-
-(defn- normalize-selector [selector]
-  (cond
-    (string? selector) {:identity selector}
-    (map? selector) selector
-    :else selector))
-
-(defn- normalize-relevance [version query]
-  (if (= 2 version)
-    (mapv normalize-selector (:relevance query))
-    (mapv (fn [[identity grade]] {:identity identity :grade grade})
-          (v1-relevance query))))
-
-(defn- normalize-hard-negatives [version query]
-  (mapv normalize-selector (or (:hard-negatives query) [])))
-
 (defn normalize-query
-  "Normalize one query into structured relevance and hard-negative selectors.
-  The one-argument arity retains legacy/vector compatibility."
+  "Normalize one format-2 query into structured relevance and hard-negative
+  selector vectors."
   ([query]
-   (normalize-query (if (legacy-query? query) 0 1) query))
+   (normalize-query corpus-version query))
   ([version query]
    (assoc query
           :evaluation/corpus-version version
-          :relevance (normalize-relevance version query)
-          :hard-negatives (normalize-hard-negatives version query))))
+          :relevance (vec (:relevance query))
+          :hard-negatives (vec (or (:hard-negatives query) [])))))
 
 (defn- selector-identity? [selector]
   (or (non-blank-string? (:id selector))
@@ -72,25 +48,6 @@
 
     (and (not relevance?) (contains? selector :grade))
     (conj (str label " hard negative must not have :grade"))))
-
-(defn- v1-query-errors [label query]
-  (let [relevance (v1-relevance query)
-        hard-negatives (or (:hard-negatives query) [])]
-    (cond-> []
-      (not (and (map? relevance)
-                (seq relevance)
-                (every? non-blank-string? (keys relevance))
-                (every? pos-int? (vals relevance))))
-      (conj (str "query " label
-                 " must have non-empty string-to-positive-integer :relevance"))
-
-      (not (and (vector? hard-negatives)
-                (every? non-blank-string? hard-negatives)))
-      (conj (str "query " label " :hard-negatives must be a vector of strings"))
-
-      (seq (set/intersection (set (keys relevance)) (set hard-negatives)))
-      (conj (str "query " label
-                 " cannot mark the same identity relevant and a hard negative")))))
 
 (defn- v2-query-errors [label query]
   (let [relevance (:relevance query)
@@ -128,9 +85,8 @@
       (conj (str "query " label
                  " cannot mark the same selector relevant and a hard negative")))))
 
-(defn- query-errors [version index query]
+(defn- query-errors [index query]
   (let [query-map? (map? query)
-        legacy? (and query-map? (legacy-query? query))
         label (if query-map? (or (:id query) index) index)]
     (cond-> []
       (not query-map?)
@@ -139,47 +95,47 @@
       (and query-map? (not (non-blank-string? (:query query))))
       (conj (str "query " label " must have a non-blank :query"))
 
-      (and query-map? (not legacy?) (not (keyword? (:id query))))
+      (and query-map? (not (keyword? (:id query))))
       (conj (str "query " label " must have a keyword :id"))
 
-      (and query-map? (not legacy?) (not (keyword? (:language query))))
+      (and query-map? (not (keyword? (:language query))))
       (conj (str "query " label " must have a keyword :language"))
 
-      (and query-map? (not legacy?) (not (keyword? (:query-type query))))
+      (and query-map? (not (keyword? (:query-type query))))
       (conj (str "query " label " must have a keyword :query-type"))
 
-      (and query-map? (contains? #{0 1} version))
-      (into (v1-query-errors label query))
-
-      (and query-map? (= 2 version))
+      query-map?
       (into (v2-query-errors label query)))))
 
 (defn validate-corpus-data!
-  "Validate a corpus and return its version plus normalized queries. Legacy
-  query vectors are reported as version 0."
+  "Validate a format-2 semantic evaluation corpus and return its version plus
+  normalized queries."
   [corpus]
-  (let [legacy? (vector? corpus)
-        version (if legacy? 0 (:corpus/version corpus))
-        queries (if legacy? corpus (:queries corpus))
+  (let [corpus-map? (map? corpus)
+        version (when corpus-map? (:corpus/version corpus))
+        queries (when corpus-map? (:queries corpus))
         errors
         (cond-> []
-          (and (not legacy?)
-               (not (contains? supported-corpus-versions version)))
+          (not corpus-map?)
+          (conj "corpus must be a map")
+
+          (and corpus-map? (not (contains? supported-corpus-versions version)))
           (conj (str ":corpus/version must be one of "
                      (sort supported-corpus-versions)))
 
-          (not (and (vector? queries) (seq queries)))
+          (and corpus-map? (not (and (vector? queries) (seq queries))))
           (conj ":queries must be a non-empty vector")
 
-          (and (vector? queries)
+          (and corpus-map?
+               (vector? queries)
                (not= (count (keep :id queries))
                      (count (distinct (keep :id queries)))))
           (conj "query :id values must be unique"))
         errors
-        (if (contains? (conj supported-corpus-versions 0) version)
+        (if (and corpus-map? (contains? supported-corpus-versions version))
           (into errors
                 (mapcat (fn [[index query]]
-                          (query-errors version index query))
+                          (query-errors index query))
                         (map-indexed vector (or queries []))))
           errors)]
     (when (seq errors)
@@ -217,22 +173,8 @@
                    (= (get selector field) (get result field)))))
            selector-fields)))
 
-(defn- normalized-relevance [relevance]
-  (if (map? relevance)
-    (mapv (fn [[identity grade]] {:identity identity :grade grade}) relevance)
-    (vec relevance)))
-
-(defn grade
-  "Return the highest relevance grade assigned to a result. This compatibility
-  helper does not perform cross-result judgment deduplication."
-  [result relevance]
-  (reduce max 0
-          (keep #(when (selector-match? result %) (:grade %))
-                (normalized-relevance relevance))))
-
 (defn relevant? [result relevance]
-  (boolean (some #(selector-match? result %)
-                 (normalized-relevance relevance))))
+  (boolean (some #(selector-match? result %) relevance)))
 
 (defn recall-at-k?
   "Return whether any judged relevant result appears in the first k rows."
@@ -240,8 +182,7 @@
   (boolean (some #(relevant? % relevance) (take k results))))
 
 (defn hard-negative? [result hard-negatives]
-  (boolean
-   (some #(selector-match? result (normalize-selector %)) hard-negatives)))
+  (boolean (some #(selector-match? result %) hard-negatives)))
 
 (defn- dcg [grades]
   (reduce + 0.0
@@ -274,7 +215,7 @@
   "Evaluate ordered results while allowing each relevance judgment to
   contribute gain at most once."
   [results {:keys [relevance hard-negatives]}]
-  (let [relevance (normalized-relevance relevance)
+  (let [relevance (vec relevance)
         grades (ranked-grades results relevance)
         first-rank (some (fn [[index value]]
                            (when (pos? value) (inc index)))
@@ -461,7 +402,7 @@
          (mapcat
           (fn [q]
             (let [qid (:id q)
-                  rel (normalized-relevance (:relevance q))]
+                  rel (:relevance q)]
               (mapcat
                (fn [sel]
                  (let [qname (or (:qualified-name sel) (:identity sel))
@@ -513,6 +454,6 @@
                rel)))
           queries))]
     {:checked-queries (count queries)
-     :checked-selectors (long (reduce + 0 (map #(count (normalized-relevance (:relevance %))) queries)))
+     :checked-selectors (long (reduce + 0 (map #(count (:relevance %)) queries)))
      :drift-count (count findings)
      :findings findings}))

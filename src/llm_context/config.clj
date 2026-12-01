@@ -52,7 +52,6 @@
 (defn- validation-errors [config]
   (let [lateon (get-in config [:semantic :lateon-code])
         cold-ingestion (:cold-ingestion lateon)
-        visibility-finalizer (:visibility-finalizer lateon)
         router (get-in config [:context :query-router])
         reranker (get-in config [:context :candidate-reranker])]
     (cond-> []
@@ -418,49 +417,6 @@
          (< (:max-inflight-provider-documents cold-ingestion)
             (:update-batch-size cold-ingestion)))
     (conj ":semantic/:lateon-code/:cold-ingestion/:max-inflight-provider-documents must hold at least one request")
-
-    (not (map? visibility-finalizer))
-    (conj ":semantic/:lateon-code/:visibility-finalizer must be a map")
-
-    (not (boolean? (:enabled visibility-finalizer)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:enabled must be true or false")
-
-    (not (pos-int? (:max-accepted-symbols visibility-finalizer)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:max-accepted-symbols must be a positive integer")
-
-    (not (pos-int? (:max-accepted-provider-documents visibility-finalizer)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:max-accepted-provider-documents must be a positive integer")
-
-    (and (pos-int? (:max-accepted-symbols visibility-finalizer))
-         (pos-int? (:update-batch-size cold-ingestion))
-         (< (:max-accepted-symbols visibility-finalizer)
-            (:update-batch-size cold-ingestion)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:max-accepted-symbols must hold at least one cold request")
-
-    (and (pos-int? (:max-accepted-provider-documents visibility-finalizer))
-         (pos-int? (:update-batch-size cold-ingestion))
-         (< (:max-accepted-provider-documents visibility-finalizer)
-            (:update-batch-size cold-ingestion)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:max-accepted-provider-documents must hold at least one cold request")
-
-    (not (pos-int? (:initial-poll-ms visibility-finalizer)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:initial-poll-ms must be a positive integer")
-
-    (not (pos-int? (:max-poll-ms visibility-finalizer)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:max-poll-ms must be a positive integer")
-
-    (and (pos-int? (:initial-poll-ms visibility-finalizer))
-         (pos-int? (:max-poll-ms visibility-finalizer))
-         (> (:initial-poll-ms visibility-finalizer)
-            (:max-poll-ms visibility-finalizer)))
-    (conj ":semantic/:lateon-code/:visibility-finalizer/:initial-poll-ms must not exceed :max-poll-ms")
-
-    (and (true? (:enabled visibility-finalizer))
-         (not (true? (:enabled cold-ingestion))))
-    (conj ":semantic/:lateon-code/:visibility-finalizer requires enabled queue-aware cold ingestion")
-
-    (true? (:enabled visibility-finalizer))
-    (conj ":semantic/:lateon-code/:visibility-finalizer is not available until the pipeline qualification gate passes")
 
     (not (pos-int? (:backpressure-cooldown-ms lateon)))
     (conj ":semantic/:lateon-code/:backpressure-cooldown-ms must be a positive integer")

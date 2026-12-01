@@ -18,7 +18,7 @@
   (let [corpus (evaluation/read-corpus-data
                 "bench/retrieval-corpus/queries.edn")
         queries (:queries corpus)]
-    (is (= 1 (:corpus/version corpus)))
+    (is (= 2 (:corpus/version corpus)))
     (is (= 24 (count queries)))
     (is (= {:clojure 12 :janet 10 :cross-language 2}
            (frequencies (map :language queries))))
@@ -26,15 +26,22 @@
     (is (every? seq (map :hard-negatives queries)))
     (is (every? #(some (comp #{3} :grade) (:relevance %)) queries))))
 
-(deftest legacy-query-vectors-remain-compatible
-  (is (= [{:query "authenticate a user"
-           :expected ["auth/authenticate"]
-           :evaluation/corpus-version 0
-           :relevance [{:identity "auth/authenticate" :grade 1}]
-           :hard-negatives []}]
-         (evaluation/validate-corpus!
-          [{:query "authenticate a user"
-            :expected ["auth/authenticate"]}]))))
+(deftest legacy-v0-and-v1-corpora-are-rejected
+  (doseq [legacy [[{:query "authenticate a user"
+                    :expected ["auth/authenticate"]}]
+                  {:corpus/version 1
+                   :queries [{:id :legacy/v1
+                              :language :clojure
+                              :query-type :behavior
+                              :query "authenticate a user"
+                              :relevance {"auth/authenticate" 3}
+                              :hard-negatives []}]}]]
+    (let [error (try
+                  (evaluation/validate-corpus! legacy)
+                  nil
+                  (catch clojure.lang.ExceptionInfo thrown thrown))]
+      (is error)
+      (is (= 2 (:exit-code (ex-data error)))))))
 
 (deftest corpus-validation-rejects-conflicting-judgments
   (let [invalid {:corpus/version 2

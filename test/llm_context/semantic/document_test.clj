@@ -110,19 +110,17 @@
          (document/build (update lateon :document-version inc)
                          symbol file source [])))))
 
-(deftest indexability-is-explicit-in-format-three
+(deftest indexability-is-explicit-in-format-five
   (is (true? (document/indexable-symbol?
-              3 {:symbol/kind :symbol.kind/function
+              {:symbol/kind :symbol.kind/function
                  :symbol/indexable? true})))
   (is (false? (document/indexable-symbol?
-               3 {:symbol/kind :symbol.kind/function
+               {:symbol/kind :symbol.kind/function
                   :symbol/indexable? false})))
   (is (false? (document/indexable-symbol?
-               3 {:symbol/kind :symbol.kind/function})))
-  (is (true? (document/indexable-symbol?
-              2 {:symbol/kind :symbol.kind/function})))
+               {:symbol/kind :symbol.kind/function})))
   (is (false? (document/indexable-symbol?
-               2 {:symbol/kind :symbol.kind/namespace}))))
+               {:symbol/kind :symbol.kind/namespace}))))
 
 (deftest canonical-documents-deduplicate-or-reject-by-symbol-identity
   (let [document {:symbol-id "symbol:a"
@@ -289,7 +287,7 @@
   (let [small (document-build-operation-counts 10)
         large (document-build-operation-counts 200)]
     (is (= small large))
-    (is (= 9 (:query large)))
+    (is (= 8 (:query large)))
     (is (= 1 (:pull large)))
     (is (= 1 (:pull-many large)))
     (is (zero? (:transact large)))))

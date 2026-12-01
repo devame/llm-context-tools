@@ -46,8 +46,10 @@
         resolved (intent/resolve-plan
                   (intent/analyze "trace it")
                   [{:id "a" :structurally-qualified? true
+                    :relevance-qualified? true
                     :intent-score 2 :structural-reasons [:call-source]}
                    {:id "b" :structurally-qualified? true
+                    :relevance-qualified? true
                     :intent-score 1 :structural-reasons [:call-target]}]
                   {:advisory advice :minimum-advisory-margin 0.02
                    :exact-relationship-count 1})]
@@ -84,16 +86,14 @@
                      :file "src/app/session/api.clj" :doc "`/api/session` routes."
                      :scope :scope/top-level :role :role/variable
                      :score 0.012}]
-        result (intent/rerank query candidates plan)]
+        result (intent/qualify query candidates plan)]
     (is (= ["model" "safe" "routes"] (mapv :id (:results result))))
     (is (= 0.031 (:score (first (:results result)))))
-    (is (false? (:intent-qualified? (first (:results result)))))
     (is (false? (:structurally-qualified? (first (:results result)))))
     (is (= [:canonical-definition]
            (:structural-reasons (last (:results result)))))
-    (is (true? (:intent-qualified? (last (:results result)))))
     (is (true? (:structurally-qualified? (last (:results result)))))
-    (is (false? (:intent-qualified? (second (:results result)))))
+    (is (false? (:structurally-qualified? (second (:results result)))))
     (is (seq (:relevance-reasons (second (:results result)))))
     (is (= :annotated (:status result)))
     (is (false? (:reordered? result)))))
@@ -101,21 +101,21 @@
 (deftest multi-seed-selection-is-bounded-and-diverse
   (let [plan (assoc (intent/analyze "list API endpoints") :max-seeds 2)
         candidates [{:id "a" :file "src/a.clj" :qualified-name "app.a/routes"
-                     :intent-score 4 :structurally-qualified? true}
+                     :intent-score 4 :relevance-qualified? true :structurally-qualified? true}
                     {:id "a-helper" :file "src/a.clj" :qualified-name "app.a/handler"
-                     :intent-score 3 :structurally-qualified? true}
+                     :intent-score 3 :relevance-qualified? true :structurally-qualified? true}
                     {:id "b" :file "src/b.clj" :qualified-name "app.b/routes"
-                     :intent-score 2 :structurally-qualified? true}]]
+                     :intent-score 2 :relevance-qualified? true :structurally-qualified? true}]]
     (is (= ["a" "b"] (mapv :id (intent/select-seeds candidates plan))))))
 
 (deftest endpoint-root-selection-rejects-broad-semantic-matches
   (let [plan (intent/analyze "what modules expose HTTP endpoints?")
         candidates [{:id "server" :file "server.clj"
                      :qualified-name "server/respond"
-                     :intent-score 9.0 :structurally-qualified? false}
+                     :intent-score 9.0 :relevance-qualified? true :structurally-qualified? false}
                     {:id "routes" :file "routes.clj"
                      :qualified-name "api/routes"
-                     :intent-score 5.0 :structurally-qualified? true}]]
+                     :intent-score 5.0 :relevance-qualified? true :structurally-qualified? true}]]
     (is (= ["routes"] (mapv :id (intent/select-seeds candidates plan))))))
 
 (deftest relevance-does-not-masquerade-as-structural-qualification
@@ -133,7 +133,7 @@
          {:id "search" :name "supported-db?"
           :qualified-name "metabase.search.appdb.core/supported-db?"
           :file "src/metabase/search/appdb/core.clj"}]
-        results (:results (intent/rerank query candidates plan))
+        results (:results (intent/qualify query candidates plan))
         advice (fn [shape]
                  {:provider :mixedbread-32m :status :available
                   :suggested-shape shape :margin 0.2})

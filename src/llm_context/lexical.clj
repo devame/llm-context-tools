@@ -307,43 +307,6 @@
       (/ (double lit-count) (+ 4.0 (double total)))
       0.0)))
 
-(defn symbol-stems
-  "Set of stemmed content words from a symbol's name, qualified name,
-  signature, doc, indexed literals, and body terms."
-  [symbol]
-  (into #{}
-        (map stem)
-        (mapcat words [(:name symbol)
-                       (:qualified-name symbol)
-                       (:signature symbol)
-                       (:doc symbol)
-                       (:literals symbol)
-                       (:body-terms symbol)])))
-
-(defn- text-stems [text]
-  (if (str/blank? text)
-    #{}
-    (into #{} (map stem) (words text))))
-
-(def ^:private field-weights
-  [[:name 1.0]
-   [:qname 0.80]
-   [:doc 0.75]
-   [:file 0.60]
-   [:sig 0.50]
-   [:lits 0.45]])
-
-(defn symbol-field-stems
-  "Map field keywords (:name :qname :doc :file :sig :lits :body) to stem sets."
-  [symbol]
-  {:name (text-stems (:name symbol))
-   :qname (text-stems (:qualified-name symbol))
-   :doc (text-stems (:doc symbol))
-   :file (text-stems (:file symbol))
-   :sig (text-stems (:signature symbol))
-   :lits (text-stems (:literals symbol))
-   :body (text-stems (:body-terms symbol))})
-
 (def bm25f-field-specs
   [[:name 4.0 0.50]
    [:qname 2.5 0.50]
@@ -628,83 +591,6 @@
                    (+ matched (* w hit))
                    (+ total w))))))))
 
-(defn term-idf-weights
-  "Smoothed IDF weights for `terms` computed across `symbols` (or precomputed
-  stem sets / field-stem maps). Rare terms receive higher weight than ubiquitous
-  terms; meta-query words are downweighted when more specific terms exist."
-  [terms symbols]
-  (let [n (count symbols)]
-    (if (or (empty? terms) (zero? n))
-      {}
-      (let [stem-sets (mapv #(cond
-                               (set? %) %
-                               (and (map? %) (set? (:name %)))
-                               (reduce set/union #{} (vals %))
-                               :else (symbol-stems %))
-                             symbols)
-            downweight-meta? (boolean (some #(not (contains? meta-query-terms %)) terms))]
-        (into {}
-              (map (fn [t]
-                     (let [df (count (filter (fn [stems]
-                                               (some #(str/starts-with? % t) stems))
-                                             stem-sets))
-                           numerator (+ (double (max 0 (- n df))) 0.5)
-                           denominator (+ (double df) 0.5)
-                           idf (Math/log (+ 1.0 (/ numerator denominator)))
-                           adj (if (and downweight-meta? (contains? meta-query-terms t))
-                                 (* 0.25 idf)
-                                 idf)]
-                       [t adj])))
-              terms)))))
-
-(defn weighted-coverage
-  "IDF-weighted fraction of `terms` occurring as a word prefix on `target`
-  (a symbol map or a precomputed stem set). Returns 0.0 when no terms exist."
-  [terms weights target]
-  (if (empty? terms)
-    0.0
-    (let [stems (if (set? target) target (symbol-stems target))
-          hit? (fn [t] (some #(str/starts-with? % t) stems))]
-      (loop [remaining terms
-             matched 0.0
-             total 0.0]
-        (if-not (seq remaining)
-          (if (pos? total) (/ matched total) 0.0)
-          (let [t (first remaining)
-                w (double (get weights t 1.0))]
-            (recur (rest remaining)
-                   (if (hit? t) (+ matched w) matched)
-                   (+ total w))))))))
-
-(defn field-weighted-coverage
-  "IDF-weighted fraction of `terms` matched across fields with field-importance
-  weights (name > qualified-name > doc > file > signature > literals)."
-  [terms weights target]
-  (if (empty? terms)
-    0.0
-    (let [fields (if (and (map? target) (set? (:name target)))
-                   target
-                   (symbol-field-stems target))]
-      (loop [remaining terms
-             matched 0.0
-             total 0.0]
-        (if-not (seq remaining)
-          (if (pos? total) (/ matched total) 0.0)
-          (let [t (first remaining)
-                w (double (get weights t 1.0))
-                best-field (reduce
-                            (fn [best [fk fw]]
-                              (let [f-stems (get fields fk)]
-                                (if (and (seq f-stems)
-                                         (some #(str/starts-with? % t) f-stems))
-                                  (max best (double fw))
-                                  best)))
-                            0.0
-                            field-weights)]
-            (recur (rest remaining)
-                   (+ matched (* w best-field))
-                   (+ total w))))))))
-
 (def ^:private predicate-intent-pattern
   #"(?i)\b(?:predicate|whether|decides?|checks?|detects?|already|claims?)\b")
 
@@ -744,14 +630,6 @@
     (let [stems (set (map stem (mapcat words texts)))
           hit? (fn [t] (some #(str/starts-with? % t) stems))]
       (double (/ (count (filter hit? terms)) (count terms))))))
-
-(defn symbol-coverage
-  "Term coverage over a symbol record's name, qualified name, signature, doc,
-  and indexed literals."
-  [terms symbol]
-  (coverage terms [(:name symbol) (:qualified-name symbol)
-                   (:signature symbol) (:doc symbol)
-                   (:literals symbol)]))
 
 (defn canonical-key
   "Canonical deduplication key [qualified-name file] for merging dual-platform

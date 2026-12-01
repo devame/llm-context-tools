@@ -563,7 +563,6 @@
                 :intent-score 3.0 :relevance-qualified? true
                 :structurally-qualified? true
                 :structural-reasons [:canonical-definition]
-                :intent-qualified? true
                 :aggregates [{:id "aggregate:huge" :name "huge-keys"
                               :kind :aggregate.kind/literal-vector
                               :completeness :complete-static

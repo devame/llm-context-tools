@@ -608,8 +608,6 @@
                  :relevance-reasons (:relevance-reasons symbol)
                  :structurally-qualified? (:structurally-qualified? symbol)
                  :structural-reasons (:structural-reasons symbol)
-                 :intent-qualified? (:intent-qualified? symbol)
-                 :intent-reasons (:intent-reasons symbol)
                  :aggregates (summarize-aggregates (:aggregates symbol))}))
         candidates (mapv candidate (range 1 (inc (count results))) results)
         plan (or (:query-plan retrieval)

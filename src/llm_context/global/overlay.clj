@@ -369,8 +369,6 @@
                                 :norm-qname (lexical/normalize-identifier (:qualified-name rec))
                                 :norm-search-text (lexical/normalize-identifier search-text)
                                 :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
-                                :stems (lexical/symbol-stems rec)
-                                :field-stems (lexical/symbol-field-stems rec)
                                 :field-tokens (lexical/symbol-field-tokens rec)}))))
                    raw-symbols))
            :overlay-lexical-stats

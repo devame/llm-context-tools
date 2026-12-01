@@ -19,54 +19,6 @@
             [attribute value]))
         identity-attributes))
 
-(defn default-symbol-role
-  "Compatibility mapping for analyzer adapters migrating to graph format 3."
-  [{:symbol/keys [kind macro?]}]
-  (cond
-    macro? :role/macro
-    (= kind :symbol.kind/macro) :role/macro
-    (= kind :symbol.kind/protocol) :role/protocol
-    (= kind :symbol.kind/method) :role/method
-    (= kind :symbol.kind/variable) :role/variable
-    (= kind :symbol.kind/constant) :role/variable
-    (= kind :symbol.kind/namespace) :role/namespace
-    (= kind :symbol.kind/module) :role/module
-    :else :role/definition))
-
-(defn default-symbol-scope
-  "Compatibility mapping for persistent definitions. Lexical locals are not
-  accepted by the format-3 scope enum and must remain analyzer-local facts."
-  [{:symbol/keys [kind]}]
-  (case kind
-    :symbol.kind/namespace :scope/namespace
-    :symbol.kind/module :scope/module
-    :symbol.kind/method :scope/method
-    :scope/top-level))
-
-(defn default-indexable?
-  "Every top-level definition and container is indexable in graph format 4.
-  Namespace/module semantic documents provide a deterministic coarse-grained
-  complement to exact child-symbol documents."
-  [_]
-  true)
-
-(defn- normalize-scope [scope]
-  (get {:namespace :scope/namespace
-        :module :scope/module
-        :top-level :scope/top-level
-        :method :scope/method}
-       scope scope))
-
-(defn- normalize-role [role]
-  (get {:definition :role/definition
-        :macro :role/macro
-        :protocol :role/protocol
-        :method :role/method
-        :variable :role/variable
-        :namespace :role/namespace
-        :module :role/module}
-       role role))
-
 (defn- evidence-of [entity]
   (or (:entity/evidence entity)
       (:edge/evidence entity)
@@ -87,28 +39,15 @@
           :clojure-topic-analysis))))
 
 (defn normalize-entity
-  "Normalize one adapter entity into the format-3 IR.
+  "Normalize provenance attributes on one adapter entity.
 
-  `:analyzer` is a compatibility fallback for records such as edges whose old
-  representation carried only an evidence keyword. Source byte offsets cannot
-  be reconstructed from line/column pairs and must be supplied by the adapter."
+  Adapters must supply canonical `:symbol/scope`, `:symbol/role`, and
+  `:symbol/indexable?` directly. `:analyzer` supplies a fallback only for
+  records such as edges whose evidence keyword identifies the analyzer."
   ([entity]
    (normalize-entity entity nil))
   ([entity {:keys [analyzer]}]
-   (let [entity (dissoc entity :db/id)
-         entity (if (= :entity.type/symbol (:entity/type entity))
-                  (cond-> (cond-> entity
-                            (:symbol/scope entity)
-                            (update :symbol/scope normalize-scope)
-                            (:symbol/role entity)
-                            (update :symbol/role normalize-role))
-                    (nil? (:symbol/scope entity))
-                    (assoc :symbol/scope (default-symbol-scope entity))
-                    (nil? (:symbol/role entity))
-                    (assoc :symbol/role (default-symbol-role entity))
-                    (nil? (:symbol/indexable? entity))
-                    (assoc :symbol/indexable? (default-indexable? entity)))
-                  entity)]
+   (let [entity (dissoc entity :db/id)]
      (if (contains? #{:entity.type/symbol :entity.type/edge
                       :entity.type/reference :entity.type/effect}
                     (:entity/type entity))

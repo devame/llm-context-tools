@@ -29,14 +29,14 @@
 
 (deftest coverage-counts-word-prefix-matches
   (let [terms (lexical/query-terms "where are statements dispatched")]
-    (is (= 1.0 (lexical/symbol-coverage terms {:name "dispatch-eval-statement"
-                                                :qualified-name "x/statements/dispatch-eval-statement"})))
-    (is (= 0.5 (lexical/symbol-coverage terms {:name "eval-if"
-                                                :qualified-name "x/statements/eval-if"})))
-    (is (= 0.0 (lexical/symbol-coverage [] {:name "anything"})))
-    (is (= 1.0 (lexical/symbol-coverage
+    (is (= 1.0 (lexical/coverage terms ["dispatch-eval-statement"
+                                        "x/statements/dispatch-eval-statement"])))
+    (is (= 0.5 (lexical/coverage terms ["eval-if"
+                                        "x/statements/eval-if"])))
+    (is (= 0.0 (lexical/coverage [] ["anything"])))
+    (is (= 1.0 (lexical/coverage
                 (lexical/query-terms "DATE_COMMAND_RULES")
-                {:name "normalize" :literals "DATE_COMMAND_RULES"})))))
+                ["normalize" "DATE_COMMAND_RULES"])))))
 
 (deftest identifier-normalization-literals-idf-and-platform-collapse
   (is (= "dispatch-eval-statement" (lexical/normalize-identifier "Dispatch_Eval_Statement")))
@@ -49,10 +49,11 @@
   (is (not (lexical/exact-literal-match? "rules" {:literals "DATE_COMMAND_RULES"})))
   (let [terms ["rare" "common"]
         pool [{:name "common-1"} {:name "common-2"} {:name "common-3"} {:name "rare-1"}]
-        weights (lexical/term-idf-weights terms pool)]
+        stats (lexical/build-corpus-stats pool)
+        weights (lexical/corpus-idf stats terms)]
     (is (> (get weights "rare") (get weights "common")))
-    (is (> (lexical/weighted-coverage terms weights {:name "rare-only"})
-           (lexical/weighted-coverage terms weights {:name "common-only"}))))
+    (is (> (lexical/corpus-idf-coverage terms weights (lexical/symbol-field-tokens {:name "rare-only"}))
+           (lexical/corpus-idf-coverage terms weights (lexical/symbol-field-tokens {:name "common-only"})))))
   (is (= [{:id "s:1" :qualified-name "a/b" :file "a.cljc" :platform :clj
            :platforms [:clj :cljs] :matched-by #{:fts :lateon}}]
          (lexical/collapse-platforms
@@ -90,21 +91,23 @@
   (is (= #{"persist"} (set (map lexical/stem ["persist" "persisted" "persistence" "persistent"]))))
   (let [terms (lexical/query-terms "Which production parser helper evaluates records?")
         pool [{:name "record-eval"} {:name "other-fn"}]
-        weights (lexical/term-idf-weights terms pool)]
+        stats (lexical/build-corpus-stats pool)
+        weights (lexical/corpus-idf stats terms)]
     (is (< (get weights "production") (get weights "pars")))
     (is (< (get weights "helper") (get weights "evaluat")))
     (let [meta-only ["production" "helper"]
-          meta-weights (lexical/term-idf-weights meta-only [{:name "alpha"}])]
+          meta-stats (lexical/build-corpus-stats [{:name "alpha"}])
+          meta-weights (lexical/corpus-idf meta-stats meta-only)]
       (is (= (get meta-weights "production") (get meta-weights "helper")))))
   (let [terms ["pars"]
         weights {"pars" 1.0}
         name-hit {:name "parse" :qualified-name "x/parse"}
         doc-hit {:name "handle" :qualified-name "x/handle" :doc "Parse records"}
         lit-hit {:name "other" :qualified-name "x/other" :literals ":parse-rule"}]
-    (is (> (lexical/field-weighted-coverage terms weights name-hit)
-           (lexical/field-weighted-coverage terms weights doc-hit)))
-    (is (> (lexical/field-weighted-coverage terms weights doc-hit)
-           (lexical/field-weighted-coverage terms weights lit-hit))))
+    (is (> (lexical/corpus-idf-coverage terms weights (lexical/symbol-field-tokens name-hit))
+           (lexical/corpus-idf-coverage terms weights (lexical/symbol-field-tokens doc-hit))))
+    (is (> (lexical/corpus-idf-coverage terms weights (lexical/symbol-field-tokens doc-hit))
+           (lexical/corpus-idf-coverage terms weights (lexical/symbol-field-tokens lit-hit)))))
   (is (> (lexical/intent-shape-bonus "Which predicate decides whether file is claimed?" {:name "claimed?"}) 0.0))
   (is (> (lexical/intent-shape-bonus "Where is the record persisted to storage?" {:name "persist!"}) 0.0))
   (is (> (lexical/intent-shape-bonus "Convert an entity into a map" {:name "entity->map"}) 0.0))

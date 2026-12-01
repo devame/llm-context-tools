@@ -47,20 +47,23 @@
           (is (= [:symbol/id "symbol:a"] (:identity (ex-data error))))
           (is (= 2 (count (:conflicting-facts (ex-data error))))))))))
 
-(deftest compatibility-normalization-is-explicit-and-deterministic
-  (let [normalized
-        (canonical/normalize-entity
-         (dissoc (definition "symbol:a" "sample/a" 0 1)
-                 :symbol/scope :symbol/role :symbol/indexable?))]
-    (is (= :scope/top-level (:symbol/scope normalized)))
-    (is (= :role/definition (:symbol/role normalized)))
-    (is (true? (:symbol/indexable? normalized)))
+(deftest provenance-normalization-and-explicit-format-five-symbol-fields
+  (let [complete (definition "symbol:a" "sample/a" 0 1)
+        normalized (canonical/normalize-entity complete)
+        incomplete (dissoc complete :symbol/scope :symbol/role :symbol/indexable?)
+        normalized-incomplete (canonical/normalize-entity incomplete)]
     (is (= {:entity/analyzer :clj-kondo
             :entity/record-kind :entity.type/symbol
             :entity/evidence :analyzer-definition}
            (select-keys normalized
                         [:entity/analyzer :entity/record-kind
-                         :entity/evidence])))))
+                         :entity/evidence])))
+    (is (nil? (:symbol/scope normalized-incomplete)))
+    (is (nil? (:symbol/role normalized-incomplete)))
+    (is (nil? (:symbol/indexable? normalized-incomplete)))
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"Invalid semantic graph entity"
+         (canonical/canonicalize-entities [file incomplete])))))
 
 (deftest source-range-and-provenance-constructors
   (is (= {:source/start-line 1 :source/start-column 2

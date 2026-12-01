@@ -55,9 +55,6 @@
 (def max-callee-summaries 3)
 (def ^:private callee-summary-max-chars 60)
 
-(def ^:private legacy-excluded-symbol-kinds
-  #{:symbol.kind/module :symbol.kind/namespace})
-
 (defn- utf8-bytes [value]
   (.getBytes ^String value StandardCharsets/UTF_8))
 
@@ -375,23 +372,10 @@
            (range total)
            chunks)})))
 
-(defn- graph-format [db]
-  (d/q '[:find ?format .
-         :where
-         [_ :llm-context/graph-format ?format]]
-       db))
-
 (defn indexable-symbol?
-  "True only for symbols admitted by the canonical indexability contract.
-
-  Graph formats 3+ make :symbol/indexable? authoritative. The kind fallback is
-  retained only for legacy graphs and focused fixtures without graph metadata."
-  [format symbol]
-  (if (contains? symbol :symbol/indexable?)
-    (true? (:symbol/indexable? symbol))
-    (and (or (nil? format) (< (long format) 3))
-         (not (contains? legacy-excluded-symbol-kinds
-                         (:symbol/kind symbol))))))
+  "True only for symbols explicitly marked :symbol/indexable? true."
+  [symbol]
+  (true? (:symbol/indexable? symbol)))
 
 (defn canonical-documents
   "Deterministically deduplicate exact documents and reject conflicting
@@ -429,41 +413,24 @@
     (d/pull db '[*] eid)))
 
 (defn- symbols-for-file [db file-eid]
-  (let [format (graph-format db)
-        eids (if (and format (>= (long format) 3))
-               (d/q '[:find [?symbol ...]
-                      :in $ ?file
-                      :where
-                      [?symbol :symbol/file ?file]
-                      [?symbol :symbol/indexable? true]]
-                    db file-eid)
-               (d/q '[:find [?symbol ...]
-                      :in $ ?file
-                      :where [?symbol :symbol/file ?file]]
-                    db file-eid))]
-    (->> eids
-         (d/pull-many db '[*])
-         (filter #(indexable-symbol? format %))
+  (let [eids (d/q '[:find [?symbol ...]
+                    :in $ ?file
+                    :where
+                    [?symbol :symbol/file ?file]
+                    [?symbol :symbol/indexable? true]]
+                  db file-eid)]
+    (->> (if (seq eids) (d/pull-many db '[*] eids) [])
          (sort-by (juxt :source/start-line :source/start-column :symbol/id))
          vec)))
 
 (defn indexable-symbol-ids
   "Return the exact desired semantic symbol identity set for this graph."
   [db]
-  (let [format (graph-format db)]
-    (if (and format (>= (long format) 3))
-      (set (d/q '[:find [?id ...]
-                  :where
-                  [?symbol :symbol/id ?id]
-                  [?symbol :symbol/indexable? true]]
-                db))
-      (let [eids (d/q '[:find [?symbol ...]
-                        :where [?symbol :symbol/id _]]
-                      db)]
-        (->> (if (seq eids) (d/pull-many db '[*] eids) [])
-             (filter #(indexable-symbol? format %))
-             (map :symbol/id)
-             set)))))
+  (set (d/q '[:find [?id ...]
+              :where
+              [?symbol :symbol/id ?id]
+              [?symbol :symbol/indexable? true]]
+            db)))
 
 (defn graph-revision
   "Return a deterministic revision of graph inputs that affect semantic
@@ -714,7 +681,7 @@
       {:status :symbol-missing :file-id file-id :symbol-id symbol-id
        :documents [] :diagnostics []}
 
-      (not (indexable-symbol? (graph-format db) symbol))
+      (not (indexable-symbol? symbol))
       {:status :not-indexable :file-id file-id :symbol-id symbol-id
        :documents [] :diagnostics []}
 

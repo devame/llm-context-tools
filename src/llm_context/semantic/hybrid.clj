@@ -721,14 +721,3 @@
         (:contrastive telemetry) (assoc :contrastive? true)
         (:error semantic-attempt)
         (assoc :error (:error semantic-attempt)))})))
-
-(defn search-with-metadata
-  "Compatibility composition of external retrieval and freshness-safe fusion."
-  [graph client config term lexical-results]
-  (fuse-with-metadata graph config term lexical-results
-                      (retrieve client config term)))
-
-(defn search
-  "Compatibility result-vector surface for hybrid search."
-  [graph client config term lexical-results]
-  (:results (search-with-metadata graph client config term lexical-results)))

@@ -201,6 +201,8 @@
              :symbol/file (:file/id file)
              :symbol/platform :janet
              :symbol/analyzer :janet-semantic
+             :symbol/scope :scope/module
+             :symbol/role :role/module
              :symbol/indexable? true}
       (seq doc) (assoc :symbol/doc doc))
     (range-data root))))
@@ -338,6 +340,12 @@
                :symbol/file (:file/id file)
                :symbol/platform :janet
                :symbol/analyzer :janet-semantic
+               :symbol/scope :scope/top-level
+               :symbol/role (case kind
+                              :symbol.kind/macro :role/macro
+                              :symbol.kind/variable :role/variable
+                              :role/definition)
+               :symbol/indexable? true
                :symbol/private? (private-definition? source-bytes node)
                :symbol/macro? (= :symbol.kind/macro kind)}
         signature (assoc :symbol/arglists signature :symbol/signature signature)

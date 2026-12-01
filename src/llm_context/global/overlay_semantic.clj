@@ -6,7 +6,6 @@
             [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
             [llm-context.global.semantic-pool :as semantic-pool]
-            [llm-context.model.schema :as schema]
             [llm-context.semantic.document :as semantic-document]
             [llm-context.semantic.reconcile :as reconcile]
             [llm-context.semantic.state :as semantic-state]
@@ -169,8 +168,7 @@
          (into {}
                (map (fn [file]
                       [(:file/id file)
-                       (filterv #(semantic-document/indexable-symbol?
-                                  schema/graph-format-version %)
+                       (filterv semantic-document/indexable-symbol?
                                 (get symbols-by-file (:file/id file)))]))
                (vals (:files-by-path overlay)))
          all-indexable-sids (vec (distinct (mapcat #(map :symbol/id %) (vals indexable-by-file))))

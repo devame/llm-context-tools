@@ -37,8 +37,7 @@
                                       :timeout-ms (:query-timeout-ms settings)})
           scores (into {}
                        (keep (fn [{:keys [score metadata]}]
-                               (when-let [id (or (:llm_symbol_id metadata)
-                                                (:symbol-id metadata))]
+                               (when-let [id (:llm_symbol_id metadata)]
                                  (let [shape (keyword (last (str/split id #"/")))]
                                    (when (contains? #{:lookup :set :flow} shape)
                                      [shape (double score)])))))
