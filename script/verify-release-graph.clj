@@ -187,8 +187,8 @@
       (check! (= :ready (store/graph-state graph))
               "Packaged graph is not query-compatible"
               {:mode label :state (store/graph-state graph)})
-      (check! (= 4 (:llm-context/graph-format (store/graph-metadata graph)))
-              "Packaged graph metadata is not format 4"
+      (check! (= 5 (:llm-context/graph-format (store/graph-metadata graph)))
+              "Packaged graph metadata is not format 5"
               {:mode label :metadata (store/graph-metadata graph)})
       (check! (= 5 (:llm-context/semantic-document-version
                     (store/graph-metadata graph)))

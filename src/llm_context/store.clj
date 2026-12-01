@@ -309,10 +309,9 @@
       entities))))
 
 (defn- backfill-symbol-search-index!
-  "Populate derived full-text (including index-time stems and file paths) and
-  character-gram attributes for older databases. Missing-attribute detection
-  makes interrupted batches resumable; a version marker keeps normal database
-  opens constant-time."
+  "Populate derived full-text (including index-time stems, file paths, and
+  identifier search text) for older databases. Batching over pulled entities
+  works cleanly even when wide text attributes use `:db/noindex true`."
   [connection]
   (let [db (d/db connection)
         current-version
@@ -322,55 +321,43 @@
              db)
         target-version schema/search-schema-version]
     (when (or (nil? current-version) (< (long current-version) target-version))
-      (let [symbols (d/q '[:find ?symbol ?name ?qualified
-                           :where [?symbol :symbol/name ?name]
-                                  [?symbol :symbol/qualified-name ?qualified]]
-                         db)
-            text-indexed (set (d/q '[:find [?symbol ...]
-                                     :where [?symbol :symbol/search-text _]]
-                                   db))
-            grams-indexed (set (d/q '[:find [?symbol ...]
-                                      :where [?symbol :symbol/search-grams _]]
-                                    db))
-            paths (into {} (d/q '[:find ?symbol ?path
-                                  :where [?symbol :symbol/file ?file]
-                                         [?file :file/path ?path]]
-                                db))
-            signatures (into {} (d/q '[:find ?symbol ?signature
-                                        :where [?symbol :symbol/signature ?signature]]
-                                      db))
-            docs (into {} (d/q '[:find ?symbol ?doc
-                                  :where [?symbol :symbol/doc ?doc]]
-                                db))
-            literals (into {} (d/q '[:find ?symbol ?lits
-                                     :where [?symbol :symbol/literals ?lits]]
-                                   db))
-            body-terms (into {} (d/q '[:find ?symbol ?body
-                                       :where [?symbol :symbol/body-terms ?body]]
-                                     db))
+      (let [eids (vec (d/q '[:find [?symbol ...]
+                             :where [?symbol :symbol/id _]]
+                           db))
             upgrade-text? (or (nil? current-version) (< (long current-version) 3))
-            missing
-            (keep
-             (fn [[symbol name qualified]]
-               (let [source {:symbol/name name
-                             :symbol/qualified-name qualified
-                             :symbol/file (get paths symbol)
-                             :symbol/signature (get signatures symbol)
-                             :symbol/doc (get docs symbol)
-                             :symbol/literals (get literals symbol)
-                             :symbol/body-terms (get body-terms symbol)}
-                     entity
-                     (cond-> {:db/id symbol}
-                       (or upgrade-text? (not (contains? text-indexed symbol)))
-                       (assoc :symbol/search-text
-                              (schema/symbol-search-text source))
-                       (not (contains? grams-indexed symbol))
-                       (assoc :symbol/search-grams
-                              (schema/symbol-search-grams source)))]
-                 (when (< 1 (count entity)) entity)))
-             symbols)]
-        (doseq [batch (partition-all 100 missing)]
-          (d/transact! connection (vec batch)))
+            upgrade-name-text? (or (nil? current-version) (< (long current-version) 4))
+            pull-pattern [:db/id
+                          :symbol/name
+                          :symbol/qualified-name
+                          :symbol/signature
+                          :symbol/doc
+                          :symbol/literals
+                          :symbol/body-terms
+                          :symbol/search-text
+                          :symbol/name-search-text
+                          {:symbol/file [:file/path]}]]
+        (doseq [eid-batch (partition-all 100 eids)]
+          (let [pulled (d/pull-many db pull-pattern (vec eid-batch))
+                tx (keep
+                    (fn [m]
+                      (let [source {:symbol/name (:symbol/name m)
+                                    :symbol/qualified-name (:symbol/qualified-name m)
+                                    :symbol/file (get-in m [:symbol/file :file/path])
+                                    :symbol/signature (:symbol/signature m)
+                                    :symbol/doc (:symbol/doc m)
+                                    :symbol/literals (:symbol/literals m)
+                                    :symbol/body-terms (:symbol/body-terms m)}
+                            entity (cond-> {:db/id (:db/id m)}
+                                     (or upgrade-text? (not (:symbol/search-text m)))
+                                     (assoc :symbol/search-text
+                                            (schema/symbol-search-text source))
+                                     (or upgrade-name-text? (not (:symbol/name-search-text m)))
+                                     (assoc :symbol/name-search-text
+                                            (schema/symbol-name-search-text source)))]
+                        (when (< 1 (count entity)) entity)))
+                    pulled)]
+            (when (seq tx)
+              (d/transact! connection (vec tx)))))
         (d/transact! connection
                      [{:llm-context/meta-key "search-index"
                        :llm-context/search-schema-version target-version}])))))
@@ -697,11 +684,7 @@
        (let [desired (schema/with-derived-attributes entity)
              desired-attributes (set (keys desired))]
          (keep (fn [[attribute value]]
-                 (when (or (not (contains? desired-attributes attribute))
-                           (and (= :symbol/search-grams attribute)
-                                (not (contains?
-                                      (:symbol/search-grams desired)
-                                      value))))
+                 (when-not (contains? desired-attributes attribute)
                    [:db/retract eid attribute value]))
                (get attributes eid)))))
    entities))
@@ -711,7 +694,7 @@
     (coll? value) (max 1 (count value))
     ;; Full-text indexing expands long documents internally. Approximate that
     ;; work so a few documented symbols cannot dominate one native write.
-    (and (contains? #{:symbol/search-text :aggregate/search-text} attribute)
+    (and (contains? #{:symbol/search-text :symbol/name-search-text :aggregate/search-text} attribute)
          (string? value))
     (max 1 (long (Math/ceil (/ (count value) 128.0))))
     :else 1))
@@ -1045,6 +1028,40 @@
       true
       (catch Throwable _ false))))
 
+(defn- open-compatible-conn
+  "Open a Datalevin connection, preserving prior indexed attributes on
+  pre-existing databases while registering any newly added schema attributes."
+  [^Path path]
+  (if-not (Files/exists (.resolve path "data.mdb") (make-array LinkOption 0))
+    (d/get-conn (str path) schema/datalevin-schema)
+    (let [connection (d/get-conn (str path))
+          reopen?
+          (try
+            (let [existing (d/schema connection)
+                  patch (reduce-kv
+                         (fn [acc attr props]
+                           (if-let [cur (get existing attr)]
+                             (let [compat (cond-> props
+                                            (not (:db/noindex cur))
+                                            (dissoc :db/noindex))]
+                               (if (not= (select-keys cur (keys compat)) compat)
+                                 (assoc acc attr compat)
+                                 acc))
+                             (assoc acc attr props)))
+                         {}
+                         schema/datalevin-schema)]
+              (when (seq patch)
+                (d/update-schema connection patch))
+              (boolean (some (comp :db/fulltext val) patch)))
+            (catch Throwable error
+              (d/close connection)
+              (throw error)))]
+      (if reopen?
+        (do
+          (d/close connection)
+          (d/get-conn (str path)))
+        connection))))
+
 (defn compact-copy!
   "Create a provider-native compact Datalevin copy and verify its graph
   metadata and canonical/operational identity counts. The destination must not
@@ -1081,8 +1098,7 @@
                            :source-path (str source)
                            :copy-path (str destination)}
                           error))))
-      (let [copied-connection (d/get-conn (str destination)
-                                          schema/datalevin-schema)]
+      (let [copied-connection (open-compatible-conn destination)]
         (try
           (let [copied-db (d/db copied-connection)
                 copied-metadata
@@ -1129,16 +1145,15 @@
                   (make-array java.nio.file.CopyOption 0)))))
 
 (defn recover-legacy-full-replacement!
-  "Archive a fail-closed database produced by the former erase-first full
-  replacement. Its canonical and derived indexes may be only partly erased,
-  so the identity-convergence writer must start from a fresh Datalevin
-  directory. Current-strategy interruptions are already idempotent and resume
-  in place. The caller must ensure no resident service owns the project."
+  "Archive a fail-closed database produced by an older graph format or the
+  former erase-first full replacement so full analysis builds a clean schema
+  (such as `:db/noindex true` attributes in format 5). Current-format
+  interruptions are idempotent and resume in place."
   [project config]
   (let [path (database-path project config)]
     (if-not (Files/exists path (make-array LinkOption 0))
       {:status :absent}
-      (let [connection (d/get-conn (str path) schema/datalevin-schema)
+      (let [connection (open-compatible-conn path)
             metadata
             (try
               (d/q '[:find (pull ?meta [*]) .
@@ -1147,11 +1162,17 @@
                    (d/db connection) graph-metadata-key)
               (finally
                 (d/close connection)))
+            format-upgrade?
+            (and (map? metadata)
+                 (some? (:llm-context/graph-format metadata))
+                 (< (long (:llm-context/graph-format metadata))
+                    schema/graph-format-version))
             legacy?
-            (and (= graph-update-analyzer-name
-                    (:llm-context/analyzer-name metadata))
-                 (not= replacement-strategy
-                       (:llm-context/replacement-strategy metadata)))]
+            (or format-upgrade?
+                (and (= graph-update-analyzer-name
+                        (:llm-context/analyzer-name metadata))
+                     (not= replacement-strategy
+                           (:llm-context/replacement-strategy metadata))))]
         (if-not legacy?
           {:status :resumable}
           (let [recovery-dir (.resolve (.getParent path) "recovery")
@@ -1179,7 +1200,7 @@
   [project config]
   (let [path (database-path project config)]
     (Files/createDirectories path (make-array java.nio.file.attribute.FileAttribute 0))
-    (let [connection (d/get-conn (str path) schema/datalevin-schema)]
+    (let [connection (open-compatible-conn path)]
       (try
         (backfill-symbol-search-index! connection)
         (assoc (->DatalevinStore connection path)

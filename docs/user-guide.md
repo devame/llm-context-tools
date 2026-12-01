@@ -291,6 +291,15 @@ explicit completeness and membership. Document/index v4 rejects conflicting
 documents, uses graph-revision freshness watermarks, and automatically
 recreates missing reconciliation work.
 
+## Upgrade to graph format 5
+
+Graph format 5 adopts Datalevin `1.2.11` `:db/noindex true` storage on wide
+non-lookup text attributes and replaces per-character trigram AVE datoms
+(`:symbol/search-grams`) with the native `symbol-names` full-text domain for
+prefix and fuzzy identifier matching. Existing format 4 databases remain readable
+until the next `llm-context analyze` / `analyze --full`, which automatically
+archives the older database and rebuilds cleanly into format 5.
+
 ## Upgrade to graph format 4
 
 Graph format 4 adds aggregate evidence and container documents. After

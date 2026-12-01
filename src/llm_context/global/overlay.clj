@@ -371,8 +371,7 @@
                                 :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
                                 :stems (lexical/symbol-stems rec)
                                 :field-stems (lexical/symbol-field-stems rec)
-                                :field-tokens (lexical/symbol-field-tokens rec)
-                                :grams (or (:symbol/search-grams sym) #{})}))))
+                                :field-tokens (lexical/symbol-field-tokens rec)}))))
                    raw-symbols))
            :overlay-lexical-stats
            (delay (lexical/build-corpus-stats sym-records))

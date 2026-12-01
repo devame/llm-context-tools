@@ -3,7 +3,6 @@
   Clean workspaces (overlay nil) take the sub-50ms base fast path directly."
   (:require [clojure.data.json :as json]
             [clojure.pprint :as pprint]
-            [clojure.set :as set]
             [clojure.string :as str]
             [datalevin.core :as d]
             [llm-context.context :as context]
@@ -13,7 +12,6 @@
             [llm-context.graph.read :as graph-read]
             [llm-context.intent :as intent]
             [llm-context.intent.reranker :as learned-reranker]
-            [llm-context.model.schema :as schema]
             [llm-context.query :as query]
             [llm-context.semantic.document :as document]
             [llm-context.semantic.hybrid :as hybrid]
@@ -72,12 +70,6 @@
          single-token? (and (not (str/blank? trimmed))
                             (not (re-find #"\s" trimmed)))
          tokens (tokenize-terms term)
-         variants (lexical/identifier-variants term)
-         variant-gram-sets (keep (fn [v]
-                                   (let [gs (schema/symbol-search-grams
-                                             {:symbol/name v :symbol/qualified-name v})]
-                                     (when (>= (count gs) 3) gs)))
-                                 variants)
          entries (if-let [cached (:lexical-entries overlay)]
                    (force cached)
                    (keep (fn [sym]
@@ -91,8 +83,7 @@
                                 :search-stems (into #{} (map lexical/stem) (lexical/words search-text))
                                 :stems (lexical/symbol-stems rec)
                                 :field-stems (lexical/symbol-field-stems rec)
-                                :field-tokens (lexical/symbol-field-tokens rec)
-                                :grams (or (:symbol/search-grams sym) #{})})))
+                                :field-tokens (lexical/symbol-field-tokens rec)})))
                          (:raw-symbols overlay)))
          effective-stats (or corpus-stats
                              (force (:overlay-lexical-stats overlay))
@@ -100,7 +91,7 @@
          weights (lexical/corpus-idf effective-stats tokens)
          matched
          (->> entries
-              (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems field-tokens grams]}]
+              (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems field-tokens]}]
                       (let [exact? (or (= term (:id rec))
                                        (= term (:name rec))
                                        (= term (:qualified-name rec))
@@ -116,9 +107,8 @@
                                        (some (fn [t]
                                                (some #(str/starts-with? % t) search-stems))
                                              tokens))
-                            token-hit? (or text-sub? stem-hit?)
-                            gram-hit? (some #(set/subset? % grams) variant-gram-sets)]
-                        (when (or exact? lit? token-hit? sub? gram-hit?)
+                            token-hit? (or text-sub? stem-hit?)]
+                        (when (or exact? lit? token-hit? sub?)
                           (let [ft (or field-tokens (lexical/symbol-field-tokens rec))
                                 bm25f (lexical/bm25f-score tokens effective-stats weights ft)]
                             {:rec rec
@@ -205,9 +195,12 @@
            ranked (fn [hits] (map-indexed (fn [i h] (assoc h ::rank i)) hits))
            combined (vec (concat (ranked ov-hits) (ranked base-hits)))
            weights (lexical/corpus-idf corpus-stats terms)
+           base-db (store/database base-graph)
            scored-prelim
            (mapv (fn [h]
-                   (let [ft (lexical/symbol-field-tokens h)
+                   (let [ft (if (contains? ov-ids (:id h))
+                              (lexical/symbol-field-tokens h)
+                              (graph-read/symbol-field-tokens-cached base-db h))
                          bm25f (lexical/bm25f-score terms corpus-stats weights ft)]
                      {:h h :ft ft :bm25f bm25f}))
                  combined)
@@ -689,6 +682,8 @@
                           (some? precomputed-lexical-results) precomputed-lexical-results
                           :else (intent-lexical-results
                                  base-graph overlay term candidate-limit intent-rerank?))
+        lex-by-id (into {} (map (juxt :id identity)) lexical-results)
+        ov-syms-map (:symbols-by-id overlay)
         response
         (if (= :fts-only mode)
           (hybrid/fts-explain lexical-results)
@@ -706,7 +701,17 @@
                 ;; Keep fresh base candidates validated against base DB and merge with overlay candidates
                 base-ids (mapv #(get-in % [:metadata :llm_symbol_id]) surviving-base)
                 base-db (store/database base-graph)
-                base-syms (graph-read/symbols-by-ids base-db base-ids)
+                base-from-lex (reduce (fn [m id]
+                                        (if-let [r (and (not (contains? ov-syms-map id))
+                                                        (get lex-by-id id))]
+                                          (assoc m id r)
+                                          m))
+                                      {}
+                                      base-ids)
+                missing-base-ids (vec (remove #(contains? base-from-lex %) base-ids))
+                base-syms (cond-> base-from-lex
+                            (seq missing-base-ids)
+                            (merge (graph-read/symbols-by-ids base-db missing-base-ids)))
                 op-state (assoc (graph-read/semantic-candidate-state
                                  base-db reconcile/provider base-ids)
                                 :graph-revision (document/graph-revision base-db)
@@ -724,7 +729,13 @@
                                       all-semantic)
                 lexical-ids (if (= :lateon-only mode) [] (vec (keep :id lexical-results)))
                 all-ids (distinct (concat lexical-ids semantic-ids))
-                all-syms (graph-read/symbols-by-ids db all-ids)
+                known-syms (merge base-syms
+                                  (select-keys lex-by-id all-ids)
+                                  (select-keys ov-syms-map all-ids))
+                missing-all-ids (vec (remove #(contains? known-syms %) all-ids))
+                all-syms (cond-> known-syms
+                           (seq missing-all-ids)
+                           (merge (graph-read/symbols-by-ids db missing-all-ids)))
                 caller-counts (when (= :hybrid mode)
                                 (graph-read/production-caller-counts db all-ids))
                 corpus-stats (when (= :hybrid mode)
@@ -741,8 +752,9 @@
                 router-strategy (when (or (= :auto (:requested-seed-mode plan))
                                           (and (= :hybrid mode) (query/prose-search-query? term)))
                                   (intent/confident-advisory-shape intent-advisory router-margin))
-                aggregate-symbol-ids (when (and (= :hybrid mode) (= :set router-strategy))
-                                       (set (keys (graph-read/aggregates-for-symbols db all-ids))))
+                agg-for-all (when (and (= :hybrid mode) (= :set router-strategy))
+                              (graph-read/aggregates-for-symbols db all-ids))
+                aggregate-symbol-ids (when agg-for-all (set (keys agg-for-all)))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)
                                                   (cond-> {:semantic-score-by-id sem-score-by-id
@@ -769,42 +781,50 @@
 
                              :else
                              (:status semantic-attempt))]
-            {:results results
-             :retrieval (cond-> {:mode mode
-                                 :status sem-status
-                                 :latency-ms (:latency-ms semantic-attempt 0)
-                                 :requested-timeout-ms (:requested-timeout-ms semantic-attempt)
-                                 :effective-timeout-ms (:effective-timeout-ms semantic-attempt)
-                                 :fallback? (and (= :hybrid mode) (not= :ok sem-status))
-                                 :raw-candidate-count raw-count
-                                 :accepted-fresh-candidate-count accepted-count
-                                 :rejected-stale-candidate-count rejected-count
-                                 :overlay-semantic-freshness (if ov-map?
-                                                               (or (:overlay-semantic-freshness overlay-candidates) :complete)
-                                                               :complete)
-                                 :overlay-reused-base-symbols (:reused-count delta)
-                                 :overlay-delta-chunks (:delta-chunk-count delta)
-                                 :overlay-encoded-chunks (if ov-map?
-                                                           (or (:delta-chunks-encoded overlay-candidates) (count ov-cands))
-                                                           (count ov-cands))}
-                          (:qpp telemetry) (assoc :qpp (:qpp telemetry))
-                          (:prf telemetry) (assoc :prf (:prf telemetry))
-                          (:router-strategy telemetry) (assoc :router-strategy (:router-strategy telemetry))
-                          (:contrastive telemetry) (assoc :contrastive? true)
-                          (:overfetched? semantic-attempt)
-                          (assoc :base-overfetched? true
-                                 :base-overfetch-candidate-count (:overfetch-candidate-count semantic-attempt))
-                          (:error semantic-attempt)
-                          (assoc :error (:error semantic-attempt)))}))
-        agg-ev (graph-read/aggregates-for-symbols db (mapv :id (:results response)))
-        response (update response :results
-                         (fn [rs]
-                           (mapv (fn [c]
-                                   (if-let [aggs (seq (get agg-ev (:id c)))]
-                                     (assoc c :aggregates (vec aggs)
-                                            :retrieval-classes (conj (set (:retrieval-classes c)) :aggregate))
-                                     c))
-                                 rs)))
+            (cond->
+              {:results results
+               :retrieval (cond-> {:mode mode
+                                   :status sem-status
+                                   :latency-ms (:latency-ms semantic-attempt 0)
+                                   :requested-timeout-ms (:requested-timeout-ms semantic-attempt)
+                                   :effective-timeout-ms (:effective-timeout-ms semantic-attempt)
+                                   :fallback? (and (= :hybrid mode) (not= :ok sem-status))
+                                   :raw-candidate-count raw-count
+                                   :accepted-fresh-candidate-count accepted-count
+                                   :rejected-stale-candidate-count rejected-count
+                                   :overlay-semantic-freshness (if ov-map?
+                                                                 (or (:overlay-semantic-freshness overlay-candidates) :complete)
+                                                                 :complete)
+                                   :overlay-reused-base-symbols (:reused-count delta)
+                                   :overlay-delta-chunks (:delta-chunk-count delta)
+                                   :overlay-encoded-chunks (if ov-map?
+                                                             (or (:delta-chunks-encoded overlay-candidates) (count ov-cands))
+                                                             (count ov-cands))}
+                            (:qpp telemetry) (assoc :qpp (:qpp telemetry))
+                            (:prf telemetry) (assoc :prf (:prf telemetry))
+                            (:router-strategy telemetry) (assoc :router-strategy (:router-strategy telemetry))
+                            (:contrastive telemetry) (assoc :contrastive? true)
+                            (:overfetched? semantic-attempt)
+                            (assoc :base-overfetched? true
+                                   :base-overfetch-candidate-count (:overfetch-candidate-count semantic-attempt))
+                            (:error semantic-attempt)
+                            (assoc :error (:error semantic-attempt)))}
+              agg-for-all (assoc ::agg-cache {:all-id-set (set all-ids) :by-id agg-for-all}))))
+        result-ids (mapv :id (:results response))
+        agg-cache (::agg-cache response)
+        agg-ev (if (and agg-cache (every? #(contains? (:all-id-set agg-cache) %) result-ids))
+                 (select-keys (:by-id agg-cache) result-ids)
+                 (graph-read/aggregates-for-symbols db result-ids))
+        response (-> response
+                     (dissoc ::agg-cache)
+                     (update :results
+                             (fn [rs]
+                               (mapv (fn [c]
+                                       (if-let [aggs (seq (get agg-ev (:id c)))]
+                                         (assoc c :aggregates (vec aggs)
+                                                :retrieval-classes (conj (set (:retrieval-classes c)) :aggregate))
+                                         c))
+                                     rs))))
         preferred (source-role/prefer (:results response) term source-preference
                                       (get-in config [:context :source-role-overrides]))
         {:keys [requested resolved reason]} (:resolution preferred)

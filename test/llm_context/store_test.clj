@@ -95,7 +95,11 @@
         file (file-entity "src/legacy.clj" "legacy")
         symbol (assoc (symbol-entity file "sample/legacy-loader" 1)
                       :symbol/doc "Evaluate historical project state")
-        legacy-schema (dissoc schema/datalevin-schema :symbol/search-grams)
+        legacy-schema (reduce-kv (fn [m k v]
+                                   (assoc m k (dissoc v :db/noindex)))
+                                 {}
+                                 (dissoc schema/datalevin-schema
+                                         :symbol/name-search-text))
         path (.normalize (.resolve (:root project) ".llm-context/db"))]
     (Files/createDirectories path
                              (make-array java.nio.file.attribute.FileAttribute 0))
@@ -135,12 +139,26 @@
                 :where [?meta :llm-context/meta-key "search-index"]
                        [?meta :llm-context/search-schema-version ?version]]
               [])))
-      (is (seq (store/query
-                graph
-                '[:find [?gram ...]
-                  :where
-                  [?symbol :symbol/qualified-name "sample/legacy-loader"]
-                  [?symbol :symbol/search-grams ?gram]] []))))))
+      (is (= #{["sample/legacy-loader"]}
+             (store/query
+              graph
+              '[:find ?qualified
+                :where
+                [(fulltext $ {:prefix "legac"}
+                           {:domains ["symbol-names"]})
+                 [[?symbol _ _]]]
+                [?symbol :symbol/qualified-name ?qualified]]
+              [])))
+      (is (= #{["sample/legacy-loader"]}
+             (store/query
+              graph
+              '[:find ?qualified
+                :where
+                [(fulltext $ {:fuzzy "loger" :max-edits 2 :transpositions? true}
+                           {:domains ["symbol-names"]})
+                 [[?symbol _ _]]]
+                [?symbol :symbol/qualified-name ?qualified]]
+              []))))))
 
 (deftest replacement-and-deletion-are-cascading
   (let [project (temp-project)
@@ -222,21 +240,24 @@
                      [_ :reference/id ?identity]
                      [_ :effect/id ?identity])]
                []))))
-      (is (empty?
-           (store/query
-            graph
-            '[:find ?value
-              :where
-              (or [_ :symbol/doc ?value]
-                  [_ :source/snippet ?value])]
-            [])))
+      (is (every? (fn [m]
+                    (and (nil? (:symbol/doc m))
+                         (nil? (:source/snippet m))))
+                  (let [db (store/database graph)]
+                    (d/pull-many db [:symbol/doc :source/snippet]
+                                 (d/q '[:find [?e ...]
+                                        :where [?e :entity/type _]]
+                                      db)))))
+      (doseq [attr [:symbol/doc :symbol/body-terms :symbol/search-text
+                    :symbol/name-search-text :source/snippet]]
+        (is (true? (get-in (d/schema (:connection graph)) [attr :db/noindex]))))
       (is (= #{["new detail"]}
              (store/query
               graph
               '[:find ?detail :where [_ :effect/detail ?detail]]
               []))))))
 
-(deftest retained-symbols-retract-obsolete-search-grams
+(deftest retained-symbols-retract-obsolete-name-search-tokens
   (let [project (temp-project)
         file (file-entity "src/grams.clj" "old")
         symbol (assoc (symbol-entity file "sample/stable" 1)
@@ -250,15 +271,19 @@
                    graph
                    '[:find ?id
                      :where
-                     [?symbol :symbol/id ?id]
-                     [?symbol :symbol/search-grams "obs"]] [])))
+                     [(fulltext $ {:prefix "obs"}
+                                {:domains ["symbol-names"]})
+                      [[?symbol _ _]]]
+                     [?symbol :symbol/id ?id]] [])))
       (is (= #{[(:symbol/id symbol)]}
              (store/query
               graph
               '[:find ?id
                 :where
-                [?symbol :symbol/id ?id]
-                [?symbol :symbol/search-grams "fre"]] []))))))
+                [(fulltext $ {:prefix "fre"}
+                           {:domains ["symbol-names"]})
+                 [[?symbol _ _]]]
+                [?symbol :symbol/id ?id]] []))))))
 
 (defn replacement-operation-counts [symbol-count]
   (let [project (temp-project)
@@ -754,6 +779,35 @@
             (d/close connection))))
       (store/with-store [fresh project settings]
         (is (= :empty (store/graph-state fresh)))))))
+
+(deftest format-four-database-is-archived-on-full-recovery
+  (let [project (temp-project)
+        settings (config/defaults)
+        file (file-entity "src/v4.clj" "v4")
+        db-path (store/database-path project settings)
+        legacy-schema (reduce-kv (fn [m k v]
+                                   (assoc m k (dissoc v :db/noindex)))
+                                 {}
+                                 (dissoc schema/datalevin-schema
+                                         :symbol/name-search-text))]
+    (Files/createDirectories db-path
+                             (make-array java.nio.file.attribute.FileAttribute 0))
+    (with-open [connection (d/get-conn (str db-path) legacy-schema)]
+      (d/transact! connection
+                   [(assoc file :db/id -1)
+                    {:llm-context/meta-key store/graph-metadata-key
+                     :llm-context/graph-format 4
+                     :llm-context/replacement-strategy store/replacement-strategy}]))
+    (let [{:keys [status path]}
+          (store/recover-legacy-full-replacement! project settings)]
+      (is (= :archived status))
+      (is (Files/exists path (make-array java.nio.file.LinkOption 0)))
+      (is (not (Files/exists db-path
+                             (make-array java.nio.file.LinkOption 0))))
+      (store/with-store [fresh project settings]
+        (is (= :empty (store/graph-state fresh)))
+        (doseq [attr [:symbol/doc :symbol/name-search-text]]
+          (is (true? (get-in (d/schema (:connection fresh)) [attr :db/noindex]))))))))
 
 (deftest current-interrupted-full-replacement-resumes-in-place
   (let [project (temp-project)

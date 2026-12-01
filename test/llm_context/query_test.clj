@@ -1,6 +1,7 @@
 (ns llm-context.query-test
   (:require [clojure.test :refer [deftest is]]
             [llm-context.config :as config]
+            [llm-context.graph.read :as graph-read]
             [llm-context.model.ids :as ids]
             [llm-context.project :as project]
             [llm-context.query :as query]
@@ -336,7 +337,7 @@
         (is (some #{"trace/source"}
                   (map :qualified-name (:value measured))))
         (is (<= @calls 128))
-        (is (= 2 (get-in measured [:counts :query])))
+        (is (= 1 (get-in measured [:counts :query])))
         (is (zero? (get-in measured [:counts :pull])))))))
 
 (deftest indexed-substring-selection-is-a-lazy-fallback
@@ -805,3 +806,165 @@
              (:id (first (query/symbols graph "DATE_COMMAND_RULES" 10)))))
       (is (= "symbol:normalize"
              (:id (first (query/symbols graph ":date-command-rules" 10))))))))
+
+(deftest native-symbol-names-prefix-and-fuzzy-search
+  (let [root (Files/createTempDirectory "llm-context-symnames-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:src/names.clj"
+              :file/path "src/names.clj" :file/language :language/clojure
+              :file/content-hash (ids/content-hash "symnames")
+              :file/size 12 :file/modified-at 1}
+        mk-sym (fn [id name line]
+                 {:entity/type :entity.type/symbol :symbol/id id :symbol/name name
+                  :symbol/qualified-name (str "sample/" name)
+                  :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                  :symbol/platform :clj :symbol/analyzer :test
+                  :symbol/scope :scope/top-level :symbol/role :role/definition
+                  :symbol/indexable? true
+                  :source/start-line line :source/start-column 1
+                  :source/end-line line :source/end-column 10})
+        entities [(mk-sym "symbol:run" "run" 1)
+                  (mk-sym "symbol:source" "source" 3)
+                  (mk-sym "symbol:config-loader" "config-loader" 5)]]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file entities)
+      (is (some #{"sample/run"}
+                (map :qualified-name (query/symbol-suggestions graph "rnu"))))
+      (is (some #{"sample/run"}
+                (map :qualified-name
+                     (:suggestions (query/find-symbol graph "rnu")))))
+      (is (some #{"sample/source"}
+                (map :qualified-name (query/symbol-suggestions graph "sourve"))))
+      (is (some #{"sample/config-loader"}
+                (map :qualified-name (query/lexical-candidates graph "conf" 10)))))))
+
+(deftest single-token-mid-word-fallback-matches-when-fts-misses
+  (let [root (Files/createTempDirectory "llm-context-midword-"
+                                        (make-array java.nio.file.attribute.FileAttribute 0))
+        project (project/context (str root))
+        file {:entity/type :entity.type/file :file/id "file:src/mid.clj"
+              :file/path "src/mid.clj" :file/language :language/clojure
+              :file/content-hash (ids/content-hash "midword")
+              :file/size 10 :file/modified-at 1}
+        sym {:entity/type :entity.type/symbol :symbol/id "symbol:ovr"
+             :symbol/name "ovrfileref" :symbol/qualified-name "sample/ovrfileref"
+             :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+             :symbol/platform :clj :symbol/analyzer :test
+             :symbol/scope :scope/top-level :symbol/role :role/definition
+             :symbol/indexable? true
+             :source/start-line 1 :source/start-column 1
+             :source/end-line 2 :source/end-column 1}]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file [sym])
+      (let [measured (db-support/with-operation-counts
+                       (query/lexical-candidates graph "filere" 10))]
+        (is (= ["symbol:ovr"] (mapv :id (:value measured))))
+        (is (= 2 (get-in measured [:counts :query])))))))
+
+(deftest prepared-and-snapshot-cache-parity-across-transactions
+  (let [{:keys [project file entities]} (fixture)
+        [caller callee edge effect external unresolved topic topic-edge] entities
+        agg1 {:entity/type :entity.type/aggregate
+              :aggregate/id "aggregate:keys"
+              :aggregate/name "stub-keys"
+              :aggregate/kind :aggregate.kind/literal-set
+              :aggregate/owner (:symbol/id caller)
+              :aggregate/file (:file/id file)
+              :aggregate/completeness :complete-static
+              :aggregate/member-count 1
+              :aggregate/member-kind :keyword
+              :aggregate/analyzer :neutral-fixture
+              :aggregate/search-text "stub keys alpha"
+              :source/start-line 1 :source/start-column 1
+              :source/end-line 2 :source/end-column 1}
+        mem1 {:entity/type :entity.type/membership
+              :membership/id "membership:alpha"
+              :membership/aggregate (:aggregate/id agg1)
+              :membership/value ":alpha"
+              :membership/value-kind :keyword
+              :membership/ordinal 1
+              :membership/evidence :literal
+              :source/start-line 1 :source/start-column 2}]
+    (store/with-store [graph project (config/defaults)]
+      (store/replace-file! graph file
+                           [caller callee edge effect external unresolved
+                            topic topic-edge agg1 mem1])
+      (let [db1 (store/database graph)]
+        (is (= "Initialize the persistent database connection"
+               (:doc (graph-read/symbol-by-id db1 "symbol:caller"))))
+        (is (= "Initialize the persistent database connection"
+               (:doc (graph-read/symbol-by-id db1 "symbol:caller"))))
+        (is (nil? (graph-read/symbol-by-id db1 "symbol:missing")))
+        (is (= #{"symbol:caller" "symbol:callee"}
+               (set (keys (graph-read/symbols-by-ids
+                           db1 ["symbol:caller" "symbol:callee" "symbol:added"])))))
+        (is (= "sample/caller"
+               (get-in (graph-read/symbol-summaries-by-ids db1 ["symbol:caller"])
+                       ["symbol:caller" :qualified-name])))
+        (is (= 1
+               (-> (graph-read/aggregates-for-symbols db1 ["symbol:caller"])
+                   (get "symbol:caller") first :member-count)))
+        (is (= #{{:to "symbol:callee" :to-type :symbol :direction :outgoing}
+                 {:to "topic:save" :to-type :topic :direction :outgoing}}
+               (set (map #(select-keys % [:to :to-type :direction])
+                         (graph-read/adjacent-exact
+                          db1 ["symbol:caller"]
+                          {:directions #{:outgoing}
+                           :edge-kinds #{:edge.kind/calls :edge.kind/event-dispatches}
+                           :limit 10})))))
+        (is (= [{:from "symbol:caller" :to "topic:save"
+                 :to-type :topic :direction :incoming}]
+               (mapv #(select-keys % [:from :to :to-type :direction])
+                     (graph-read/adjacent-exact
+                      db1 ["topic:save"]
+                      {:directions #{:incoming}
+                       :edge-kinds #{:edge.kind/event-dispatches}
+                       :limit 10})))))
+      (let [file-v2 (assoc file :file/content-hash (ids/content-hash "fixture-v2"))
+            caller-v2 (assoc caller :symbol/doc "Updated doc v2")
+            added {:entity/type :entity.type/symbol :symbol/id "symbol:added"
+                   :symbol/name "added" :symbol/qualified-name "sample/added"
+                   :symbol/kind :symbol.kind/function :symbol/file (:file/id file)
+                   :symbol/platform :clj :symbol/analyzer :test
+                   :symbol/scope :scope/top-level :symbol/role :role/definition
+                   :symbol/indexable? true
+                   :source/start-line 10 :source/start-column 1
+                   :source/end-line 12 :source/end-column 1}
+            edge2 {:entity/type :entity.type/edge :edge/id "edge:added"
+                   :edge/kind :edge.kind/calls :edge/from (:symbol/id caller)
+                   :edge/to (:symbol/id added) :edge/target-text "added"
+                   :edge/resolution :resolution/exact :edge/confidence 1.0
+                   :edge/evidence :test-exact
+                   :source/start-line 2 :source/start-column 3
+                   :source/end-line 2 :source/end-column 12}
+            agg2 (assoc agg1 :aggregate/member-count 2)
+            mem2 {:entity/type :entity.type/membership
+                  :membership/id "membership:beta"
+                  :membership/aggregate (:aggregate/id agg1)
+                  :membership/value ":beta"
+                  :membership/value-kind :keyword
+                  :membership/ordinal 2
+                  :membership/evidence :literal
+                  :source/start-line 1 :source/start-column 10}]
+        (store/replace-file! graph file-v2
+                             [caller-v2 callee added edge edge2 effect external
+                              unresolved topic topic-edge agg2 mem1 mem2])
+        (let [db2 (store/database graph)]
+          (is (= "Updated doc v2"
+                 (:doc (graph-read/symbol-by-id db2 "symbol:caller"))))
+          (is (= "sample/added"
+                 (:qualified-name (graph-read/symbol-by-id db2 "symbol:added"))))
+          (is (= #{"symbol:caller" "symbol:added"}
+                 (set (keys (graph-read/symbols-by-ids
+                             db2 ["symbol:caller" "symbol:added"])))))
+          (is (= 2
+                 (-> (graph-read/aggregates-for-symbols db2 ["symbol:caller"])
+                     (get "symbol:caller") first :member-count)))
+          (is (= #{"symbol:callee" "symbol:added" "topic:save"}
+                 (set (map :to
+                           (graph-read/adjacent-exact
+                            db2 ["symbol:caller"]
+                            {:directions #{:outgoing}
+                             :edge-kinds #{:edge.kind/calls :edge.kind/event-dispatches}
+                             :limit 10}))))))))))

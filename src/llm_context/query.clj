@@ -5,7 +5,6 @@
             [llm-context.intent :as intent]
             [llm-context.intent.reranker :as learned-reranker]
             [llm-context.lexical :as lexical]
-            [llm-context.model.schema :as schema]
             [llm-context.semantic.hybrid :as hybrid]
             [llm-context.semantic.mode :as retrieval-mode]
             [llm-context.source-role :as source-role]
@@ -43,54 +42,6 @@
      :ambiguous (get references :ambiguous 0)
      :unresolved (get references :unresolved 0)}))
 
-(defn lexical-candidates
-  "Select a bounded identifier candidate pool through the rarest indexed
-  character gram present in the query."
-  [graph term limit]
-  (let [grams (schema/symbol-search-grams
-               {:symbol/name term :symbol/qualified-name term})
-        frequencies
-        (when (seq grams)
-          (store/query
-           graph
-           '[:find ?gram (count ?symbol)
-             :in $ [?gram ...]
-             :where [?symbol :symbol/search-grams ?gram]]
-           [(vec grams)]))
-        rarest (some->> frequencies
-                        (sort-by (juxt second first))
-                        ffirst)]
-    (if-not rarest
-      []
-      (->> (store/query
-            graph
-            (conj
-             '[:find ?id ?name ?qualified ?platform
-               :in $ ?gram
-               :where
-               [?symbol :symbol/search-grams ?gram]
-               [?symbol :symbol/id ?id]
-               [?symbol :symbol/name ?name]
-               [?symbol :symbol/qualified-name ?qualified]
-               [?symbol :symbol/platform ?platform]
-               :order-by [?qualified :asc ?id :asc]
-               :limit]
-             (long limit))
-            [rarest])
-           (map (fn [[id name qualified platform]]
-                  {:id id :name name :qualified-name qualified
-                   :platform platform}))
-           (sort-by
-            (fn [{:keys [name qualified-name]}]
-              [(- (count
-                   (set/intersection
-                    grams
-                    (schema/symbol-search-grams
-                     {:symbol/name name
-                      :symbol/qualified-name qualified-name}))))
-               qualified-name]))
-           vec))))
-
 (defn- invalid-fulltext-expression? [error]
   (boolean
    (re-find
@@ -104,6 +55,88 @@
       (if (invalid-fulltext-expression? error)
         []
         (throw error)))))
+
+(defn- symbol-name-fts-expr [term]
+  (let [tokens (->> (lexical/words term)
+                    (remove str/blank?)
+                    distinct
+                    vec)
+        clauses (mapv (fn [t]
+                        (if (>= (count t) 3)
+                          [:or
+                           {:prefix t}
+                           {:fuzzy t
+                            :max-edits (if (>= (count t) 5) 2 1)
+                            :transpositions? true
+                            :max-expansions 50}]
+                          {:prefix t}))
+                      tokens)]
+    (when (seq clauses)
+      (if (= 1 (count clauses))
+        (first clauses)
+        (into [:or] clauses)))))
+
+(defn lexical-candidates
+  "Select a bounded identifier candidate pool using Datalevin native prefix
+  and fuzzy full-text search on `symbol-names`, falling back to a normalized
+  substring scan only for single-token mid-word fragments with zero FTS hits."
+  [graph term limit]
+  (let [db (store/database graph)
+        limit (long (or limit 128))
+        trimmed (str/trim (or term ""))
+        norm-needle (lexical/normalize-identifier trimmed)
+        single-token? (and (not (str/blank? trimmed))
+                           (not (re-find #"\s" trimmed)))
+        fts-expr (symbol-name-fts-expr trimmed)
+        primary-rows
+        (when (and fts-expr (pos? limit))
+          (fulltext-or-literal
+           #(graph-read/prepared-q
+             db
+             '[:find ?id ?name ?qualified ?platform ?score
+               :in $ ?query ?limit
+               :where
+               [(fulltext $ ?query {:domains ["symbol-names"]
+                                    :display :refs+scores
+                                    :top 128})
+                [[?symbol _ _ ?score]]]
+               [?symbol :symbol/id ?id]
+               [?symbol :symbol/name ?name]
+               [?symbol :symbol/qualified-name ?qualified]
+               [?symbol :symbol/platform ?platform]
+               :order-by [?score :desc ?qualified :asc ?id :asc]
+               :limit ?limit]
+             fts-expr limit)))
+        seen-rows
+        (->> primary-rows
+             (reduce (fn [{:keys [seen rows]} [id name qualified platform]]
+                       (if (contains? seen id)
+                         {:seen seen :rows rows}
+                         {:seen (conj seen id)
+                          :rows (conj rows {:id id :name name
+                                            :qualified-name qualified
+                                            :platform platform})}))
+                     {:seen #{} :rows []})
+             :rows)]
+    (if (seq seen-rows)
+      (vec (take limit seen-rows))
+      (if (and single-token? (pos? limit) (>= (count norm-needle) 2))
+        (->> (graph-read/prepared-q
+              db
+              '[:find ?id ?name ?qualified ?platform
+                :where
+                [?symbol :symbol/id ?id]
+                [?symbol :symbol/name ?name]
+                [?symbol :symbol/qualified-name ?qualified]
+                [?symbol :symbol/platform ?platform]])
+             (keep (fn [[id name qualified platform]]
+                     (when (or (str/includes? (lexical/normalize-identifier name) norm-needle)
+                               (str/includes? (lexical/normalize-identifier qualified) norm-needle))
+                       {:id id :name name :qualified-name qualified :platform platform})))
+             (sort-by (juxt :qualified-name :id))
+             (take limit)
+             vec)
+        []))))
 
 (defn symbols
   "Find symbols by exact name, separator-normalized identifier, distinctive
@@ -124,20 +157,20 @@
                     vec)
          primary-fts-q (lexical/fulltext-query pos-term)
          fulltext-query
-         [':find '?id '?score
-          ':in '$ '?query
-          ':where
-          [(list 'fulltext '$ '?query
-                 {:domains ["symbols"]
-                  :display :refs+scores
-                  :top fetch-limit})
-           '[[?symbol ?attribute ?value ?score]]]
-          '[?symbol :symbol/id ?id]
-          ':order-by '[?score :desc ?id :asc]
-          ':limit fetch-limit]
+         '[:find ?id ?score
+           :in $ ?query ?limit
+           :where
+           [(fulltext $ ?query
+                      {:domains ["symbols"]
+                       :display :refs+scores
+                       :top 320})
+            [[?symbol ?attribute ?value ?score]]]
+           [?symbol :symbol/id ?id]
+           :order-by [?score :desc ?id :asc]
+           :limit ?limit]
          fulltext-rows
          (fulltext-or-literal
-          #(store/query graph fulltext-query [primary-fts-q]))
+          #(graph-read/prepared-q db fulltext-query primary-fts-q (long fetch-limit)))
          terms (lexical/query-terms pos-term)
          corpus-stats (graph-read/base-corpus-stats graph)
          idf-weights (lexical/corpus-idf corpus-stats terms)
@@ -150,19 +183,20 @@
              (when (and (not (str/blank? rescue-q))
                         (not= rescue-q primary-fts-q))
                (fulltext-or-literal
-                #(store/query graph
-                              [':find '?id '?score
-                               ':in '$ '?query
-                               ':where
-                               [(list 'fulltext '$ '?query
-                                      {:domains ["symbols"]
-                                       :display :refs+scores
-                                       :top 48})
-                                '[[?symbol ?attribute ?value ?score]]]
-                               '[?symbol :symbol/id ?id]
-                               ':order-by '[?score :desc ?id :asc]
-                               ':limit 48]
-                              [rescue-q])))))
+                #(graph-read/prepared-q
+                  db
+                  '[:find ?id ?score
+                    :in $ ?query
+                    :where
+                    [(fulltext $ ?query
+                               {:domains ["symbols"]
+                                :display :refs+scores
+                                :top 48})
+                     [[?symbol ?attribute ?value ?score]]]
+                    [?symbol :symbol/id ?id]
+                    :order-by [?score :desc ?id :asc]
+                    :limit 48]
+                  rescue-q)))))
          fulltext-scores
          (as-> (reduce (fn [scores [id score]]
                          (update scores id (fnil max Double/NEGATIVE_INFINITY)
@@ -201,7 +235,7 @@
          candidate-recs (keep #(get candidates %) candidate-ids)
          scored-prelim
          (mapv (fn [symbol]
-                 (let [ft (lexical/symbol-field-tokens symbol)
+                 (let [ft (graph-read/symbol-field-tokens-cached db symbol)
                        bm25f (lexical/bm25f-score terms corpus-stats idf-weights ft)]
                    {:symbol symbol :ft ft :bm25f bm25f}))
                candidate-recs)

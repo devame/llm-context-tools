@@ -49,6 +49,21 @@
                     {})]
     (merge from-base from-ov)))
 
+(defn- merged-symbol-summaries-by-ids [base-db overlay ids]
+  (let [ids (vec (distinct ids))
+        from-ov (into {}
+                      (keep (fn [id]
+                              (when-let [s (get (:symbols-by-id overlay) id)]
+                                [id (select-keys s [:id :name :qualified-name :file :file-id :kind :platform])])))
+                      ids)
+        remaining (remove #(contains? from-ov %) ids)
+        from-base (if (seq remaining)
+                    (into {}
+                          (remove (fn [[_ rec]] (tombstoned-symbol? overlay rec)))
+                          (graph-read/symbol-summaries-by-ids base-db remaining))
+                    {})]
+    (merge from-base from-ov)))
+
 (defn- merged-file-symbols [base-db overlay file-path]
   (if-let [ov-file (get (:files-by-path overlay) file-path)]
     (let [fid (:file/id ov-file)]
@@ -112,55 +127,18 @@
 (defn- merged-adjacent-exact
   [base-db overlay frontier-ids {:keys [directions edge-kinds limit]
                                  :or {directions #{:outgoing :incoming}
-                                      limit 200}}]
+                                      limit 200}
+                                 :as opts}]
   (if-not (and (seq frontier-ids) (pos? limit))
     []
     (let [kinds (set edge-kinds)
           tombstone-syms (:tombstone-symbol-ids overlay)
           removed-syms (:removed-symbol-ids overlay)
-          base-rows
-          (mapcat
-           (fn [fid]
-             (when-let [node (or (d/entity base-db [:symbol/id fid])
-                                 (d/entity base-db [:topic/id fid]))]
-               (concat
-                (when (and (directions :outgoing)
-                           (not (contains? tombstone-syms fid)))
-                  (keep (fn [e]
-                          (let [to-entity (:edge/to e)
-                                to-id (or (:symbol/id to-entity) (:topic/id to-entity))]
-                            (when (and (= :resolution/exact (:edge/resolution e))
-                                       (contains? kinds (:edge/kind e))
-                                       (not (contains? removed-syms to-id)))
-                              {:edge-id (:edge/id e)
-                               :kind (:edge/kind e)
-                               :from fid
-                               :to to-id
-                               :direction :outgoing
-                               :from-type (if (:topic/id node) :topic :symbol)
-                               :to-type (if (:topic/id to-entity) :topic :symbol)
-                               :evidence (:edge/evidence e)
-                               :line (or (:source/start-line e) 1)})))
-                        (:edge/_from node)))
-                (when (and (directions :incoming)
-                           (not (contains? removed-syms fid)))
-                  (keep (fn [e]
-                          (let [from-entity (:edge/from e)
-                                from-id (:symbol/id from-entity)]
-                            (when (and (= :resolution/exact (:edge/resolution e))
-                                       (contains? kinds (:edge/kind e))
-                                       (not (contains? tombstone-syms from-id)))
-                              {:edge-id (:edge/id e)
-                               :kind (:edge/kind e)
-                               :from from-id
-                               :to fid
-                               :direction :incoming
-                               :from-type :symbol
-                               :to-type (if (:topic/id node) :topic :symbol)
-                               :evidence (:edge/evidence e)
-                               :line (or (:source/start-line e) 1)})))
-                        (:edge/_to node))))))
-           frontier-ids)
+          base-limit (max 2000 (* 4 (long limit)))
+          base-rows (->> (graph-read/adjacent-exact base-db frontier-ids (assoc opts :limit base-limit))
+                         (remove (fn [{:keys [from to]}]
+                                   (or (contains? tombstone-syms from)
+                                       (contains? removed-syms to)))))
           ov-rows
           (mapcat
            (fn [fid]
@@ -277,18 +255,20 @@
     {}
     (let [ids (vec (distinct symbol-ids))
           tombstone-syms (or (:tombstone-symbol-ids overlay) #{})
-          base-rows (d/q '[:find ?to-id ?from-id ?from-path
-                           :in $ [?to-id ...]
-                           :where
-                           [?to :symbol/id ?to-id]
-                           [?edge :edge/to ?to]
-                           [?edge :edge/kind ?k]
-                           [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
-                           [?edge :edge/from ?from]
-                           [?from :symbol/id ?from-id]
-                           [?from :symbol/file ?ff]
-                           [?ff :file/path ?from-path]]
-                         base-db ids)
+          base-rows (graph-read/prepared-q
+                     base-db
+                     '[:find ?to-id ?from-id ?from-path
+                       :in $ [?to-id ...]
+                       :where
+                       [?to :symbol/id ?to-id]
+                       [?edge :edge/to ?to]
+                       [?edge :edge/kind ?k]
+                       [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
+                       [?edge :edge/from ?from]
+                       [?from :symbol/id ?from-id]
+                       [?from :symbol/file ?ff]
+                       [?ff :file/path ?from-path]]
+                     ids)
           by-target (reduce (fn [m [to-id from-id from-path]]
                               (if (and (not (contains? tombstone-syms from-id))
                                        (= :production (source-role/classify from-path)))
@@ -307,13 +287,15 @@
                                   vec)
           base-caller-paths (if (seq missing-ov-callers)
                               (into {}
-                                    (d/q '[:find ?id ?path
-                                           :in $ [?id ...]
-                                           :where
-                                           [?s :symbol/id ?id]
-                                           [?s :symbol/file ?f]
-                                           [?f :file/path ?path]]
-                                         base-db missing-ov-callers))
+                                    (graph-read/prepared-q
+                                     base-db
+                                     '[:find ?id ?path
+                                       :in $ [?id ...]
+                                       :where
+                                       [?s :symbol/id ?id]
+                                       [?s :symbol/file ?f]
+                                       [?f :file/path ?path]]
+                                     missing-ov-callers))
                               {})
           by-target (reduce (fn [acc to-id]
                               (reduce (fn [m edge]
@@ -490,6 +472,9 @@
 
   (-symbols-by-ids [_ ids]
     (merged-symbols-by-ids base-db overlay ids))
+
+  (-symbol-summaries-by-ids [_ ids]
+    (merged-symbol-summaries-by-ids base-db overlay ids))
 
   (-file-symbols [_ file-path]
     (merged-file-symbols base-db overlay file-path))
