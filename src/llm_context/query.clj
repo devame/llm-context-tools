@@ -765,9 +765,12 @@
          minimum-margin (get-in config [:context :query-router :minimum-margin])
          confident-advisory (intent/confident-advisory-shape
                              intent-advisory minimum-margin)
+         router-margin (if intent-rerank?
+                         minimum-margin
+                         (max 0.05 (double (or minimum-margin 0.02))))
          router-strategy (when (or (= :auto (:requested-seed-mode plan))
                                    (and (= :hybrid mode) (prose-search-query? term)))
-                           confident-advisory)
+                           (intent/confident-advisory-shape intent-advisory router-margin))
          response
          (case mode
            :fts-only (hybrid/fts-explain lexical-results)

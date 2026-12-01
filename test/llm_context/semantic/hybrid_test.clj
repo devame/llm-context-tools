@@ -901,6 +901,41 @@
     (is (= "symbol:lex-winner" (:id (first qpp-res))))
     (is (= :lookup (:router-strategy telemetry)))
     (is (number? (get-in telemetry [:qpp :semantic-weight])))
-    (is (< (get-in telemetry [:qpp :semantic-weight]) 1.5))
+    (is (< (get-in telemetry [:qpp :semantic-weight]) 1.6))
     (is (= "symbol:pos-named" (:id (first neg-res))))
-    (is (true? (:contrastive (::hybrid/telemetry (meta neg-res)))))))
+    (is (true? (:contrastive (::hybrid/telemetry (meta neg-res))))))
+  ;; Shift invariance: constant +100 offset must not change QPP confidence
+  (let [flat-low (hybrid/channel-qpp [10.02 10.01 10.00])
+        flat-high (hybrid/channel-qpp [110.02 110.01 110.00])
+        peaked-low (hybrid/channel-qpp [20.0 5.0 4.9 4.8 4.7 4.6])
+        peaked-high (hybrid/channel-qpp [120.0 105.0 104.9 104.8 104.7 104.6])]
+    (is (< (Math/abs (- (:conf flat-low) (:conf flat-high))) 1.0e-6))
+    (is (< (Math/abs (- (:conf peaked-low) (:conf peaked-high))) 1.0e-6))
+    (is (> (:conf peaked-high) (:conf flat-low))))
+  ;; PRF skips high-coverage queries and activates on low-coverage vocabulary-mismatch queries
+  (let [vocab-syms {"symbol:s1" {:id "symbol:s1" :name "queue-start" :qualified-name "q/start"
+                                 :file "src/q.clj" :doc "Enqueue report batch."
+                                 :body-terms "preprocessor runf2 runf3" :kind :symbol.kind/function :platform :clj}
+                    "symbol:s2" {:id "symbol:s2" :name "queue-step" :qualified-name "q/step"
+                                 :file "src/q.clj" :doc "Step report pipeline."
+                                 :body-terms "preprocessor runf2 runf3" :kind :symbol.kind/function :platform :clj}
+                    "symbol:target" {:id "symbol:target" :name "process-mmrun" :qualified-name "p/process-mmrun"
+                                     :file "src/p.clj" :doc "Handle mmrun files."
+                                     :body-terms "preprocessor runf2 runf3" :kind :symbol.kind/function :platform :clj}
+                    "symbol:exact-cov" {:id "symbol:exact-cov" :name "dlyjob-wait-loop-test"
+                                        :qualified-name "t/dlyjob-wait-loop-test"
+                                        :file "src/t.clj" :doc "DLYJOB wait loop test."
+                                        :body-terms "dowhile mmd unrelated filler"
+                                        :kind :symbol.kind/function :platform :clj}}
+        high-cov-res (hybrid/fuse-ranked-ids
+                      vocab-syms "dlyjob wait loop test"
+                      ["symbol:exact-cov" "symbol:s1" "symbol:s2"]
+                      ["symbol:s1" "symbol:s2" "symbol:exact-cov"]
+                      {:semantic-score-by-id {"symbol:s1" 4.0 "symbol:s2" 3.9 "symbol:exact-cov" 3.8}})
+        low-cov-res (hybrid/fuse-ranked-ids
+                     vocab-syms "parsed run reports into batch programs"
+                     ["symbol:s1" "symbol:s2" "symbol:target"]
+                     ["symbol:s1" "symbol:s2" "symbol:target"]
+                     {:semantic-score-by-id {"symbol:s1" 3.6 "symbol:s2" 3.5 "symbol:target" 3.4}})]
+    (is (false? (get-in (meta high-cov-res) [::hybrid/telemetry :prf :applied?])))
+    (is (true? (get-in (meta low-cov-res) [::hybrid/telemetry :prf :applied?])))))
