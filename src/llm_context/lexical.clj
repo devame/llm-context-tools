@@ -99,11 +99,50 @@
   "Lower-case alphanumeric words. Identifier separators such as -, _, /, .
   and camelCase boundaries split words."
   [text]
-  (->> (str/split (-> (or text "")
-                      (str/replace #"([a-z0-9])([A-Z])" "$1 $2")
-                      str/lower-case)
-                  #"[^\p{L}\p{N}]+")
-       (remove str/blank?)))
+  (if (nil? text)
+    []
+    (let [^String s (if (string? text) text (str text))
+          n (.length s)]
+      (if (zero? n)
+        []
+        (let [sb (StringBuilder. 32)
+              out (transient [])]
+          (loop [i 0
+                 prev-ld? false]
+            (if (>= i n)
+              (do
+                (when (pos? (.length sb))
+                  (conj! out (.toString sb)))
+                (persistent! out))
+              (let [ch (.charAt s i)
+                    code (int ch)]
+                (cond
+                  ;; Fast ASCII alphanumeric + camelCase split
+                  (or (<= 97 code 122) ; a-z
+                      (<= 48 code 57)) ; 0-9
+                  (do
+                    (.append sb ch)
+                    (recur (inc i) true))
+
+                  (<= 65 code 90) ; A-Z
+                  (do
+                    (when (and prev-ld? (pos? (.length sb)))
+                      (conj! out (.toString sb))
+                      (.setLength sb 0))
+                    (.append sb (char (+ code 32)))
+                    (recur (inc i) false))
+
+                  (Character/isLetterOrDigit ch)
+                  (do
+                    (.append sb (Character/toLowerCase ch))
+                    (recur (inc i) false))
+
+                  :else
+                  (do
+                    (when (pos? (.length sb))
+                      (conj! out (.toString sb))
+                      (.setLength sb 0))
+                    (recur (inc i) false)))))))))))
 
 (defn normalize-identifier
   "Normalize an identifier or query token for underscore/hyphen-insensitive
@@ -526,21 +565,31 @@
   "Additive score bonus for adjacent query-term pairs matching in order within
   a 2-token window inside identifier, path, doc, or body fields."
   [terms idf-weights field-tokens]
-  (if (< (count terms) 2)
-    0.0
-    (let [raw-bonus
-          (reduce (fn [acc [a b]]
-                    (if (some #(ordered-pair-present? (get field-tokens %) a b)
-                              bigram-fields)
-                      (+ acc (* constants/bigram-weight
-                                (* 0.5 (+ (double (get idf-weights a 1.0))
-                                          (double (get idf-weights b 1.0))))))
-                      acc))
-                  0.0
-                  (partition 2 1 terms))
-          cap (* constants/bigram-cap-fraction
-                 (reduce + 0.0 (map #(double (get idf-weights % 1.0)) terms)))]
-      (min cap raw-bonus))))
+  (let [n (count terms)]
+    (if (< n 2)
+      0.0
+      (let [idf-sum (loop [i 0 sum 0.0]
+                      (if (< i n)
+                        (recur (inc i) (+ sum (double (get idf-weights (nth terms i) 1.0))))
+                        sum))
+            cap (* constants/bigram-cap-fraction idf-sum)
+            raw-bonus
+            (loop [i 0
+                   acc 0.0]
+              (if (>= (inc i) n)
+                acc
+                (let [a (nth terms i)
+                      b (nth terms (inc i))
+                      hit? (boolean
+                            (some #(ordered-pair-present? (get field-tokens %) a b)
+                                  bigram-fields))]
+                  (recur (inc i)
+                         (if hit?
+                           (+ acc (* constants/bigram-weight
+                                     (* 0.5 (+ (double (get idf-weights a 1.0))
+                                               (double (get idf-weights b 1.0))))))
+                           acc)))))]
+        (min cap raw-bonus)))))
 
 (defn bm25f-score
   "Robertson-Zaragoza BM25F score with per-field weights and length
@@ -551,33 +600,38 @@
     (let [avgdl (:avgdl corpus-stats)
           {:keys [fields]} (field-stats field-tokens)
           active-fields
-          (keep (fn [[fk weight b]]
-                  (when-let [fstat (get fields fk)]
-                    (let [len (double (:len fstat))
-                          avg (double (max 1.0 (double (get avgdl fk 1.0))))
-                          norm (+ (- 1.0 (double b)) (* (double b) (/ len avg)))]
-                      {:weight (double weight)
-                       :norm norm
-                       :freqs (:freqs fstat)
-                       :toks (:tokens fstat)})))
-                bm25f-field-specs)]
-      (if-not (seq active-fields)
+          (persistent!
+           (reduce (fn [acc [fk weight b]]
+                     (if-let [fstat (get fields fk)]
+                       (let [len (double (:len fstat))
+                             avg (double (max 1.0 (double (get avgdl fk 1.0))))
+                             norm (+ (- 1.0 (double b)) (* (double b) (/ len avg)))]
+                         (conj! acc [weight norm (:freqs fstat) (:tokens fstat)]))
+                       acc))
+                   (transient [])
+                   bm25f-field-specs))
+          nf (count active-fields)]
+      (if (zero? nf)
         0.0
         (let [term-sum
               (reduce (fn [acc t]
                         (let [long-t? (>= (count t) 5)
                               pseudo-tf
-                              (reduce (fn [ptf {:keys [weight norm freqs toks]}]
-                                        (let [exact-tf (long (get freqs t 0))
-                                              tf (cond
-                                                   (pos? exact-tf) (double exact-tf)
-                                                   (and long-t? (some #(str/starts-with? % t) toks)) constants/prefix-bm25f-tf
-                                                   :else 0.0)]
-                                          (if (pos? tf)
-                                            (+ ptf (/ (* weight tf) norm))
-                                            ptf)))
-                                      0.0
-                                      active-fields)]
+                              (loop [i 0
+                                     ptf 0.0]
+                                (if (>= i nf)
+                                  ptf
+                                  (let [[weight norm freqs toks] (nth active-fields i)
+                                        exact-tf (long (get freqs t 0))
+                                        tf (cond
+                                             (pos? exact-tf) (double exact-tf)
+                                             (and long-t? (some #(str/starts-with? % t) toks))
+                                             constants/prefix-bm25f-tf
+                                             :else 0.0)]
+                                    (recur (inc i)
+                                           (if (pos? tf)
+                                             (+ ptf (/ (* (double weight) tf) (double norm)))
+                                             ptf)))))]
                           (if (pos? pseudo-tf)
                             (let [idf (double (get idf-weights t 1.0))
                                   sat (/ (* pseudo-tf (+ bm25f-k1 1.0))
@@ -692,6 +746,25 @@
              (boolean (re-find conversion-intent-pattern q)))
         (+ constants/shape-bonus-conversion)))))
 
+(def ^:private coverage-text-fields
+  [:name :qname :sig :doc :lits :body])
+
+(defn coverage-from-field-tokens
+  "Fraction of query `terms` that occur as a word prefix inside cached symbol `field-tokens`."
+  [terms field-tokens]
+  (if (or (empty? terms) (empty? field-tokens))
+    0.0
+    (let [matched
+          (reduce (fn [cnt t]
+                    (let [hit? (some (fn [fk]
+                                       (some #(or (= % t) (str/starts-with? % t))
+                                             (get field-tokens fk)))
+                                     coverage-text-fields)]
+                      (if hit? (inc cnt) cnt)))
+                  0
+                  terms)]
+      (double (/ matched (count terms))))))
+
 (defn coverage
   "Fraction of `terms` (from `query-terms`) that occur as a word prefix in the
   given texts. 0.0 when there are no terms."
@@ -714,17 +787,28 @@
   "Merge complementary :literals, :doc, and :signature across sibling
   platform records of a collapsed .cljc symbol without adding empty keys."
   [primary siblings]
-  (let [merged-lits (->> (keep :literals siblings)
-                         (mapcat #(str/split (str/trim %) #"\s+"))
-                         (remove str/blank?)
-                         distinct
-                         vec)
-        merged-doc (or (:doc primary) (some :doc siblings))
-        merged-sig (or (:signature primary) (some :signature siblings))]
-    (cond-> primary
-      (seq merged-lits) (assoc :literals (str/join " " merged-lits))
-      (and merged-doc (nil? (:doc primary))) (assoc :doc merged-doc)
-      (and merged-sig (nil? (:signature primary))) (assoc :signature merged-sig))))
+  (let [n (count siblings)]
+    (if (= 1 n)
+      primary
+      (let [seen (java.util.HashSet.)
+            lit-parts (transient [])
+            doc (volatile! (:doc primary))
+            sig (volatile! (:signature primary))]
+        (doseq [s siblings]
+          (when-let [lits (:literals s)]
+            (when-not (str/blank? lits)
+              (doseq [tok (str/split (str/trim lits) #"\s+")]
+                (when (and (not (str/blank? tok)) (.add seen tok))
+                  (conj! lit-parts tok)))))
+          (when (nil? @doc)
+            (when-let [d (:doc s)] (vreset! doc d)))
+          (when (nil? @sig)
+            (when-let [sg (:signature s)] (vreset! sig sg))))
+        (let [lits (persistent! lit-parts)]
+          (cond-> primary
+            (seq lits) (assoc :literals (str/join " " lits))
+            (and @doc (nil? (:doc primary))) (assoc :doc @doc)
+            (and @sig (nil? (:signature primary))) (assoc :signature @sig)))))))
 
 (defn collapse-platforms
   "Merge results sharing [qualified-name file] (.cljc multi-platform symbols)

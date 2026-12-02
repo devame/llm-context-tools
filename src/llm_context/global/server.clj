@@ -789,5 +789,6 @@
                     (catch IllegalStateException _)))
              (lifecycle/delete-owned! runtime-dir instance-id)
              (try (.close listener) (catch Throwable _))
+             (git/close-workspace-watchers!)
              (semantic-pool/stop! pool)
              (repo/shutdown-registry! registry))))))))

@@ -80,31 +80,47 @@
                              (force (:overlay-lexical-stats overlay))
                              (lexical/build-corpus-stats (map :rec entries)))
          matcher (lexical/prepare-query-matcher term)
+         ^java.util.TreeMap stem-index (some-> (:lexical-stem-index overlay) force)
+         entries-vec (vec entries)
+         ^java.util.BitSet stem-hits
+         (when (and stem-index (seq tokens))
+           (let [bs (java.util.BitSet. (count entries-vec))]
+             (doseq [t tokens]
+               (when (seq t)
+                 (doseq [bucket (.values (.subMap stem-index t true (str t "\uffff") true))]
+                   (let [^java.util.List xs bucket
+                         m (.size xs)]
+                     (dotimes [i m]
+                       (.set bs (int (.get xs i))))))))
+             bs))
          matched
-         (->> entries
-              (keep (fn [{:keys [rec norm-name norm-qname norm-search-text search-stems field-tokens]}]
-                      (let [exact? (or (= term (:id rec))
-                                       (= term (:name rec))
-                                       (= term (:qualified-name rec))
-                                       (lexical/exact-identifier-match?* matcher rec))
-                            lit-count (lexical/exact-literal-match-count* matcher rec)
-                            lit? (pos? lit-count)
-                            sub? (and (seq norm-needle)
-                                      (or (str/includes? norm-name norm-needle)
-                                          (str/includes? norm-qname norm-needle)))
-                            text-sub? (and (seq norm-needle)
-                                           (str/includes? norm-search-text norm-needle))
-                            token-hit? (or text-sub?
-                                           (boolean
-                                            (some (fn [t]
-                                                    (or (contains? search-stems t)
-                                                        (some #(str/starts-with? % t) search-stems)))
-                                                  tokens)))]
-                        (when (or exact? lit? token-hit? sub?)
-                          (assoc rec
-                                 ::field-tokens (or field-tokens (lexical/symbol-field-tokens rec))
-                                 ::text-sub? text-sub?
-                                 ::sub? sub?)))))
+         (->> entries-vec
+              (keep-indexed
+               (fn [idx {:keys [rec norm-name norm-qname norm-search-text search-stems field-tokens]}]
+                 (let [exact? (or (= term (:id rec))
+                                  (= term (:name rec))
+                                  (= term (:qualified-name rec))
+                                  (lexical/exact-identifier-match?* matcher rec))
+                       lit-count (lexical/exact-literal-match-count* matcher rec)
+                       lit? (pos? lit-count)
+                       sub? (and (seq norm-needle)
+                                 (or (str/includes? norm-name norm-needle)
+                                     (str/includes? norm-qname norm-needle)))
+                       text-sub? (and (seq norm-needle)
+                                      (str/includes? norm-search-text norm-needle))
+                       token-hit? (or text-sub?
+                                      (if stem-hits
+                                        (.get stem-hits idx)
+                                        (boolean
+                                         (some (fn [t]
+                                                 (or (contains? search-stems t)
+                                                     (some #(str/starts-with? % t) search-stems)))
+                                               tokens))))]
+                   (when (or exact? lit? token-hit? sub?)
+                     (assoc rec
+                            ::field-tokens (or field-tokens (lexical/symbol-field-tokens rec))
+                            ::text-sub? text-sub?
+                            ::sub? sub?)))))
               vec)]
      (pipeline/rank-lexical-candidates
       term matched
@@ -143,20 +159,21 @@
 
 (defn- merged-field-tokens-fn [base-db overlay]
   (let [ov-by-id (:lexical-entries-by-id overlay)
-        ov-entries (:lexical-entries overlay)]
+        ov-entries (:lexical-entries overlay)
+        base-ft-fn (graph-read/field-tokens-lookup base-db)]
     (fn [h]
       (let [id (:id h)]
         (if ov-by-id
           (or (get (force ov-by-id) id)
               (if (contains? (:symbols-by-id overlay) id)
                 (lexical/symbol-field-tokens h)
-                (graph-read/symbol-field-tokens-cached base-db h)))
+                (base-ft-fn h)))
           (or (when ov-entries
                 (some (fn [e] (when (= id (:id (:rec e))) (:field-tokens e)))
                       (force ov-entries)))
               (if (contains? (:symbols-by-id overlay) id)
                 (lexical/symbol-field-tokens h)
-                (graph-read/symbol-field-tokens-cached base-db h))))))))
+                (base-ft-fn h))))))))
 
 (defn symbols
   ([base-graph overlay term] (symbols base-graph overlay term 128))
@@ -517,9 +534,16 @@
   "Query the base NextPlaid index and execute one bounded over-fetch when
   overlay staleness rejects many candidates and starves target-k."
   [base-graph overlay semantic-client config term
-   {:keys [mode semantic-timeout-ms candidate-count]}]
+   {:keys [mode semantic-timeout-ms candidate-count delta]}]
   (let [lateon (get-in config [:semantic :lateon-code])
         target-k (long (or candidate-count (:candidate-count lateon) 100))
+        tombstone-file-count (count (:tombstone-file-ids overlay))
+        initial-k (if (and overlay
+                           (not= :fts-only (retrieval-mode/normalize mode))
+                           (>= tombstone-file-count 8)
+                           (<= target-k 100))
+                    (min 200 (+ target-k (min 60 (* 4 tombstone-file-count))))
+                    target-k)
         effective-timeout (long (or semantic-timeout-ms
                                     (:query-timeout-ms lateon)
                                     1500))
@@ -528,14 +552,14 @@
                        semantic-client config term
                        {:mode mode
                         :semantic-timeout-ms effective-timeout
-                        :candidate-count target-k})]
+                        :candidate-count initial-k})]
     (if (or (nil? overlay)
             (= :fts-only (retrieval-mode/normalize mode))
             (not= :ok (:status first-attempt))
             (empty? (:candidates first-attempt)))
       first-attempt
       (let [raw (:candidates first-attempt)
-            delta (overlay-semantic/semantic-delta base-graph overlay config)
+            delta (or delta (overlay-semantic/semantic-delta base-graph overlay config))
             tombstone-file-ids (:tombstone-file-ids overlay)
             reusable (:reusable-base-hashes delta)
             stale (:stale-base-symbol-ids delta)

@@ -18,7 +18,7 @@
            [java.util.stream IntStream]))
 
 (def embeddings-version 2)
-(def ^:private delta-encode-batch-size 8)
+(def ^:private delta-encode-batch-size 32)
 (def ^:private sync-delta-chunk-threshold 30)
 (def ^:private sync-wait-cap-ms 400)
 (def ^:private async-batch-timeout-ms 15000)
@@ -289,6 +289,49 @@
    (:document-hash chunk)
    (:chunk-index chunk)])
 
+(defn- compute-semantic-delta [base-graph overlay lateon rev ver base-wm-key]
+  (let [docs (build-overlay-documents base-graph overlay {:semantic {:lateon-code lateon}})
+        tombstones (:tombstone-symbol-ids overlay)
+        base-indexed (if (and base-graph (seq tombstones))
+                       (into {}
+                             (keep (fn [[sid dhash mrev dver]]
+                                     (when (and (= mrev rev)
+                                                (= (long (or dver -1)) ver))
+                                       [sid dhash])))
+                             (d/q '[:find ?sid ?dhash ?mrev ?dver
+                                    :in $ ?provider [?sid ...]
+                                    :where
+                                    [?idx :semantic.indexed/provider ?provider]
+                                    [?idx :semantic.indexed/symbol-id ?sid]
+                                    [?idx :semantic.indexed/document-hash ?dhash]
+                                    [?idx :semantic.indexed/model-revision ?mrev]
+                                    [?idx :semantic.indexed/document-version ?dver]]
+                                  (store/database base-graph)
+                                  reconcile/provider
+                                  (vec tombstones)))
+                       {})
+        reusable (into {}
+                       (keep (fn [{:keys [symbol-id document-hash]}]
+                               (when (= document-hash (get base-indexed symbol-id))
+                                 [symbol-id document-hash])))
+                       docs)
+        delta-docs (filterv #(not (contains? reusable (:symbol-id %))) docs)
+        delta-chunks (vec (mapcat :chunks delta-docs))
+        stale-syms (into #{}
+                         (remove #(contains? reusable %))
+                         (or tombstones #{}))]
+    {:model-revision rev
+     :document-version ver
+     :base-watermark-key base-wm-key
+     :reusable-base-hashes reusable
+     :stale-base-symbol-ids stale-syms
+     :delta-docs delta-docs
+     :delta-chunks delta-chunks
+     :total-overlay-docs (count docs)
+     :reused-count (count reusable)
+     :delta-doc-count (count delta-docs)
+     :delta-chunk-count (count delta-chunks)}))
+
 (defn semantic-delta
   "Partition overlay indexable symbols into reusable base symbols (identical
   document-hash in base DB), changed/new delta symbols requiring LateOn encoding,
@@ -302,56 +345,23 @@
                         [(:semantic.watermark/graph-revision wm)
                          (:semantic.watermark/index-generation wm)]))
         cache-atom (:semantic-delta-cache overlay)
+        cache-hit? (fn [c]
+                     (and c
+                          (= rev (:model-revision c))
+                          (= ver (:document-version c))
+                          (= base-wm-key (:base-watermark-key c))))
         cached (when cache-atom @cache-atom)]
-    (if (and cached
-             (= rev (:model-revision cached))
-             (= ver (:document-version cached))
-             (= base-wm-key (:base-watermark-key cached)))
+    (if (cache-hit? cached)
       cached
-      (let [docs (build-overlay-documents base-graph overlay settings)
-            tombstones (:tombstone-symbol-ids overlay)
-            base-indexed (if (and base-graph (seq tombstones))
-                           (into {}
-                                 (keep (fn [[sid dhash mrev dver]]
-                                         (when (and (= mrev rev)
-                                                    (= (long (or dver -1)) ver))
-                                           [sid dhash])))
-                                 (d/q '[:find ?sid ?dhash ?mrev ?dver
-                                        :in $ ?provider [?sid ...]
-                                        :where
-                                        [?idx :semantic.indexed/provider ?provider]
-                                        [?idx :semantic.indexed/symbol-id ?sid]
-                                        [?idx :semantic.indexed/document-hash ?dhash]
-                                        [?idx :semantic.indexed/model-revision ?mrev]
-                                        [?idx :semantic.indexed/document-version ?dver]]
-                                      (store/database base-graph)
-                                      reconcile/provider
-                                      (vec tombstones)))
-                           {})
-            reusable (into {}
-                           (keep (fn [{:keys [symbol-id document-hash]}]
-                                   (when (= document-hash (get base-indexed symbol-id))
-                                     [symbol-id document-hash])))
-                           docs)
-            delta-docs (filterv #(not (contains? reusable (:symbol-id %))) docs)
-            delta-chunks (vec (mapcat :chunks delta-docs))
-            stale-syms (into #{}
-                             (remove #(contains? reusable %))
-                             (or tombstones #{}))
-            result {:model-revision rev
-                    :document-version ver
-                    :base-watermark-key base-wm-key
-                    :reusable-base-hashes reusable
-                    :stale-base-symbol-ids stale-syms
-                    :delta-docs delta-docs
-                    :delta-chunks delta-chunks
-                    :total-overlay-docs (count docs)
-                    :reused-count (count reusable)
-                    :delta-doc-count (count delta-docs)
-                    :delta-chunk-count (count delta-chunks)}]
-        (when cache-atom
-          (reset! cache-atom result))
-        result))))
+      (if cache-atom
+        (locking cache-atom
+          (let [recheck @cache-atom]
+            (if (cache-hit? recheck)
+              recheck
+              (let [result (compute-semantic-delta base-graph overlay lateon rev ver base-wm-key)]
+                (reset! cache-atom result)
+                result))))
+        (compute-semantic-delta base-graph overlay lateon rev ver base-wm-key)))))
 
 (defn- load-cached-embeddings [pool overlay lateon]
   (let [cache-atom (:embeddings-cache overlay)
@@ -489,8 +499,6 @@
                                 {:model-revision rev
                                  :document-version ver
                                  :chunks next-acc}))
-                      (when (zero? (mod next-encoded 4))
-                        (save-cached-embeddings! overlay lateon next-acc))
                       (recur (next rem) next-acc next-encoded true))
                     (when changed?
                       (save-cached-embeddings! overlay lateon acc))))))))))))
@@ -502,7 +510,8 @@
    (long (or (:document-version lateon) semantic-document/current-document-version))])
 
 (defn maybe-warm-async!
-  "Proactively schedule single-flight background encoding for missing overlay delta chunks."
+  "Proactively schedule single-flight background encoding for missing overlay delta chunks
+  without executing Datalog queries or disk cache reads on the calling request thread."
   [pool base-graph overlay settings]
   (when (and pool overlay (seq (:raw-symbols overlay)) (reconcile/enabled? settings))
     (let [lateon (get-in settings [:semantic :lateon-code])
@@ -510,20 +519,25 @@
                     (long (or (:document-version lateon) semantic-document/current-document-version))]
           warmed-atom (:semantic-warmed-key overlay)]
       (when-not (and warmed-atom (= @warmed-atom warm-key))
-        (let [delta (semantic-delta base-graph overlay settings)
-              delta-chunks (:delta-chunks delta)]
-          (if (empty? delta-chunks)
-            (when warmed-atom (reset! warmed-atom warm-key))
-            (let [{:keys [missing]} (resolve-delta-embeddings pool overlay lateon delta-chunks)]
-              (if (empty? missing)
-                (when warmed-atom (reset! warmed-atom warm-key))
-                (semantic-pool/submit-overlay-encode!
-                 pool
-                 (overlay-job-key overlay lateon)
-                 #(encode-batches-into-cache!
-                   pool overlay lateon delta-chunks
-                   {:batch-timeout-ms async-batch-timeout-ms
-                    :running-atom (:running pool)}))))))))))
+        (semantic-pool/submit-overlay-encode!
+         pool
+         (overlay-job-key overlay lateon)
+         (fn []
+           (let [delta (semantic-delta base-graph overlay settings)
+                 delta-chunks (:delta-chunks delta)]
+             (if (empty? delta-chunks)
+               (when warmed-atom (reset! warmed-atom warm-key))
+               (let [{:keys [missing]} (resolve-delta-embeddings pool overlay lateon delta-chunks)]
+                 (if (empty? missing)
+                   (when warmed-atom (reset! warmed-atom warm-key))
+                   (do
+                     (encode-batches-into-cache!
+                      pool overlay lateon delta-chunks
+                      {:batch-timeout-ms async-batch-timeout-ms
+                       :running-atom (:running pool)})
+                     (when (and warmed-atom
+                                (empty? (:missing (resolve-delta-embeddings pool overlay lateon delta-chunks))))
+                       (reset! warmed-atom warm-key)))))))))))))
 
 (defn- score-overlay-entries
   [q-emb entries]
@@ -549,7 +563,7 @@
   Returns {:candidates [...] :overlay-semantic-freshness ...}."
   ([pool overlay settings query opts]
    (search-overlay-semantic pool nil overlay settings query opts))
-  ([pool base-graph overlay settings query {:keys [top-k timeout-ms]}]
+  ([pool base-graph overlay settings query {:keys [top-k timeout-ms delta]}]
    (if-not (and overlay
                 (seq (:raw-symbols overlay))
                 (not (str/blank? query))
@@ -563,7 +577,7 @@
            effective-timeout (long (or timeout-ms (:query-timeout-ms lateon) 1500))
            started (System/currentTimeMillis)
            deadline (+ started effective-timeout)
-           delta (semantic-delta base-graph overlay settings)
+           delta (or delta (semantic-delta base-graph overlay settings))
            delta-chunks (:delta-chunks delta)
            total-chunks (count delta-chunks)]
        (if (zero? total-chunks)
@@ -587,14 +601,16 @@
                    :running-atom (:running pool)}))
                (do
                  (maybe-warm-async! pool base-graph overlay settings)
-                 (let [wait-ms (min sync-wait-cap-ms (max 0 (- effective-timeout 350)))
-                       wait-until (+ (System/currentTimeMillis) wait-ms)]
-                   (loop []
-                     (when (and (< (System/currentTimeMillis) wait-until)
-                                (semantic-pool/overlay-encode-inflight? pool job-key)
-                                (seq (:missing (resolve-delta-embeddings pool overlay lateon delta-chunks))))
-                       (Thread/sleep 25)
-                       (recur)))))))
+                 (let [wait-ms (min sync-wait-cap-ms (max 0 (- effective-timeout 350)))]
+                   (when (pos? wait-ms)
+                     (when (nil? (semantic-pool/await-overlay-encode! pool job-key wait-ms))
+                       (let [wait-until (+ (System/currentTimeMillis) wait-ms)]
+                         (loop []
+                           (when (and (< (System/currentTimeMillis) wait-until)
+                                      (semantic-pool/overlay-encode-inflight? pool job-key)
+                                      (seq (:missing (resolve-delta-embeddings pool overlay lateon delta-chunks))))
+                             (Thread/sleep 25)
+                             (recur))))))))))
            (let [{final-ready :ready final-missing :missing}
                  (if had-missing?
                    (resolve-delta-embeddings pool overlay lateon delta-chunks)

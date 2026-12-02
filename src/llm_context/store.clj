@@ -1,14 +1,17 @@
 (ns llm-context.store
-  (:require [clojure.string :as str]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
             [datalevin.core :as d]
             [datalevin.db]
             [datalevin.interface :as dl-iface]
             [datalevin.storage]
+            [llm-context.lexical :as lexical]
             [llm-context.model.schema :as schema])
   (:import [java.io Closeable]
            [java.nio.file AtomicMoveNotSupportedException Files LinkOption Path
             StandardCopyOption]
-           [java.util Collections WeakHashMap]))
+           [java.util.concurrent ConcurrentHashMap]
+           [java.util.function Function]))
 
 (defprotocol GraphStore
   (database [store] "Return an immutable database value for querying.")
@@ -54,8 +57,16 @@
 
 (def ^:private max-canonical-tx-history 64)
 
-(def ^:private canonical-versions
-  (Collections/synchronizedMap (WeakHashMap.)))
+(def ^:private ^ConcurrentHashMap canonical-versions
+  (ConcurrentHashMap.))
+
+(def ^:private ^ConcurrentHashMap close-hooks
+  (ConcurrentHashMap.))
+
+(defn register-close-hook!
+  "Register a callback `(f store-obj)` invoked when a DatalevinStore closes."
+  [k f]
+  (.put close-hooks k f))
 
 (defn- db-store-obj [target]
   (cond
@@ -81,11 +92,12 @@
   (let [db (d/db connection)]
     (when-let [store-obj (db-store-obj db)]
       (let [init-tx (long (or (:max-tx db) 0))]
-        (locking canonical-versions
-          (or (.get canonical-versions store-obj)
-              (let [tracker (atom {:txs [init-tx] :in-flight 0})]
-                (.put canonical-versions store-obj tracker)
-                tracker)))))))
+        (.computeIfAbsent
+         canonical-versions
+         store-obj
+         (reify Function
+           (apply [_ _]
+             (atom {:txs [init-tx] :in-flight 0}))))))))
 
 (defn- push-canonical-tx [txs tx]
   (let [tx (long tx)]
@@ -102,8 +114,7 @@
   [target]
   (when-let [db (current-db target)]
     (when-let [store-obj (db-store-obj db)]
-      (when-let [tracker (locking canonical-versions
-                           (.get canonical-versions store-obj))]
+      (when-let [tracker (.get canonical-versions store-obj)]
         (let [tx (long (or (:max-tx db) 0))]
           (swap! tracker update :txs push-canonical-tx tx))))))
 
@@ -115,8 +126,7 @@
   (let [db0 (current-db target)
         store-obj (db-store-obj db0)
         tracker (when store-obj
-                  (locking canonical-versions
-                    (.get canonical-versions store-obj)))]
+                  (.get canonical-versions store-obj))]
     (when tracker
       (swap! tracker update :in-flight (fnil inc 0)))
     (try
@@ -139,8 +149,7 @@
   (when (instance? datalevin.db.DB db)
     (let [store-obj (.-store ^datalevin.db.DB db)
           tracker (when store-obj
-                    (locking canonical-versions
-                      (.get canonical-versions store-obj)))]
+                    (.get canonical-versions store-obj))]
       (if-not tracker
         [(:max-tx db) (:max-eid db)]
         (let [{:keys [txs in-flight]} @tracker
@@ -633,16 +642,11 @@
         owned (set (concat from-edges references effects memberships
                            aggregates symbols))]
     {:owned owned
-     :inbound (remove #(contains? owned (first %)) inbound)}))
+     :inbound (remove #(contains? owned (first %)) inbound)
+     :symbols symbols}))
 
 (defn- file-eid [db file-id]
   (d/entid db [:file/id file-id]))
-
-(defn- retract-owned-tx
-  [db file-id]
-  (let [{:keys [owned inbound]} (file-retraction-plan db file-id)]
-    (into (mapv (fn [eid] [:db/retractEntity eid]) owned)
-          (map (fn [[edge _target]] [:db/retractEntity edge]) inbound))))
 
 (defn- dirty-marker-tx [db markers]
   (let [ids (vec (keep :semantic.dirty/id markers))
@@ -940,6 +944,120 @@
     (mapv (fn [eid] [:db/retractEntity eid])
           (distinct (concat removed-owned removed-inbound)))))
 
+(def ^:private corpus-stats-meta-key "corpus-stats")
+(def ^:private empty-corpus-stats (lexical/build-corpus-stats []))
+
+(defn- lexical-symbol-record [path s]
+  (cond-> {:id (:symbol/id s)
+           :name (:symbol/name s)
+           :qualified-name (:symbol/qualified-name s)
+           :file (or path "")}
+    (:symbol/signature s) (assoc :signature (:symbol/signature s))
+    (:symbol/doc s) (assoc :doc (:symbol/doc s))
+    (:symbol/literals s) (assoc :literals (:symbol/literals s))
+    (:symbol/body-terms s) (assoc :body-terms (:symbol/body-terms s))))
+
+(defn- entities->lexical-records [entities]
+  (let [file-paths (into {}
+                         (keep (fn [e]
+                                 (when (:file/id e)
+                                   [(:file/id e) (:file/path e)])))
+                         entities)]
+    (into []
+          (keep (fn [e]
+                  (when (:symbol/id e)
+                    (lexical-symbol-record (get file-paths (:symbol/file e)) e))))
+          entities)))
+
+(defn- raw-persisted-corpus-stats [db]
+  (when-let [eid (d/entid db [:llm-context/meta-key corpus-stats-meta-key])]
+    (when-let [datom (first (d/datoms db :eav eid :llm-context/corpus-stats))]
+      (:v datom))))
+
+(defn read-persisted-corpus-stats
+  "Return persisted corpus-wide lexical statistics from `db`, or nil."
+  [db]
+  (when-let [raw (raw-persisted-corpus-stats db)]
+    (edn/read-string raw)))
+
+(defn- attributes->lexical-record [path pairs]
+  (when (seq pairs)
+    (let [m (into {} pairs)]
+      (when (:symbol/id m)
+        (cond-> {:id (:symbol/id m)
+                 :name (:symbol/name m)
+                 :qualified-name (:symbol/qualified-name m)
+                 :file (or path "")}
+          (:symbol/signature m) (assoc :signature (:symbol/signature m))
+          (:symbol/doc m) (assoc :doc (:symbol/doc m))
+          (:symbol/literals m) (assoc :literals (:symbol/literals m))
+          (:symbol/body-terms m) (assoc :body-terms (:symbol/body-terms m)))))))
+
+(defn- eav-lexical-record [db path eid]
+  (let [datoms (d/datoms db :eav eid)
+        m (persistent!
+           (reduce (fn [acc d]
+                     (let [a (:a d)]
+                       (case a
+                         (:symbol/id :symbol/name :symbol/qualified-name
+                          :symbol/signature :symbol/doc :symbol/literals
+                          :symbol/body-terms)
+                         (assoc! acc a (:v d))
+                         acc)))
+                   (transient {})
+                   datoms))]
+    (when (:symbol/id m)
+      (lexical-symbol-record path m))))
+
+(defn- incremental-corpus-stats-tx
+  [db snapshot file entities]
+  (let [persisted (read-persisted-corpus-stats db)
+        empty-before? (and (nil? persisted)
+                           (zero? (long (d/count-datoms db nil :file/id nil))))]
+    (when (or persisted empty-before?)
+      (let [base-stats (or persisted empty-corpus-stats)
+            attrs-by-eid (:attributes snapshot)
+            old-file-eid (get (:existing-eids snapshot) [:file/id (:file/id file)])
+            old-path (or (some (fn [[a v]] (when (= :file/path a) v))
+                               (get attrs-by-eid old-file-eid))
+                         (:file/path file))
+            old-recs (into []
+                           (keep (fn [[eid ident]]
+                                   (when (= :symbol/id (first ident))
+                                     (attributes->lexical-record
+                                      old-path (get attrs-by-eid eid)))))
+                           (:identity-by-eid snapshot))
+            old-stats (if (seq old-recs)
+                        (lexical/build-corpus-stats old-recs)
+                        empty-corpus-stats)
+            new-recs (into []
+                           (keep (fn [e]
+                                   (when (:symbol/id e)
+                                     (lexical-symbol-record (:file/path file) e))))
+                           entities)
+            new-stats (if (seq new-recs)
+                        (lexical/build-corpus-stats new-recs)
+                        empty-corpus-stats)
+            merged (lexical/merge-corpus-stats base-stats old-stats new-stats)]
+        [{:llm-context/meta-key corpus-stats-meta-key
+          :llm-context/corpus-stats (pr-str merged)}]))))
+
+(defn- delete-corpus-stats-tx [db file-id plan]
+  (when-let [persisted (read-persisted-corpus-stats db)]
+    (let [f-eid (file-eid db file-id)
+          old-path (or (when f-eid
+                         (some-> (first (d/datoms db :eav f-eid :file/path)) :v))
+                       "")
+          old-recs (into []
+                         (keep #(eav-lexical-record db old-path %))
+                         (:symbols plan))
+          old-stats (if (seq old-recs)
+                      (lexical/build-corpus-stats old-recs)
+                      empty-corpus-stats)
+          merged (lexical/merge-corpus-stats persisted old-stats empty-corpus-stats)]
+      [{:llm-context/meta-key corpus-stats-meta-key
+        :llm-context/corpus-stats (pr-str merged)}])))
+
 (defn- file-replacement-tx
   [db file entities]
   (let [all-entities (vec (cons file entities))
@@ -951,8 +1069,9 @@
         (stale-attribute-tx all-entities (:existing-eids snapshot)
                             (:attributes snapshot))
         assertions (entities->tx db all-entities #{}
-                                 (:existing-eids snapshot))]
-    (vec (concat retractions stale-attributes assertions))))
+                                 (:existing-eids snapshot))
+        stats-tx (incremental-corpus-stats-tx db snapshot file entities)]
+    (vec (concat retractions stale-attributes assertions stats-tx))))
 
 (defrecord DatalevinStore [connection path]
   GraphStore
@@ -966,7 +1085,13 @@
     (when (seq entities)
       (with-canonical-write!
        connection
-       #(d/transact! connection (entities->tx (d/db connection) entities #{})))
+       #(let [db (d/db connection)
+              invalidate-stats? (some (fn [e] (or (:symbol/id e) (:file/id e))) entities)
+              cs-eid (when invalidate-stats?
+                       (d/entid db [:llm-context/meta-key corpus-stats-meta-key]))
+              tx (cond-> (entities->tx db entities #{})
+                   cs-eid (conj [:db/retractEntity cs-eid]))]
+          (d/transact! connection tx)))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-all! [this entities]
@@ -1025,6 +1150,10 @@
                              existing-identity-index)]
              (transact-stale-cleanup-batches! connection stale batch-size
                                               before-transaction on-progress))
+           (let [stats (lexical/build-corpus-stats (entities->lexical-records ordered))]
+             (d/transact! connection
+                          [{:llm-context/meta-key corpus-stats-meta-key
+                            :llm-context/corpus-stats (pr-str stats)}]))
            (finally
              (when nosync-lmdb
                (try
@@ -1082,20 +1211,28 @@
 
   (delete-file! [this file-id]
     (let [db (d/db connection)
-          owned (retract-owned-tx db file-id)
+          plan (file-retraction-plan db file-id)
+          owned (into (mapv (fn [eid] [:db/retractEntity eid]) (:owned plan))
+                      (map (fn [[edge _target]] [:db/retractEntity edge]) (:inbound plan)))
           file (file-eid db file-id)
+          stats-tx (delete-corpus-stats-tx db file-id plan)
           tx (cond-> owned
-               file (conj [:db/retractEntity file]))]
+               file (conj [:db/retractEntity file])
+               (and (seq stats-tx) (or file (seq owned))) (into stats-tx))]
       (when (seq tx)
         (with-canonical-write! connection #(d/transact! connection tx))
         (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
 
   (delete-file-and-mark! [this file-id dirty-markers]
     (let [db (d/db connection)
-          owned (retract-owned-tx db file-id)
+          plan (file-retraction-plan db file-id)
+          owned (into (mapv (fn [eid] [:db/retractEntity eid]) (:owned plan))
+                      (map (fn [[edge _target]] [:db/retractEntity edge]) (:inbound plan)))
           file (file-eid db file-id)
+          stats-tx (delete-corpus-stats-tx db file-id plan)
           graph-tx (cond-> owned
-                     file (conj [:db/retractEntity file]))
+                     file (conj [:db/retractEntity file])
+                     (and (seq stats-tx) (or file (seq owned))) (into stats-tx))
           marker-tx (dirty-marker-tx db dirty-markers)
           tx (vec (concat graph-tx marker-tx))]
       (when (seq tx)
@@ -1126,6 +1263,10 @@
 
   Closeable
   (close [_]
+    (when-let [store-obj (try (db-store-obj (d/db connection)) (catch Throwable _ nil))]
+      (.remove canonical-versions store-obj)
+      (doseq [f (.values close-hooks)]
+        (try (f store-obj) (catch Throwable _ nil))))
     (d/close connection)))
 
 (defn database-path ^Path

@@ -1,13 +1,15 @@
 (ns llm-context.context
   (:require [clojure.set :as set]
             [clojure.string :as str]
+            [datalevin.core :as d]
+            [datalevin.db]
             [llm-context.graph.read :as graph-read]
             [llm-context.intent :as intent]
             [llm-context.lexical :as lexical]
             [llm-context.model.schema :as schema]
             [llm-context.query :as query]
             [llm-context.store :as store])
-  (:import [java.util Comparator HashMap PriorityQueue]))
+  (:import [java.util Comparator HashMap HashSet PriorityQueue]))
 
 (def edge-costs
   {:edge.kind/calls 1.0
@@ -67,75 +69,149 @@
       (merge syms (graph-read/topics-by-ids db ids))
       syms)))
 
+(defn- eav-val [db eid attr]
+  (when-let [datom (first (d/datoms db :eav eid attr))]
+    (:v datom)))
+
+(defn- direct-node-step
+  [db ^HashMap id-by-eid ^HashMap eid-by-id edge-eid direction edge-kinds]
+  (when (= :resolution/exact (eav-val db edge-eid :edge/resolution))
+    (let [kind (eav-val db edge-eid :edge/kind)]
+      (when (contains? edge-kinds kind)
+        (let [from-eid (eav-val db edge-eid :edge/from)
+              to-eid (eav-val db edge-eid :edge/to)
+              resolve-id
+              (fn [eid]
+                (or (.get id-by-eid eid)
+                    (when eid
+                      (let [sid (eav-val db eid :symbol/id)
+                            tid (when-not sid (eav-val db eid :topic/id))
+                            pair (cond
+                                   sid [sid :symbol]
+                                   tid [tid :topic]
+                                   :else nil)]
+                        (when pair
+                          (.put id-by-eid eid pair)
+                          (.put eid-by-id (first pair) eid)
+                          pair)))))
+              [from-id _] (resolve-id from-eid)
+              [to-id to-type] (resolve-id to-eid)]
+          (when (and from-id to-id)
+            {:edge-id (eav-val db edge-eid :edge/id)
+             :kind kind
+             :from from-id
+             :to to-id
+             :direction direction
+             :from-type :symbol
+             :to-type to-type
+             :evidence (eav-val db edge-eid :edge/evidence)
+             :line (or (eav-val db edge-eid :source/start-line) 1)}))))))
+
+(defn- node-adjacent-steps
+  [db concrete? ^HashMap eid-by-id ^HashMap id-by-eid id directions edge-kinds limit]
+  (if-not concrete?
+    (graph-read/adjacent-exact db [id] {:directions directions
+                                        :edge-kinds edge-kinds
+                                        :limit limit})
+    (let [topic? (str/starts-with? (str id) "topic:")
+          eid (or (.get eid-by-id id)
+                  (when-let [resolved (d/entid db [(if topic? :topic/id :symbol/id) id])]
+                    (.put eid-by-id id resolved)
+                    (.put id-by-eid resolved [id (if topic? :topic :symbol)])
+                    resolved))]
+      (if-not eid
+        []
+        (let [rows (transient [])]
+          (when (and (directions :outgoing) (not topic?))
+            (doseq [datom (d/datoms db :vae :edge/from eid)]
+              (when-let [step (direct-node-step db id-by-eid eid-by-id
+                                                (:e datom) :outgoing edge-kinds)]
+                (conj! rows step))))
+          (when (directions :incoming)
+            (doseq [datom (d/datoms db :vae :edge/to eid)]
+              (when-let [step (direct-node-step db id-by-eid eid-by-id
+                                                (:e datom) :incoming edge-kinds)]
+                (conj! rows step))))
+          (->> (persistent! rows)
+               (sort-by (juxt :kind :from :to :edge-id :direction))
+               (take limit)
+               vec))))))
+
 (defn- traverse
   [db seeds {:keys [depth max-nodes directions edge-kinds query-terms candidate-scores]}]
   (let [intent-mode? (boolean (or (seq query-terms) (seq candidate-scores)))
+        concrete? (instance? datalevin.db.DB db)
+        ft-fn (when (seq query-terms)
+                (graph-read/field-tokens-lookup db))
         queue (PriorityQueue. 32 (queue-comparator))
         seed-catalog (graph-read/symbols-by-ids db seeds)
         focus (get seed-catalog (first seeds))
-        catalog (atom seed-catalog)
-        best (atom {})
-        discovered (atom (set seeds))
-        depth-truncated? (atom false)
-        cov-cache (HashMap.)]
+        ^HashMap catalog (HashMap. ^java.util.Map seed-catalog)
+        ^HashMap best (HashMap.)
+        ^HashSet discovered (HashSet. ^java.util.Collection seeds)
+        ^HashMap cov-cache (HashMap.)
+        ^HashMap eid-by-id (HashMap.)
+        ^HashMap id-by-eid (HashMap.)]
     (doseq [[seed-index seed] (map-indexed vector seeds)
             :let [symbol (get seed-catalog seed)]]
       (.add queue {:id seed :cost 0.0 :seed-index seed-index
                    :depth 0 :proximity 0
                    :qualified (:qualified-name symbol)
                    :path []}))
-    (loop [selected []]
+    (loop [selected []
+           depth-truncated? false]
       (if (or (.isEmpty queue) (>= (count selected) max-nodes))
-        {:order selected :catalog @catalog
-         :graph-truncated? (or @depth-truncated? (not (.isEmpty queue)))}
+        {:order selected
+         :catalog (into {} catalog)
+         :graph-truncated? (or depth-truncated? (not (.isEmpty queue)))}
         (let [entry (.poll queue)
               id (:id entry)]
-          (if (contains? @best id)
-            (recur selected)
+          (if (.containsKey best id)
+            (recur selected depth-truncated?)
             (do
-              (swap! best assoc id entry)
+              (.put best id entry)
               (let [selected (conj selected entry)]
                 (if (>= (:depth entry) depth)
-                  (do
-                    (when-not @depth-truncated?
-                      (when (some
-                             (fn [step]
-                               (not (contains? @discovered
-                                               (node-neighbor step id))))
-                             (graph-read/adjacent-exact
-                              db [id] {:directions directions
-                                       :edge-kinds edge-kinds :limit 20}))
-                        (reset! depth-truncated? true)))
-                    (recur selected))
-                  (let [steps
-                        (graph-read/adjacent-exact
-                         db [id] {:directions directions
-                                  :edge-kinds edge-kinds
-                                  :limit (if intent-mode?
-                                           (min 200 (* 3 (inc (- max-nodes
-                                                                 (count selected)))))
-                                           (inc (- max-nodes
-                                                   (count selected))))})
-                        steps (filter #(expandable-step? @catalog id %) steps)
+                  (let [next-trunc?
+                        (or depth-truncated?
+                            (boolean
+                             (some
+                              (fn [step]
+                                (not (.contains discovered (node-neighbor step id))))
+                              (node-adjacent-steps
+                               db concrete? eid-by-id id-by-eid
+                               id directions edge-kinds 20))))]
+                    (recur selected next-trunc?))
+                  (let [raw-steps
+                        (node-adjacent-steps
+                         db concrete? eid-by-id id-by-eid
+                         id directions edge-kinds
+                         (if intent-mode?
+                           (min 200 (* 3 (inc (- max-nodes (count selected)))))
+                           (inc (- max-nodes (count selected)))))
+                        steps (filterv #(expandable-step? catalog id %) raw-steps)
                         neighbor-ids
-                        (->> steps
-                             (map #(node-neighbor % id))
-                             (remove #(contains? @best %))
-                             distinct
-                             vec)
-                        cur-catalog @catalog
-                        uncached-ids (into [] (remove #(contains? cur-catalog %)) neighbor-ids)
+                        (persistent!
+                         (let [seen-n (HashSet.)
+                               acc (transient [])]
+                           (doseq [step steps]
+                             (let [nid (node-neighbor step id)]
+                               (when (and (not (.containsKey best nid))
+                                          (.add seen-n nid))
+                                 (conj! acc nid))))
+                           acc))
+                        uncached-ids (into [] (remove #(.containsKey catalog %)) neighbor-ids)
                         fetched (when (seq uncached-ids)
-                                  (node-records db uncached-ids))
-                        neighbors (merge (select-keys cur-catalog neighbor-ids) fetched)]
+                                  (node-records db uncached-ids))]
                     (when (seq fetched)
-                      (swap! catalog merge fetched))
-                    (swap! discovered into neighbor-ids)
+                      (.putAll catalog fetched))
+                    (doseq [nid neighbor-ids]
+                      (.add discovered nid))
                     (doseq [step steps
                             :let [neighbor-id (node-neighbor step id)
-                                  neighbor (get neighbors neighbor-id)]
+                                  neighbor (.get catalog neighbor-id)]
                             :when (and neighbor
-                                       (not (contains? @best neighbor-id)))]
+                                       (not (.containsKey best neighbor-id)))]
                       (let [base-cost (double (get edge-costs (:kind step) 2.0))
                             step-cost (if (and intent-mode? (not= :topic (:to-type step)))
                                         (let [lex-rel (if (seq query-terms)
@@ -144,14 +220,9 @@
                                                             (double cached)
                                                             (let [score
                                                                   (double
-                                                                   (lexical/coverage
+                                                                   (lexical/coverage-from-field-tokens
                                                                     query-terms
-                                                                    [(:name neighbor)
-                                                                     (:qualified-name neighbor)
-                                                                     (:signature neighbor)
-                                                                     (:doc neighbor)
-                                                                     (:literals neighbor)
-                                                                     (:body-terms neighbor)]))]
+                                                                    (ft-fn neighbor)))]
                                                               (.put cov-cache neighbor-id score)
                                                               score)))
                                                         0.0)
@@ -177,7 +248,7 @@
                                (or (:qualified-name neighbor) (:key neighbor)
                                    neighbor-id)
                                :path (conj (:path entry) path-step)})))
-                    (recur selected)))))))))))
+                    (recur selected depth-truncated?)))))))))))
 
 (def ^:private max-inline-container-members 12)
 (def ^:private max-inline-aggregate-members 12)
@@ -613,16 +684,20 @@
    (let [est (or estimator
                  (make-packet-estimator focus focus-resolution max-tokens
                                         traversal db compact-level metadata))
-         state-for-entries (:state-for-entries est)
+         init-state (:init-state est)
+         add-entry (:add-entry est)
          state-tokens (:state-tokens est)
-         est-k (loop [low 1 high (count order) best 0]
-                 (if (> low high)
+         n (count order)
+         est-k (loop [i 0
+                      st (init-state)
+                      best 0]
+                 (if (>= i n)
                    best
-                   (let [middle (quot (+ low high) 2)
-                         tok (state-tokens (state-for-entries (subvec order 0 middle)))]
+                   (let [next-st (add-entry st (nth order i))
+                         tok (long (state-tokens next-st))]
                      (if (<= tok max-tokens)
-                       (recur (inc middle) high middle)
-                       (recur low (dec middle) best)))))]
+                       (recur (inc i) next-st (inc i))
+                       best))))]
      (loop [k (if (pos? est-k) est-k 1)]
        (let [packet (packet-for-entries focus focus-resolution max-tokens
                                         traversal (subvec order 0 k) db compact-level metadata)
@@ -659,13 +734,12 @@
           union (+ (count a) (count b) (- inter))]
       (if (pos? union) (/ (double inter) (double union)) 0.0))))
 
-(defn- mmr-score [entry catalog file-counts accepted-stems stem-sets]
+(defn- mmr-score [entry catalog file-counts max-jac-by-id]
   (let [sym (get catalog (:id entry))
         rel (/ 1.0 (+ 1.0 (double (:cost entry 0.0))))
         same-file (long (get file-counts (:file sym) 0))
         file-pen (* 0.35 (min 1.0 (/ (double same-file) 3.0)))
-        estems (get stem-sets (:id entry) #{})
-        max-jac (reduce max 0.0 (map #(jaccard-similarity estems %) accepted-stems))
+        max-jac (double (get max-jac-by-id (:id entry) 0.0))
         redundancy (+ file-pen (* 0.25 max-jac))]
     (- (* 0.72 rel) (* 0.28 redundancy))))
 
@@ -711,12 +785,21 @@
                                (map (fn [e]
                                       [(:id e) (symbol-stem-set (get catalog (:id e)))]))
                                (concat accepted pool))
+               accepted-stems (mapv #(get stem-sets (:id %) #{}) accepted)
+               init-max-jac (into {}
+                                  (map (fn [e]
+                                         (let [id (:id e)
+                                               estems (get stem-sets id #{})]
+                                           [id (reduce max 0.0
+                                                       (map #(jaccard-similarity estems %)
+                                                            accepted-stems))])))
+                                  pool)
                init-st (state-for-entries accepted)]
            (loop [remaining pool
                   accepted accepted
                   selected-ids (set (map :id accepted))
                   file-counts (frequencies (keep #(some-> (get catalog (:id %)) :file) accepted))
-                  accepted-stems (mapv #(get stem-sets (:id %) #{}) accepted)
+                  max-jac-by-id init-max-jac
                   est-state init-st
                   cur-tokens (long (get-in best-packet [:budget :estimated-tokens]))
                   snapshots [accepted]]
@@ -731,7 +814,7 @@
                      (let [chosen (first
                                    (sort-by
                                     (fn [e]
-                                      [(- (mmr-score e catalog file-counts accepted-stems stem-sets))
+                                      [(- (mmr-score e catalog file-counts max-jac-by-id))
                                        (long (::tail-idx e))])
                                     connected))
                            entry (dissoc chosen ::tail-idx)
@@ -740,12 +823,28 @@
                            next-tokens (long (state-tokens next-state))]
                        (if (<= next-tokens max-tokens)
                          (let [next-accepted (conj accepted entry)
-                               f (some-> (get catalog (:id entry)) :file)]
+                               f (some-> (get catalog (:id entry)) :file)
+                               new-stems (get stem-sets (:id entry) #{})
+                               next-max-jac
+                               (if (empty? new-stems)
+                                 max-jac-by-id
+                                 (reduce (fn [m rem-entry]
+                                           (let [rid (:id rem-entry)
+                                                 rstems (get stem-sets rid #{})]
+                                             (if (empty? rstems)
+                                               m
+                                               (let [prev (double (get m rid 0.0))
+                                                     sim (jaccard-similarity rstems new-stems)]
+                                                 (if (> sim prev)
+                                                   (assoc m rid sim)
+                                                   m)))))
+                                         max-jac-by-id
+                                         next-remaining))]
                            (recur next-remaining
                                   next-accepted
                                   (conj selected-ids (:id entry))
                                   (cond-> file-counts f (update f (fnil inc 0)))
-                                  (conj accepted-stems (get stem-sets (:id entry) #{}))
+                                  next-max-jac
                                   next-state
                                   next-tokens
                                   (conj snapshots next-accepted)))
@@ -753,7 +852,7 @@
                                 accepted
                                 selected-ids
                                 file-counts
-                                accepted-stems
+                                max-jac-by-id
                                 est-state
                                 cur-tokens
                                 snapshots)))))))))
@@ -914,7 +1013,7 @@
                       {:exit-code 2 :focus focus :missing-symbol-ids missing})))
     (let [intent-mode? (= :intent (:mode focus-resolution))
           query-terms (when (and intent-mode? (not (str/blank? focus)))
-                        (intent/terms focus))
+                        (lexical/query-terms focus))
           candidate-scores (when intent-mode?
                              (::candidate-scores (meta focus-resolution)))
           traversal

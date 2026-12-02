@@ -1,8 +1,8 @@
 (ns llm-context.export
   (:require [clojure.data.json :as json]
-            [clojure.pprint :as pprint]
             [clojure.string :as str]
             [datalevin.core :as d]
+            [datalevin.db]
             [llm-context.graph.read :as graph-read]
             [llm-context.query :as query]
             [llm-context.store :as store]))
@@ -20,55 +20,69 @@
 
    :entity.type/symbol
    (into [:entity/type :symbol/id :symbol/name :symbol/qualified-name
-          :symbol/kind :symbol/signature :symbol/doc
-          {:symbol/file [:file/id]}]
+          :symbol/kind :symbol/signature :symbol/doc :symbol/file]
          source-pattern)
 
    :entity.type/edge
    (into [:entity/type :edge/id :edge/kind :edge/target-text
-          :edge/resolution :edge/confidence
-          {:edge/from [:symbol/id]} {:edge/to [:symbol/id :topic/id]}]
+          :edge/resolution :edge/confidence :edge/from :edge/to]
          source-pattern)
 
    :entity.type/effect
    (into [:entity/type :effect/id :effect/kind :effect/detail
-          :effect/confidence {:effect/symbol [:symbol/id]}]
+          :effect/confidence :effect/symbol]
          source-pattern)})
 
-(defn- flatten-reference [entity reference output-key identity-keys]
+(defn- flatten-reference [entity reference output-key ^java.util.HashMap eid->id]
   (let [target (get entity reference)
-        resolved (when target (some #(get target %) identity-keys))]
+        resolved (when target
+                   (if (map? target)
+                     (or (when-let [eid (:db/id target)] (.get eid->id eid))
+                         (:file/id target)
+                         (:symbol/id target)
+                         (:topic/id target))
+                     target))]
     (cond-> (dissoc entity reference)
       resolved (assoc output-key resolved))))
 
-(defn- export-record [entity]
+(defn- export-record [entity eid->id]
   (case (:entity/type entity)
     :entity.type/symbol
-    (flatten-reference entity :symbol/file :symbol/file [:file/id])
+    (flatten-reference entity :symbol/file :symbol/file eid->id)
 
     :entity.type/edge
     (-> entity
-        (flatten-reference :edge/from :edge/from [:symbol/id])
-        (flatten-reference :edge/to :edge/to [:symbol/id :topic/id]))
+        (flatten-reference :edge/from :edge/from eid->id)
+        (flatten-reference :edge/to :edge/to eid->id))
 
     :entity.type/effect
-    (flatten-reference entity :effect/symbol :effect/symbol [:symbol/id])
+    (flatten-reference entity :effect/symbol :effect/symbol eid->id)
 
     entity))
 
 (defn entities [graph]
   (let [db (store/database graph)
-        eids-by-type
-        (reduce (fn [result [type eid]]
-                  (update result type (fnil conj []) eid))
-                {}
-                (d/q '[:find ?type ?entity
-                       :where [?entity :entity/type ?type]]
-                     db))]
+        concrete? (instance? datalevin.db.DB db)
+        ^java.util.HashMap eid->id
+        (let [m (java.util.HashMap.)]
+          (when concrete?
+            (doseq [attr [:file/id :symbol/id :topic/id]]
+              (doseq [datom (d/datoms db :ave attr)]
+                (.put m (:e datom) (:v datom)))))
+          m)
+        eids-for-type
+        (fn [type]
+          (if concrete?
+            (mapv :e (d/datoms db :ave :entity/type type))
+            (d/q '[:find [?entity ...]
+                   :in $ ?type
+                   :where [?entity :entity/type ?type]]
+                 db type)))]
     (->> export-patterns
          (mapcat (fn [[type pattern]]
-                   (when-let [eids (seq (get eids-by-type type))]
-                     (map export-record (d/pull-many db pattern eids)))))
+                   (when-let [eids (seq (eids-for-type type))]
+                     (map #(export-record % eid->id)
+                          (d/pull-many db pattern eids)))))
          (sort-by (juxt :entity/type #(or (:file/id %) (:symbol/id %)
                                          (:edge/id %) (:effect/id %))))
          vec)))

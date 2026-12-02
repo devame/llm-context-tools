@@ -244,7 +244,7 @@
       term candidate-recs
       {:corpus-stats corpus-stats
        :query-terms terms
-       :field-tokens-fn #(graph-read/symbol-field-tokens-cached db %)
+       :field-tokens-fn (graph-read/field-tokens-lookup db)
        :aux-score-fn (fn [symbol]
                        (let [raw (double (get fulltext-scores (:id symbol) 0.0))]
                          (if (and (pos? max-fts) (Double/isFinite raw))
@@ -359,7 +359,7 @@
       (throw (ex-info "query outline requires a file path" {:exit-code 2})))
     (if (graph-read/exact-file-path? db norm)
       norm
-      (let [paths (->> (graph-read/files-by-path db) keys sort vec)]
+      (let [paths (graph-read/file-paths db)]
         (cond
           (str/starts-with? norm "/")
       (let [abs-matches (filterv #(str/ends-with? norm (str "/" %)) paths)]

@@ -13,7 +13,7 @@
             [llm-context.semantic.worker :as semantic-worker])
   (:import [java.nio.file Files Path]
            [java.util Collections LinkedHashMap Map]
-           [java.util.concurrent ExecutorService Executors ThreadFactory TimeUnit]))
+           [java.util.concurrent CompletableFuture ConcurrentHashMap ExecutorService Executors ThreadFactory TimeUnit]))
 
 (def ^:private default-embedding-cache-entries 4096)
 
@@ -44,11 +44,24 @@
   (when-let [inflight (:overlay-encoding-inflight pool)]
     (contains? @inflight job-key)))
 
+(defn await-overlay-encode!
+  "Wait up to timeout-ms for an in-flight overlay encoding job using its CompletableFuture.
+  Returns true when completed, false on timeout, or nil when no future is tracked."
+  [pool job-key timeout-ms]
+  (when-let [^ConcurrentHashMap futs (:overlay-encoding-futures pool)]
+    (when-let [^CompletableFuture fut (.get futs job-key)]
+      (when (pos? (long timeout-ms))
+        (try
+          (.get fut (long timeout-ms) TimeUnit/MILLISECONDS)
+          true
+          (catch Throwable _ false))))))
+
 (defn submit-overlay-encode!
   "Schedule f once per job-key on the single-threaded overlay encoder pool."
   [pool job-key f]
   (let [running (:running pool)
         inflight (:overlay-encoding-inflight pool)
+        ^ConcurrentHashMap futs (:overlay-encoding-futures pool)
         ^ExecutorService exec (:overlay-encoder pool)]
     (when (and running inflight exec @running (not (.isShutdown exec)))
       (let [added? (locking inflight
@@ -56,19 +69,25 @@
                        (swap! inflight conj job-key)
                        true))]
         (if added?
-          (try
-            (.submit exec
-                     ^Runnable
-                     (fn []
-                       (try
-                         (f)
-                         (catch Throwable _)
-                         (finally
-                           (swap! inflight disj job-key)))))
-            true
-            (catch Throwable _
-              (swap! inflight disj job-key)
-              false))
+          (let [fut (CompletableFuture.)]
+            (when futs (.put futs job-key fut))
+            (try
+              (.submit exec
+                       ^Runnable
+                       (fn []
+                         (try
+                           (f)
+                           (catch Throwable _)
+                           (finally
+                             (swap! inflight disj job-key)
+                             (.complete fut true)
+                             (when futs (.remove futs job-key fut))))))
+              true
+              (catch Throwable _
+                (swap! inflight disj job-key)
+                (.complete fut false)
+                (when futs (.remove futs job-key fut))
+                false)))
           false)))))
 
 (defn- pool-project [^Path runtime-dir ^Path data-dir]
@@ -356,6 +375,7 @@
                 (swap! state assoc :vram vram))))
         embedding-cache (create-embedding-cache default-embedding-cache-entries)
         overlay-inflight (atom #{})
+        overlay-futures (ConcurrentHashMap.)
         overlay-factory (reify ThreadFactory
                           (newThread [_ r]
                             (doto (Thread. r "llm-context-overlay-encode")
@@ -368,6 +388,7 @@
                :encode-fn encode-fn
                :embedding-cache embedding-cache
                :overlay-encoding-inflight overlay-inflight
+               :overlay-encoding-futures overlay-futures
                :overlay-encoder overlay-encoder
                :config cfg
                :project proj}

@@ -10,10 +10,12 @@
   (:import [java.io BufferedInputStream ByteArrayOutputStream InputStream]
            [java.net URI]
            [java.nio.charset StandardCharsets]
-           [java.nio.file Files LinkOption Path Paths]
+           [java.nio.file FileSystems FileVisitResult Files LinkOption Path Paths SimpleFileVisitor
+            StandardWatchEventKinds WatchKey WatchService]
            [java.nio.file.attribute BasicFileAttributes]
            [java.security MessageDigest]
            [java.util.concurrent ConcurrentHashMap TimeUnit]
+           [java.util.concurrent.atomic AtomicLong]
            [java.util.zip ZipEntry ZipInputStream]))
 
 (def ^:private git-timeout-seconds 30)
@@ -24,6 +26,8 @@
 (def ^:private ^ConcurrentHashMap ancestor-cache (ConcurrentHashMap.))
 (def ^:private ^ConcurrentHashMap best-base-cache (ConcurrentHashMap.))
 (def ^:private ^ConcurrentHashMap file-hash-cache (ConcurrentHashMap.))
+(def ^:private ^ConcurrentHashMap delta-cache (ConcurrentHashMap.))
+(def ^:private ^ConcurrentHashMap workspace-watchers (ConcurrentHashMap.))
 
 (def ^:private ^ThreadLocal sha256-digest-tl
   (ThreadLocal/withInitial
@@ -120,9 +124,24 @@
         (when (re-matches #"[0-9a-fA-F]{40,64}" sha)
           (str/lower-case sha))))))
 
+(defn- read-packed-ref-sha [^Path common-dir ref-name]
+  (let [packed (.resolve common-dir "packed-refs")]
+    (when (Files/isRegularFile packed empty-links)
+      (try
+        (some (fn [line]
+                (when (and (seq line)
+                           (not (str/starts-with? line "#"))
+                           (not (str/starts-with? line "^")))
+                  (let [[sha line-ref] (str/split (str/trim line) #"\s+" 2)]
+                    (when (and (= ref-name line-ref)
+                               (re-matches #"[0-9a-fA-F]{40,64}" sha))
+                      (str/lower-case sha)))))
+              (str/split-lines (Files/readString packed)))
+        (catch Throwable _ nil)))))
+
 (defn read-head-sha-fast
-  "Read HEAD commit SHA directly from .git/HEAD and loose ref files when
-  possible, falling back to `git rev-parse` for packed refs."
+  "Read HEAD commit SHA directly from .git/HEAD, loose ref files, or
+  packed-refs, falling back to `git rev-parse` only when needed."
   [workspace-root]
   (if-let [{:keys [^Path git-dir ^Path common-dir]} (git-dir-info workspace-root)]
     (let [head-file (.resolve git-dir "HEAD")
@@ -136,12 +155,18 @@
         (and head-txt (str/starts-with? head-txt "ref:"))
         (let [ref-name (str/trim (subs head-txt 4))
               ref-file (when (seq ref-name) (.resolve common-dir ref-name))
-              ref-sha (when (and ref-file (Files/isRegularFile ref-file empty-links))
-                        (try (str/trim (Files/readString ref-file))
-                             (catch Throwable _ nil)))]
-          (if (and ref-sha (re-matches #"[0-9a-fA-F]{40,64}" ref-sha))
-            (str/lower-case ref-sha)
-            (head-sha workspace-root)))
+              loose-sha (when (and ref-file (Files/isRegularFile ref-file empty-links))
+                          (try (str/trim (Files/readString ref-file))
+                               (catch Throwable _ nil)))]
+          (cond
+            (and loose-sha (re-matches #"[0-9a-fA-F]{40,64}" loose-sha))
+            (str/lower-case loose-sha)
+
+            (seq ref-name)
+            (or (read-packed-ref-sha common-dir ref-name)
+                (head-sha workspace-root))
+
+            :else (head-sha workspace-root)))
 
         :else (head-sha workspace-root)))
     (head-sha workspace-root)))
@@ -281,11 +306,14 @@
                         (path-stamp (.resolve ^Path (:common-dir info) "config")))
             has-head? (boolean (when info (read-head-sha-fast root)))
             now (System/currentTimeMillis)
-            cacheable? (and (some? info)
-                            (or (nil? cfg-stamp)
-                                (>= (- now (long (:mtime-ms cfg-stamp)))
-                                    racy-mtime-window-ms)))
-            cache-key [root-str (:key cfg-stamp) has-head?]]
+            cacheable? (if info
+                         (or (nil? cfg-stamp)
+                             (>= (- now (long (:mtime-ms cfg-stamp)))
+                                 racy-mtime-window-ms))
+                         (not (Files/exists (.resolve root ".git") empty-links)))
+            cache-key (if info
+                        [root-str (:key cfg-stamp) has-head?]
+                        [root-str :non-git false])]
         (or (when cacheable? (.get repo-id-cache cache-key))
             (let [resolved (compute-repo-id root)]
               (when cacheable?
@@ -457,11 +485,171 @@
           (bounded-put! file-hash-cache path-str {:key (:key stamp) :sha256 hash} 4096))
         hash))))
 
+(def ^:private watch-events
+  (into-array java.nio.file.WatchEvent$Kind
+              [StandardWatchEventKinds/ENTRY_CREATE
+               StandardWatchEventKinds/ENTRY_DELETE
+               StandardWatchEventKinds/ENTRY_MODIFY]))
+
+(def ^:private watcher-skip-dirs
+  #{".git" ".llm-context" "node_modules" "target" ".cpcache" ".shadow-cljs"})
+
+(defn- register-dir! [^WatchService ws ^ConcurrentHashMap keys-map ^Path dir]
+  (when (and ws dir (Files/isDirectory dir empty-links))
+    (try
+      (let [wk (.register dir ws watch-events)]
+        (.put keys-map wk dir)
+        true)
+      (catch Throwable _ false))))
+
+(defn- register-tree! [^WatchService ws ^ConcurrentHashMap keys-map ^Path root]
+  (try
+    (Files/walkFileTree
+     root
+     (reify java.nio.file.FileVisitor
+       (preVisitDirectory [_ dir _attrs]
+         (let [^Path d dir
+               name (some-> (.getFileName d) str)]
+           (if (and (not (.equals d root))
+                    (contains? watcher-skip-dirs name))
+             FileVisitResult/SKIP_SUBTREE
+             (do (register-dir! ws keys-map d)
+                 FileVisitResult/CONTINUE))))
+       (visitFile [_ _file _attrs] FileVisitResult/CONTINUE)
+       (visitFileFailed [_ _file _exc] FileVisitResult/CONTINUE)
+       (postVisitDirectory [_ _dir _exc] FileVisitResult/CONTINUE)))
+    true
+    (catch Throwable _ false)))
+
+(defn close-workspace-watchers!
+  "Close all active workspace WatchService instances and clear cached deltas."
+  []
+  (.clear delta-cache)
+  (doseq [entry (.values workspace-watchers)]
+    (when-let [^WatchService ws (:watcher entry)]
+      (try (.close ws) (catch Throwable _))))
+  (.clear workspace-watchers))
+
+(defn- get-or-create-watcher [^Path root info]
+  (let [root-str (str root)
+        existing (.get workspace-watchers root-str)]
+    (or existing
+        (try
+          (when (> (.size workspace-watchers) 64)
+            (close-workspace-watchers!))
+          (let [ws (.newWatchService (FileSystems/getDefault))
+                keys-map (ConcurrentHashMap.)
+                ok? (register-tree! ws keys-map root)]
+            (when info
+              (register-dir! ws keys-map (:git-dir info))
+              (register-dir! ws keys-map (.resolve ^Path (:common-dir info) "refs/heads")))
+            (if ok?
+              (let [entry {:watcher ws
+                           :keys keys-map
+                           :seq (AtomicLong. 0)}]
+                (or (.putIfAbsent workspace-watchers root-str entry)
+                    entry))
+              (do
+                (try (.close ws) (catch Throwable _))
+                nil)))
+          (catch Throwable _ nil)))))
+
+(defn- drain-watch-seq! [entry]
+  (when entry
+    (let [^WatchService ws (:watcher entry)
+          ^ConcurrentHashMap keys-map (:keys entry)
+          ^AtomicLong seq-num (:seq entry)]
+      (try
+        (loop [changed? false]
+          (if-let [^WatchKey wk (.poll ws)]
+            (let [dir ^Path (.get keys-map wk)
+                  events (.pollEvents wk)]
+              (when (pos? (.size events))
+                (doseq [^java.nio.file.WatchEvent ev events]
+                  (let [kind (.kind ev)]
+                    (when (and dir
+                               (not= kind StandardWatchEventKinds/OVERFLOW)
+                               (= kind StandardWatchEventKinds/ENTRY_CREATE))
+                      (let [^Path child (.resolve dir ^Path (.context ev))
+                            cname (some-> (.getFileName child) str)]
+                        (when (and (Files/isDirectory child empty-links)
+                                   (not (contains? watcher-skip-dirs cname)))
+                          (register-tree! ws keys-map child)))))))
+              (when-not (.reset wk)
+                (.remove keys-map wk))
+              (recur true))
+            (if changed?
+              (.incrementAndGet seq-num)
+              (.get seq-num))))
+        (catch Throwable _ -1)))))
+
+(defn- git-state-stamps [^Path root info dirty-paths]
+  (let [head-path (.resolve ^Path (:git-dir info) "HEAD")
+        index-path (.resolve ^Path (:git-dir info) "index")
+        packed-path (.resolve ^Path (:common-dir info) "packed-refs")]
+    {:head-sha (read-head-sha-fast root)
+     :head (:key (path-stamp head-path))
+     :index (:key (path-stamp index-path))
+     :packed (:key (path-stamp packed-path))
+     :dirty (mapv (fn [rel] [rel (:key (path-stamp (.resolve root ^String rel)))])
+                  dirty-paths)}))
+
+(defn- compute-workspace-delta [^Path root base-sha config]
+  (let [max-bytes (get-in config [:analysis :max-file-bytes] 1048576)
+        head (read-head-sha-fast root)
+        untracked-future (future (run-git root ["ls-files" "--others" "--exclude-standard" "-z"]))
+        diff-res (run-git root ["diff" "--name-status" "-z" "--no-renames" "--relative" base-sha])
+        untracked-res @untracked-future
+        _ (when-not (and (:ok? diff-res) (:ok? untracked-res))
+            (throw (ex-info (str "Failed to compute git delta against " base-sha ": "
+                                 (or (:stderr diff-res) (:stderr untracked-res)))
+                            {:exit-code 1 :base-sha base-sha})))
+        diff-entries (parse-name-status-z (:stdout diff-res))
+        untracked (map (fn [p] [:added p]) (split-nul (:stdout untracked-res)))
+        grouped (reduce (fn [m [kind p]]
+                          (if-not (supported-project-path? p config)
+                            m
+                            (let [full (.normalize (.resolve root ^String p))]
+                              (if (or (= kind :deleted)
+                                      (not (Files/isRegularFile full empty-links)))
+                                (-> m
+                                    (update :deleted conj p)
+                                    (update :added disj p)
+                                    (update :modified disj p))
+                                (if (> (Files/size full) max-bytes)
+                                  m
+                                  (update m kind conj p))))))
+                        {:added #{} :modified #{} :deleted #{}}
+                        (concat diff-entries untracked))
+        added (vec (sort (:added grouped)))
+        modified (vec (sort (set/difference (:modified grouped) (:added grouped))))
+        deleted (vec (sort (:deleted grouped)))
+        parse-paths (vec (sort (concat added modified)))
+        tombstone-paths (set (concat deleted parse-paths))
+        changed-count (+ (count deleted) (count parse-paths))
+        fingerprint
+        (if (zero? changed-count)
+          (ids/sha256 (str base-sha "\u0000" (or head "") "\u0000clean"))
+          (let [file-hashes (mapv (fn [rel]
+                                    [rel (file-sha256 (.resolve root ^String rel))])
+                                  parse-paths)]
+            (ids/sha256 (pr-str [base-sha head deleted file-hashes]))))]
+    {:base-sha base-sha
+     :head-sha head
+     :added added
+     :modified modified
+     :deleted deleted
+     :tombstone-paths tombstone-paths
+     :parse-paths parse-paths
+     :changed-count changed-count
+     :fingerprint fingerprint}))
+
 (defn workspace-delta
-  "Compute workspace changes relative to base-sha, filtered to supported analyzable files."
+  "Compute workspace changes relative to base-sha, filtered to supported analyzable files.
+  Caches results per [workspace base-sha analysis-config] validated by WatchService and
+  HEAD/index/dirty-file stat stamps."
   [workspace-root base-sha config]
   (let [^Path root (paths/canonical-path workspace-root)
-        max-bytes (get-in config [:analysis :max-file-bytes] 1048576)
         info (git-dir-info root)]
     (if (or (= "working-tree" base-sha)
             (and (nil? info) (not (git-repo? root))))
@@ -474,53 +662,29 @@
        :parse-paths []
        :changed-count 0
        :fingerprint (ids/sha256 "working-tree\u0000clean")}
-      (let [head (read-head-sha-fast root)
-            untracked-future (future (run-git root ["ls-files" "--others" "--exclude-standard" "-z"]))
-            diff-res (run-git root ["diff" "--name-status" "-z" "--no-renames" "--relative" base-sha])
-            untracked-res @untracked-future
-            _ (when-not (and (:ok? diff-res) (:ok? untracked-res))
-                (throw (ex-info (str "Failed to compute git delta against " base-sha ": "
-                                     (or (:stderr diff-res) (:stderr untracked-res)))
-                                {:exit-code 1 :base-sha base-sha})))
-            diff-entries (parse-name-status-z (:stdout diff-res))
-            untracked (map (fn [p] [:added p]) (split-nul (:stdout untracked-res)))
-            grouped (reduce (fn [m [kind p]]
-                              (if-not (supported-project-path? p config)
-                                m
-                                (let [full (.normalize (.resolve root ^String p))]
-                                  (if (or (= kind :deleted)
-                                          (not (Files/isRegularFile full (make-array LinkOption 0))))
-                                    (-> m
-                                        (update :deleted conj p)
-                                        (update :added disj p)
-                                        (update :modified disj p))
-                                    (if (> (Files/size full) max-bytes)
-                                      m
-                                      (update m kind conj p))))))
-                            {:added #{} :modified #{} :deleted #{}}
-                            (concat diff-entries untracked))
-            added (vec (sort (:added grouped)))
-            modified (vec (sort (set/difference (:modified grouped) (:added grouped))))
-            deleted (vec (sort (:deleted grouped)))
-            parse-paths (vec (sort (concat added modified)))
-            tombstone-paths (set (concat deleted parse-paths))
-            changed-count (+ (count deleted) (count parse-paths))
-            fingerprint
-            (if (zero? changed-count)
-              (ids/sha256 (str base-sha "\u0000" (or head "") "\u0000clean"))
-              (let [file-hashes (mapv (fn [rel]
-                                        [rel (file-sha256 (.resolve root ^String rel))])
-                                      parse-paths)]
-                (ids/sha256 (pr-str [base-sha head deleted file-hashes]))))]
-        {:base-sha base-sha
-         :head-sha head
-         :added added
-         :modified modified
-         :deleted deleted
-         :tombstone-paths tombstone-paths
-         :parse-paths parse-paths
-         :changed-count changed-count
-         :fingerprint fingerprint}))))
+      (let [watcher-entry (get-or-create-watcher root info)
+            cache-key [(str root) base-sha (:analysis config)]
+            cached (when (and watcher-entry info)
+                     (.get delta-cache cache-key))
+            cur-seq (drain-watch-seq! watcher-entry)]
+        (if (and cached
+                 (not (neg? (long cur-seq)))
+                 (= cur-seq (:watch-seq cached))
+                 (= (:stamps cached) (git-state-stamps root info (:dirty-paths cached))))
+          (:delta cached)
+          (let [pre-seq (drain-watch-seq! watcher-entry)
+                delta (compute-workspace-delta root base-sha config)
+                post-seq (drain-watch-seq! watcher-entry)]
+            (when (and watcher-entry info (= pre-seq post-seq) (not (neg? (long post-seq))))
+              (let [dirty-paths (vec (concat (:parse-paths delta) (:deleted delta)))
+                    stamps (git-state-stamps root info dirty-paths)]
+                (bounded-put! delta-cache cache-key
+                              {:delta delta
+                               :watch-seq post-seq
+                               :dirty-paths dirty-paths
+                               :stamps stamps}
+                              256)))
+            delta))))))
 
 (defn extract-tree-to-temp!
   "Extract the git tree at sha into a temporary directory via git archive --format=zip.

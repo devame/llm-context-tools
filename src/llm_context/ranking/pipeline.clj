@@ -244,18 +244,20 @@
                                     (every? #(contains? (:all-id-set agg-cache) %) result-ids))
                              (select-keys (:by-id agg-cache) result-ids)
                              (graph-read/aggregates-for-symbols db result-ids))
-        response (update response :results
-                         (fn [results]
-                           (mapv (fn [candidate]
-                                   (if-let [aggregates
-                                            (seq (get aggregate-evidence (:id candidate)))]
-                                     (assoc candidate
-                                            :aggregates (vec aggregates)
-                                            :retrieval-classes
-                                            (conj (set (:retrieval-classes candidate))
-                                                  :aggregate))
-                                     candidate))
-                                 results)))
+        response (if (seq aggregate-evidence)
+                   (update response :results
+                           (fn [results]
+                             (mapv (fn [candidate]
+                                     (if-let [aggregates
+                                              (seq (get aggregate-evidence (:id candidate)))]
+                                       (assoc candidate
+                                              :aggregates (vec aggregates)
+                                              :retrieval-classes
+                                              (conj (set (:retrieval-classes candidate))
+                                                    :aggregate))
+                                       candidate))
+                                   results)))
+                   response)
         preferred (source-role/prefer
                    (:results response) term source-preference
                    (get-in config [:context :source-role-overrides]))

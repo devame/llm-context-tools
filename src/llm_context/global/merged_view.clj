@@ -429,46 +429,25 @@
          (sort-by (juxt :qualified-name :id))
          vec)))
 
-(defn- merged-file-languages [base-db overlay]
-  (let [tombstones (:tombstone-file-ids overlay)
-        base-langs (into {}
-                         (remove (fn [[fid _]] (contains? tombstones fid)))
-                         (d/q '[:find ?fid ?lang
-                                :where
-                                [?f :file/id ?fid]
-                                [?f :file/language ?lang]]
-                              base-db))
-        ov-langs (into {}
-                       (keep (fn [[fid f]]
-                               (when-let [lang (:file/language f)]
-                                 [fid lang])))
-                       (:files-by-id overlay))]
-    (merge base-langs ov-langs)))
-
 (defrecord OverlayDB [base-db overlay]
   graph-read/OverlayReadable
   (-entity-counts [_]
     (let [base-counts (graph-read/entity-counts base-db)
           sub (get-in overlay [:tombstoned-base-counts :entity-counts] {})
-          add (get-in overlay [:overlay-counts :entity-counts] {})
-          merged (into {} (subtract-map base-counts sub add))
-          file-count (count (merged-file-languages base-db overlay))]
-      (if (pos? file-count)
-        (assoc merged :entity.type/file file-count)
-        (dissoc merged :entity.type/file))))
+          add (get-in overlay [:overlay-counts :entity-counts] {})]
+      (into {} (subtract-map base-counts sub add))))
 
   (-grouped-counts [_ attribute]
-    (if (= :file/language attribute)
-      (into (sorted-map) (frequencies (vals (merged-file-languages base-db overlay))))
-      (let [base-counts (graph-read/grouped-counts base-db attribute)
-            sub-key (case attribute
-                      :symbol/kind :symbol-kinds
-                      :edge/resolution :edge-resolution
-                      :reference/classification :reference-classification
-                      nil)
-            sub (if sub-key (get-in overlay [:tombstoned-base-counts sub-key] {}) {})
-            add (if sub-key (get-in overlay [:overlay-counts sub-key] {}) {})]
-        (subtract-map base-counts sub add))))
+    (let [base-counts (graph-read/grouped-counts base-db attribute)
+          sub-key (case attribute
+                    :file/language :languages
+                    :symbol/kind :symbol-kinds
+                    :edge/resolution :edge-resolution
+                    :reference/classification :reference-classification
+                    nil)
+          sub (if sub-key (get-in overlay [:tombstoned-base-counts sub-key] {}) {})
+          add (if sub-key (get-in overlay [:overlay-counts sub-key] {}) {})]
+      (subtract-map base-counts sub add)))
 
   (-any-file? [_]
     (boolean (or (seq (:files-by-id overlay))

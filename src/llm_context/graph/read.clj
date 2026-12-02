@@ -11,8 +11,9 @@
             [llm-context.model.schema :as schema]
             [llm-context.source-role :as source-role]
             [llm-context.store :as store])
-  (:import [java.util Collections Map WeakHashMap]
-           [java.util.concurrent ConcurrentHashMap]))
+  (:import [java.util Collections HashSet Map WeakHashMap]
+           [java.util.concurrent ConcurrentHashMap]
+           [java.util.function Function]))
 
 (defprotocol OverlayReadable
   "Optional read backend implemented by merged base+overlay database views."
@@ -50,8 +51,26 @@
   (Collections/synchronizedMap (WeakHashMap.)))
 
 (def ^:private max-snapshot-caches 4)
-(def ^:private snapshot-caches (atom []))
-(def ^:private canonical-caches (atom []))
+(def ^:private ^ConcurrentHashMap snapshot-caches (ConcurrentHashMap.))
+(def ^:private ^ConcurrentHashMap canonical-caches (ConcurrentHashMap.))
+
+(defonce ^:private close-hook-registered
+  (do
+    (store/register-close-hook!
+     ::graph-read-caches
+     (fn [store-obj]
+       (.remove snapshot-caches store-obj)
+       (.remove canonical-caches store-obj)))
+    true))
+
+(defn- store-cache-entries ^clojure.lang.Atom [^ConcurrentHashMap store-map store-obj]
+  (when (> (.size store-map) 256)
+    (.clear store-map))
+  (.computeIfAbsent
+   store-map
+   store-obj
+   (reify Function
+     (apply [_ _] (atom [])))))
 
 (declare prepared-q)
 
@@ -122,63 +141,57 @@
                             [owner-id
                              (->> rows (map second) (sort-by :id) vec)])))))))))
 
-(defn- find-cache-entry [cache-atom store-obj rev]
+(defn- find-cache-entry [entries rev]
   (some (fn [entry]
-          (when (and (identical? store-obj (:store entry))
-                     (= rev (:rev entry)))
+          (when (= rev (:rev entry))
             entry))
-        @cache-atom))
+        entries))
+
+(defn- put-cache-entry! [^ConcurrentHashMap store-map store-obj rev make-entry]
+  (let [entries-atom (store-cache-entries store-map store-obj)]
+    (or (find-cache-entry @entries-atom rev)
+        (locking entries-atom
+          (or (find-cache-entry @entries-atom rev)
+              (let [fresh (make-entry)]
+                (swap! entries-atom
+                       (fn [entries]
+                         (let [kept (filterv #(not= rev (:rev %)) entries)
+                               updated (conj kept fresh)]
+                           (if (> (count updated) max-snapshot-caches)
+                             (subvec updated (- (count updated) max-snapshot-caches))
+                             updated))))
+                fresh))))))
 
 (defn- db-snapshot-cache [db]
   (when (instance? datalevin.db.DB db)
     (let [store-obj (.-store ^datalevin.db.DB db)
           rev [(:max-tx db) (:max-eid db)]]
       (when store-obj
-        (or (find-cache-entry snapshot-caches store-obj rev)
-            (locking snapshot-caches
-              (or (find-cache-entry snapshot-caches store-obj rev)
-                  (let [fresh {:store store-obj
-                               :rev rev
-                               :queries (ConcurrentHashMap.)
-                               :pulls (ConcurrentHashMap.)}]
-                    (swap! snapshot-caches
-                           (fn [entries]
-                             (let [kept (filterv #(not (and (identical? store-obj (:store %))
-                                                            (= rev (:rev %))))
-                                                 entries)
-                                   updated (conj kept fresh)]
-                               (if (> (count updated) max-snapshot-caches)
-                                 (subvec updated (- (count updated) max-snapshot-caches))
-                                 updated))))
-                    fresh))))))))
+        (put-cache-entry!
+         snapshot-caches store-obj rev
+         #(hash-map :store store-obj
+                    :rev rev
+                    :queries (ConcurrentHashMap.)
+                    :pulls (ConcurrentHashMap.)))))))
 
 (defn- canonical-snapshot-cache [db]
   (when (instance? datalevin.db.DB db)
     (let [store-obj (.-store ^datalevin.db.DB db)
           rev (store/canonical-version db)]
       (when store-obj
-        (or (find-cache-entry canonical-caches store-obj rev)
-            (locking canonical-caches
-              (or (find-cache-entry canonical-caches store-obj rev)
-                  (let [fresh {:store store-obj
-                               :rev rev
-                               :symbol-records (ConcurrentHashMap.)
-                               :field-tokens (ConcurrentHashMap.)
-                               :aggregates-by-owner (ConcurrentHashMap.)
-                               :graph-revision-lock (Object.)
-                               :graph-revision (atom nil)
-                               :corpus-stats-lock (Object.)
-                               :corpus-stats (atom nil)}]
-                    (swap! canonical-caches
-                           (fn [entries]
-                             (let [kept (filterv #(not (and (identical? store-obj (:store %))
-                                                            (= rev (:rev %))))
-                                                 entries)
-                                   updated (conj kept fresh)]
-                               (if (> (count updated) max-snapshot-caches)
-                                 (subvec updated (- (count updated) max-snapshot-caches))
-                                 updated))))
-                    fresh))))))))
+        (put-cache-entry!
+         canonical-caches store-obj rev
+         #(hash-map :store store-obj
+                    :rev rev
+                    :symbol-records (ConcurrentHashMap.)
+                    :field-tokens (ConcurrentHashMap.)
+                    :aggregates-by-owner (ConcurrentHashMap.)
+                    :caller-counts (ConcurrentHashMap.)
+                    :aggregate-count (atom nil)
+                    :graph-revision-lock (Object.)
+                    :graph-revision (atom nil)
+                    :corpus-stats-lock (Object.)
+                    :corpus-stats (atom nil)))))))
 
 (defn cached-graph-revision
   "Memoize `compute-fn` on the canonical-graph version of `db`."
@@ -219,6 +232,23 @@
       (d/execute-prepared pp eid))
     (d/pull db pattern eid)))
 
+(defn- eav-val [db eid attr]
+  (when-let [datom (first (d/datoms db :eav eid attr))]
+    (:v datom)))
+
+(defn field-tokens-lookup
+  "Return a lookup function `(fn [symbol-rec])` memoized on `db`'s canonical cache."
+  [db]
+  (if-let [cache (canonical-snapshot-cache db)]
+    (let [^ConcurrentHashMap m (:field-tokens cache)]
+      (fn [symbol-rec]
+        (if-let [sid (:id symbol-rec)]
+          (or (.get m sid)
+              (let [ft (lexical/symbol-field-tokens symbol-rec)]
+                (or (.putIfAbsent m sid ft) ft)))
+          (lexical/symbol-field-tokens symbol-rec))))
+    lexical/symbol-field-tokens))
+
 (defn symbol-field-tokens-cached
   "Return tokenized symbol fields, memoized per canonical graph version and symbol ID."
   [db symbol-rec]
@@ -229,6 +259,22 @@
             (let [ft (lexical/symbol-field-tokens symbol-rec)]
               (or (.putIfAbsent m sid ft) ft))))
       (lexical/symbol-field-tokens symbol-rec))))
+
+(def ^:private closed-count-domains
+  {:entity/type schema/entity-types
+   :symbol/kind schema/symbol-kinds
+   :edge/kind schema/edge-kinds
+   :edge/resolution schema/resolution-states
+   :effect/kind schema/effect-kinds
+   :symbol/platform schema/platforms
+   :topic/platform schema/platforms
+   :symbol/scope schema/symbol-scopes
+   :symbol/role schema/symbol-roles
+   :reference/classification schema/reference-classifications
+   :topic/kind schema/topic-kinds
+   :aggregate/kind schema/aggregate-kinds
+   :aggregate/completeness schema/aggregate-completeness
+   :membership/value-kind schema/membership-value-kinds})
 
 (defn entity-counts [db]
   (if (satisfies? OverlayReadable db)
@@ -244,12 +290,26 @@
 (defn grouped-counts [db attribute]
   (if (satisfies? OverlayReadable db)
     (-grouped-counts db attribute)
-    (into (sorted-map)
-          (map (fn [[value count]] [value count]))
-          (prepared-q db '[:find ?value (count ?entity)
-                           :in $ ?attribute
-                           :where [?entity ?attribute ?value]]
-                      attribute))))
+    (cond
+      (= :file/language attribute)
+      (into (sorted-map) (frequencies (map :v (d/datoms db :ave :file/language))))
+
+      (contains? closed-count-domains attribute)
+      (reduce (fn [acc value]
+                (let [c (long (d/count-datoms db nil attribute value))]
+                  (if (pos? c)
+                    (assoc acc value c)
+                    acc)))
+              (sorted-map)
+              (get closed-count-domains attribute))
+
+      :else
+      (into (sorted-map)
+            (map (fn [[value count]] [value count]))
+            (prepared-q db '[:find ?value (count ?entity)
+                             :in $ ?attribute
+                             :where [?entity ?attribute ?value]]
+                        attribute)))))
 
 (defn any-file? [db]
   (if (satisfies? OverlayReadable db)
@@ -266,45 +326,52 @@
     (contains? (-files-by-path db) file-path)
     (pos? (long (d/count-datoms db nil :file/path file-path)))))
 
+(defn file-paths
+  "Return sorted canonical file paths indexed in `db`."
+  [db]
+  (if (satisfies? OverlayReadable db)
+    (vec (sort (keys (-files-by-path db))))
+    (vec (sort (map :v (d/datoms db :ave :file/path))))))
+
 (defn files-by-path [db]
   (if (satisfies? OverlayReadable db)
     (-files-by-path db)
-    (let [semantic (into {}
-                         (d/q '[:find ?id ?semantic
-                                :where
-                                [?file :file/id ?id]
-                                [?file :file/semantic-hash ?semantic]]
-                              db))]
-      (into {}
-            (map (fn [[path id hash]]
-                   [path {:id id :hash hash
-                          :semantic-hash (get semantic id "")}]))
-            (d/q '[:find ?path ?id ?hash
-                   :where
-                   [?file :file/path ?path]
-                   [?file :file/id ?id]
-                   [?file :file/content-hash ?hash]]
-                 db)))))
+    (persistent!
+     (reduce (fn [acc d]
+               (let [eid (:e d)
+                     id (:v d)]
+                 (loop [s (seq (d/datoms db :eav eid))
+                        path nil
+                        h nil
+                        sem ""]
+                   (if-not s
+                     (if (and path h)
+                       (assoc! acc path {:id id :hash h :semantic-hash sem})
+                       acc)
+                     (let [datom (first s)]
+                       (case (:a datom)
+                         :file/path (recur (next s) (:v datom) h sem)
+                         :file/content-hash (recur (next s) path (:v datom) sem)
+                         :file/semantic-hash (recur (next s) path h (:v datom))
+                         (recur (next s) path h sem)))))))
+             (transient {})
+             (d/datoms db :ave :file/id)))))
 
 (defn file-hashes [db]
   (if (satisfies? OverlayReadable db)
     (-file-hashes db)
-    (into (sorted-map)
-          (d/q '[:find ?id ?hash
-                 :where
-                 [?file :file/id ?id]
-                 [?file :file/content-hash ?hash]]
-               db))))
+    (reduce (fn [acc d]
+              (if-let [h (eav-val db (:e d) :file/content-hash)]
+                (assoc acc (:v d) h)
+                acc))
+            (sorted-map)
+            (d/datoms db :ave :file/id))))
 
 (defn file-path [db file-id]
   (if (satisfies? OverlayReadable db)
     (-file-path db file-id)
-    (prepared-q db '[:find ?path .
-                     :in $ ?id
-                     :where
-                     [?file :file/id ?id]
-                     [?file :file/path ?path]]
-                file-id)))
+    (when-let [eid (d/entid db [:file/id file-id])]
+      (eav-val db eid :file/path))))
 
 (def symbol-pull
   '[:symbol/id
@@ -619,9 +686,31 @@
              (sort-by :name)
              vec)))))
 
+(defn- direct-edge-entry [db edge-eid direction kinds]
+  (when (= :resolution/exact (eav-val db edge-eid :edge/resolution))
+    (let [kind (eav-val db edge-eid :edge/kind)]
+      (when (contains? kinds kind)
+        (let [from-eid (eav-val db edge-eid :edge/from)
+              to-eid (eav-val db edge-eid :edge/to)
+              from-id (when from-eid (eav-val db from-eid :symbol/id))
+              to-sym (when to-eid (eav-val db to-eid :symbol/id))
+              to-top (when (and to-eid (nil? to-sym))
+                       (eav-val db to-eid :topic/id))
+              to-id (or to-sym to-top)]
+          (when (and from-id to-id)
+            {:edge-id (eav-val db edge-eid :edge/id)
+             :kind kind
+             :from from-id
+             :to to-id
+             :direction direction
+             :from-type :symbol
+             :to-type (if to-top :topic :symbol)
+             :evidence (eav-val db edge-eid :edge/evidence)
+             :line (or (eav-val db edge-eid :source/start-line) 1)}))))))
+
 (defn adjacent-exact
   "Return a bounded exact-edge frontier over symbol and topic IDs using
-  batched prepared Datalog queries instead of per-entity navigation."
+  direct Datalevin index lookups instead of Datalog joins."
   [db frontier-ids {:keys [directions edge-kinds limit]
                     :or {directions #{:outgoing :incoming}
                          limit 200}
@@ -634,96 +723,22 @@
         (let [kinds (set edge-kinds)]
           (if (empty? kinds)
             []
-            (let [topic-frontiers (filterv #(str/starts-with? (str %) "topic:") ids)
-                  sym-frontiers (filterv #(not (str/starts-with? (str %) "topic:")) ids)
-                  out-rows
-                  (when (and (directions :outgoing) (seq sym-frontiers))
-                    (map (fn [[eid kind from-id to-sym to-top evidence line]]
-                           (let [topic? (seq to-top)]
-                             {:edge-id eid
-                              :kind kind
-                              :from from-id
-                              :to (if topic? to-top to-sym)
-                              :direction :outgoing
-                              :from-type :symbol
-                              :to-type (if topic? :topic :symbol)
-                              :evidence evidence
-                              :line line}))
-                         (prepared-q
-                          db
-                          '[:find ?edge-id ?k ?from-id ?to-sym ?to-top ?evidence ?line
-                            :in $ [?from-id ...] ?kinds
-                            :where
-                            [?from :symbol/id ?from-id]
-                            [?edge :edge/from ?from]
-                            [?edge :edge/resolution :resolution/exact]
-                            [?edge :edge/kind ?k]
-                            [(contains? ?kinds ?k)]
-                            [?edge :edge/to ?to]
-                            [(get-else $ ?to :symbol/id "") ?to-sym]
-                            [(get-else $ ?to :topic/id "") ?to-top]
-                            [?edge :edge/id ?edge-id]
-                            [?edge :edge/evidence ?evidence]
-                            [(get-else $ ?edge :source/start-line 1) ?line]]
-                          sym-frontiers kinds)))
-                  in-sym-rows
-                  (when (and (directions :incoming) (seq sym-frontiers))
-                    (map (fn [[eid kind from-id to-id evidence line]]
-                           {:edge-id eid
-                            :kind kind
-                            :from from-id
-                            :to to-id
-                            :direction :incoming
-                            :from-type :symbol
-                            :to-type :symbol
-                            :evidence evidence
-                            :line line})
-                         (prepared-q
-                          db
-                          '[:find ?edge-id ?k ?from-id ?to-id ?evidence ?line
-                            :in $ [?to-id ...] ?kinds
-                            :where
-                            [?to :symbol/id ?to-id]
-                            [?edge :edge/to ?to]
-                            [?edge :edge/resolution :resolution/exact]
-                            [?edge :edge/kind ?k]
-                            [(contains? ?kinds ?k)]
-                            [?edge :edge/from ?from]
-                            [?from :symbol/id ?from-id]
-                            [?edge :edge/id ?edge-id]
-                            [?edge :edge/evidence ?evidence]
-                            [(get-else $ ?edge :source/start-line 1) ?line]]
-                          sym-frontiers kinds)))
-                  in-topic-rows
-                  (when (and (directions :incoming) (seq topic-frontiers))
-                    (map (fn [[eid kind from-id to-id evidence line]]
-                           {:edge-id eid
-                            :kind kind
-                            :from from-id
-                            :to to-id
-                            :direction :incoming
-                            :from-type :symbol
-                            :to-type :topic
-                            :evidence evidence
-                            :line line})
-                         (prepared-q
-                          db
-                          '[:find ?edge-id ?k ?from-id ?to-id ?evidence ?line
-                            :in $ [?to-id ...] ?kinds
-                            :where
-                            [?to :topic/id ?to-id]
-                            [?edge :edge/to ?to]
-                            [?edge :edge/resolution :resolution/exact]
-                            [?edge :edge/kind ?k]
-                            [(contains? ?kinds ?k)]
-                            [?edge :edge/from ?from]
-                            [?from :symbol/id ?from-id]
-                            [?edge :edge/id ?edge-id]
-                            [?edge :edge/evidence ?evidence]
-                            [(get-else $ ?edge :source/start-line 1) ?line]]
-                          topic-frontiers kinds)))]
-              (->> (concat out-rows in-sym-rows in-topic-rows)
-                   (filter #(seq (:to %)))
+            (let [out? (boolean (directions :outgoing))
+                  in? (boolean (directions :incoming))
+                  rows (transient [])]
+              (doseq [id ids]
+                (let [topic? (str/starts-with? (str id) "topic:")
+                      eid (d/entid db [(if topic? :topic/id :symbol/id) id])]
+                  (when eid
+                    (when (and out? (not topic?))
+                      (doseq [d (d/datoms db :vae :edge/from eid)]
+                        (when-let [row (direct-edge-entry db (:e d) :outgoing kinds)]
+                          (conj! rows row))))
+                    (when in?
+                      (doseq [d (d/datoms db :vae :edge/to eid)]
+                        (when-let [row (direct-edge-entry db (:e d) :incoming kinds)]
+                          (conj! rows row)))))))
+              (->> (persistent! rows)
                    (sort-by (juxt :kind :from :to :edge-id :direction))
                    (take limit)
                    vec))))))))
@@ -839,35 +854,43 @@
              (sort-by (juxt :symbol-id :line :kind))
              vec)))))
 
+(defn- compute-production-caller-count [db to-id]
+  (if-let [to-eid (d/entid db [:symbol/id to-id])]
+    (let [callers (HashSet.)]
+      (doseq [d (d/datoms db :vae :edge/to to-eid)]
+        (let [edge-eid (:e d)]
+          (when (contains? #{:edge.kind/calls :edge.kind/macro-invokes}
+                           (eav-val db edge-eid :edge/kind))
+            (when-let [from-eid (eav-val db edge-eid :edge/from)]
+              (when-let [from-file-eid (eav-val db from-eid :symbol/file)]
+                (when (= :production
+                         (source-role/classify (eav-val db from-file-eid :file/path)))
+                  (when-let [from-id (eav-val db from-eid :symbol/id)]
+                    (.add callers from-id))))))))
+      (.size callers))
+    0))
+
 (defn production-caller-counts
   "Return {symbol-id distinct-production-caller-count} for exact calls and
   macro invocations originating from production source files."
   [db symbol-ids]
   (if (satisfies? OverlayReadable db)
     (-production-caller-counts db symbol-ids)
-    (if-not (seq symbol-ids)
-      {}
-      (->> (prepared-q
-            db
-            '[:find ?to-id ?from-id ?from-path
-              :in $ [?to-id ...]
-              :where
-              [?to :symbol/id ?to-id]
-              [?edge :edge/to ?to]
-              [?edge :edge/kind ?k]
-              [(contains? #{:edge.kind/calls :edge.kind/macro-invokes} ?k)]
-              [?edge :edge/from ?from]
-              [?from :symbol/id ?from-id]
-              [?from :symbol/file ?ff]
-              [?ff :file/path ?from-path]]
-            (vec (distinct symbol-ids)))
-           (keep (fn [[to-id from-id from-path]]
-                   (when (= :production (source-role/classify from-path))
-                     [to-id from-id])))
-           (group-by first)
-           (into {}
-                 (map (fn [[to-id pairs]]
-                        [to-id (count (distinct (map second pairs)))])))))))
+    (let [ids (->> symbol-ids (remove nil?) distinct vec)]
+      (if-not (seq ids)
+        {}
+        (let [^ConcurrentHashMap cc (some-> (canonical-snapshot-cache db) :caller-counts)]
+          (reduce (fn [acc sid]
+                    (let [c (if cc
+                              (or (.get cc sid)
+                                  (let [v (compute-production-caller-count db sid)]
+                                    (or (.putIfAbsent cc sid v) v)))
+                              (compute-production-caller-count db sid))]
+                      (if (pos? (long c))
+                        (assoc acc sid c)
+                        acc)))
+                  {}
+                  ids))))))
 
 (defn entry-points [db]
   (if (satisfies? OverlayReadable db)
@@ -898,24 +921,42 @@
   [db]
   (if (satisfies? OverlayReadable db)
     (-summary-entry-points db)
-    (->> (d/q '[:find ?id ?qualified ?path ?line
-                :in $ ?kinds
-                :where
-                [?symbol :symbol/id ?id]
-                [?symbol :symbol/qualified-name ?qualified]
-                [?symbol :symbol/kind ?kind]
-                [(contains? ?kinds ?kind)]
-                [?symbol :symbol/file ?file]
-                [?file :file/path ?path]
-                [(get-else $ ?symbol :source/start-line 1) ?line]
-                (not-join [?symbol]
-                          [?edge :edge/to ?symbol]
-                          [?edge :edge/kind :edge.kind/calls])
-                :order-by [?qualified :asc]
-                :limit 20]
-              db #{:symbol.kind/function :symbol.kind/method})
-         (mapv (fn [[id qualified file line]]
-                 {:id id :qualified-name qualified :file file :line line})))))
+    (let [kinds #{:symbol.kind/function :symbol.kind/method}
+          datoms (d/datoms db :ave :symbol/qualified-name)]
+      (loop [s (seq datoms)
+             acc (transient [])
+             cutoff-q nil]
+        (if-not s
+          (->> (persistent! acc)
+               (sort-by (juxt :qualified-name :id))
+               (take 20)
+               vec)
+          (let [d (first s)
+                qualified (:v d)]
+            (if (and cutoff-q (pos? (compare qualified cutoff-q)))
+              (->> (persistent! acc)
+                   (sort-by (juxt :qualified-name :id))
+                   (take 20)
+                   vec)
+              (let [sym-eid (:e d)
+                    kind (eav-val db sym-eid :symbol/kind)]
+                (if (and (contains? kinds kind)
+                         (not (some #(= :edge.kind/calls
+                                        (eav-val db (:e %) :edge/kind))
+                                    (d/datoms db :vae :edge/to sym-eid))))
+                  (let [id (eav-val db sym-eid :symbol/id)
+                        file-eid (eav-val db sym-eid :symbol/file)
+                        path (when file-eid (eav-val db file-eid :file/path))
+                        line (or (eav-val db sym-eid :source/start-line) 1)
+                        acc' (if (and id path)
+                               (conj! acc {:id id :qualified-name qualified
+                                           :file path :line line})
+                               acc)
+                        next-cutoff (or cutoff-q
+                                        (when (>= (count acc') 20)
+                                          qualified))]
+                    (recur (next s) acc' next-cutoff))
+                  (recur (next s) acc cutoff-q))))))))))
 
 (defn summary-effects
   "Return a stable, database-bounded effect sample for human summaries."
@@ -1107,6 +1148,10 @@
                  (seq lits) (assoc :literals lits)
                  (seq body) (assoc :body-terms body))))))
 
+(defn- load-base-corpus-stats [db]
+  (or (store/read-persisted-corpus-stats db)
+      (lexical/build-corpus-stats (all-lexical-symbols db))))
+
 (defn base-corpus-stats
   "Return cached corpus-wide IDF and per-field average lengths for `graph`,
   keyed by canonical-graph version so background semantic writes never evict it."
@@ -1119,7 +1164,7 @@
             (or @stats-atom
                 (locking (:corpus-stats-lock cache)
                   (or @stats-atom
-                      (let [stats (lexical/build-corpus-stats (all-lexical-symbols db))]
+                      (let [stats (load-base-corpus-stats db)]
                         (reset! stats-atom stats)
                         (when-let [gcache (:corpus-stats-cache graph)]
                           (reset! gcache {:rev (:rev cache) :stats stats}))
@@ -1129,7 +1174,7 @@
                 cached (when cache @cache)]
             (if (and cached (= rev (:rev cached)))
               (:stats cached)
-              (let [stats (lexical/build-corpus-stats (all-lexical-symbols db))]
+              (let [stats (load-base-corpus-stats db)]
                 (when cache
                   (reset! cache {:rev rev :stats stats}))
                 stats))))))))

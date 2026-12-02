@@ -35,11 +35,18 @@
 (defn terms [value]
   (if (nil? value)
     #{}
-    (->> (lexical/words (str value))
-         (mapcat (juxt identity short-singular lexical/stem))
-         (remove intent-stop-words)
-         (remove lexical/stop-word?)
-         set)))
+    (let [s (if (string? value) value (str value))
+          acc (transient #{})]
+      (doseq [w (lexical/words s)]
+        (when-not (or (contains? intent-stop-words w) (lexical/stop-word? w))
+          (conj! acc w))
+        (let [sing (short-singular w)]
+          (when-not (or (contains? intent-stop-words sing) (lexical/stop-word? sing))
+            (conj! acc sing)))
+        (let [st (lexical/stem w)]
+          (when-not (or (contains? intent-stop-words st) (lexical/stop-word? st))
+            (conj! acc st))))
+      (persistent! acc))))
 
 (defn analyze
   "Create the retrieval-stage query plan. Automatic planning is deliberately
@@ -189,16 +196,48 @@
                :answerability answerability
                :advisory advisory)))))
 
-(defn- candidate-text [candidate]
-  (str/join
-   " "
-   (concat
-    (keep candidate [:name :qualified-name :file :signature :doc :literals :body-terms])
-    (mapcat (fn [{:keys [name kind completeness members]}]
-              (concat [name (some-> kind clojure.core/name)
-                       (some-> completeness clojure.core/name)]
-                      (map :key members) (map :value members)))
-            (:aggregates candidate)))))
+(defn- add-matching-terms! [acc query-terms text]
+  (if (or (nil? text) (empty? query-terms))
+    acc
+    (let [s (if (string? text) text (str text))]
+      (reduce (fn [m w]
+                (let [m (if (contains? query-terms w) (conj! m w) m)
+                      sing (short-singular w)
+                      m (if (and (not= sing w) (contains? query-terms sing))
+                          (conj! m sing)
+                          m)
+                      st (lexical/stem w)]
+                  (if (and (not= st w) (not= st sing) (contains? query-terms st))
+                    (conj! m st)
+                    m)))
+              acc
+              (lexical/words s)))))
+
+(defn- candidate-direct-terms [query-terms candidate]
+  (if (empty? query-terms)
+    #{}
+    (let [acc (-> (transient #{})
+                  (add-matching-terms! query-terms (:name candidate))
+                  (add-matching-terms! query-terms (:qualified-name candidate))
+                  (add-matching-terms! query-terms (:file candidate))
+                  (add-matching-terms! query-terms (:signature candidate))
+                  (add-matching-terms! query-terms (:doc candidate))
+                  (add-matching-terms! query-terms (:literals candidate))
+                  (add-matching-terms! query-terms (:body-terms candidate)))
+          acc (reduce (fn [m {:keys [name kind completeness members]}]
+                        (let [m (-> m
+                                    (add-matching-terms! query-terms name)
+                                    (add-matching-terms! query-terms (some-> kind clojure.core/name))
+                                    (add-matching-terms! query-terms (some-> completeness clojure.core/name)))]
+                          (reduce (fn [m2 {:keys [key value]}]
+                                    (-> m2
+                                        (add-matching-terms! query-terms key)
+                                        (add-matching-terms! query-terms value)))
+                                  m
+                                  members)))
+                      acc
+                      (:aggregates candidate))]
+      (persistent! acc))))
 
 (defn- aggregate-evidence
   [plan candidate rank direct]
@@ -240,11 +279,11 @@
   "Annotate lexical diagnostics and structural evidence without changing
   candidate order. Semantic ordering belongs to the learned reranker."
   [query candidates plan]
-  (let [preliminary
+  (let [qterms (:query-terms plan)
+        preliminary
         (mapv
          (fn [rank candidate]
-           (let [candidate-terms (terms (candidate-text candidate))
-                 direct (set/intersection (:query-terms plan) candidate-terms)
+           (let [direct (candidate-direct-terms qterms candidate)
                  evidence (vec (structural-evidence plan candidate rank direct))
                  qualification (qualification-reasons plan evidence false)]
              {:rank rank

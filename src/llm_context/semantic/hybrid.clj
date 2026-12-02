@@ -802,6 +802,8 @@
                          (graph-read/production-caller-counts db candidate-ids))
          corpus-stats (when (= :hybrid retrieval-mode-value)
                         (graph-read/base-corpus-stats graph))
+         field-tokens-fn (when (= :hybrid retrieval-mode-value)
+                           (graph-read/field-tokens-lookup db))
          candidate-edges (when (= :hybrid retrieval-mode-value)
                            (graph-read/candidate-subgraph-edges
                             db (vec (distinct (concat (take 25 lexical-ids)
@@ -817,7 +819,7 @@
                                     (cond-> {:semantic-score-by-id sem-score-by-id
                                              :caller-counts caller-counts
                                              :corpus-stats corpus-stats
-                                             :field-tokens-fn #(graph-read/symbol-field-tokens-cached db %)
+                                             :field-tokens-fn field-tokens-fn
                                              :candidate-edges candidate-edges
                                              :router-strategy router-strategy
                                              :aggregate-symbol-ids aggregate-symbol-ids

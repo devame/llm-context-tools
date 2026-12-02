@@ -15,7 +15,8 @@
             [llm-context.parser.provider :as parser]
             [llm-context.source :as source]
             [llm-context.store :as store])
-  (:import [java.nio.file Files LinkOption Path]))
+  (:import [java.nio.file Files LinkOption Path]
+           [java.util ArrayList TreeMap]))
 
 (def overlay-version 3)
 
@@ -404,6 +405,18 @@
            :aggregates-by-owner aggregates-by-owner
            :overlay-counts overlay-counts
            :lexical-entries lex-entries
+           :lexical-stem-index
+           (delay
+             (let [entries (force lex-entries)
+                   tm (TreeMap.)]
+               (dotimes [idx (count entries)]
+                 (doseq [st (:search-stems (nth entries idx))]
+                   (let [^ArrayList bucket (or (.get tm st)
+                                               (let [a (ArrayList. 4)]
+                                                 (.put tm st a)
+                                                 a))]
+                     (.add bucket idx))))
+               tm))
            :lexical-entries-by-id
            (delay
              (into {}

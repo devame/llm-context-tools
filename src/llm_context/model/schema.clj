@@ -366,6 +366,8 @@
    :llm-context/janet-catalog-version {:db/valueType :db.type/string}
    :llm-context/semantic-document-version {:db/valueType :db.type/long}
    :llm-context/semantic-index-name {:db/valueType :db.type/string}
+   :llm-context/corpus-stats {:db/valueType :db.type/string
+                              :db/noindex true}
 
    ;; Operational semantic state is deliberately not assigned :entity/type.
    ;; Full graph replacement only retracts canonical graph entities, so the
