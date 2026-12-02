@@ -245,21 +245,34 @@
 (def ^:private ^java.util.concurrent.ConcurrentHashMap base-shas-cache
   (java.util.concurrent.ConcurrentHashMap.))
 
+(def ^:private in-flight-base-builds
+  (atom {}))
+
+(defn invalidate-base-shas-cache!
+  "Evict cached ready base SHAs for one repo or all repos."
+  ([] (.clear base-shas-cache))
+  ([data-dir repo-id]
+   (when (and data-dir repo-id)
+     (.remove base-shas-cache [(str data-dir) repo-id]))))
+
 (defn- ready-base-shas-on-disk [data-dir repo-id]
   (let [bases-root (paths/bases-dir data-dir repo-id)]
     (if-not (Files/isDirectory bases-root no-follow-links)
       []
-      (let [dir-mtime (try
-                        (.toInstant
-                         (.lastModifiedTime
-                          (Files/readAttributes
-                           bases-root
-                           java.nio.file.attribute.BasicFileAttributes
-                           no-follow-links)))
-                        (catch Throwable _ nil))
-            cache-key [(str data-dir) repo-id]
-            cached (.get base-shas-cache cache-key)]
-        (if (and cached dir-mtime (= dir-mtime (:mtime cached)))
+      (let [cache-key [(str data-dir) repo-id]
+            building? (pos? (long (get @in-flight-base-builds cache-key 0)))
+            dir-mtime (when-not building?
+                        (try
+                          (.toInstant
+                           (.lastModifiedTime
+                            (Files/readAttributes
+                             bases-root
+                             java.nio.file.attribute.BasicFileAttributes
+                             no-follow-links)))
+                          (catch Throwable _ nil)))
+            cached (when-not building?
+                     (.get base-shas-cache cache-key))]
+        (if (and (not building?) cached dir-mtime (= dir-mtime (:mtime cached)))
           (:shas cached)
           (let [shas (with-open [stream (Files/list bases-root)]
                        (->> (iterator-seq (.iterator stream))
@@ -276,13 +289,14 @@
                                         sha))))
                             sort
                             vec))]
-            (when dir-mtime
+            (when (and dir-mtime (not building?))
               (when (> (.size base-shas-cache) 256)
                 (.clear base-shas-cache))
               (.put base-shas-cache cache-key {:mtime dir-mtime :shas shas}))
             shas))))))
 
 (defn- update-repo-meta! [data-dir repo-id repo-info]
+  (invalidate-base-shas-cache! data-dir repo-id)
   (let [meta-path (paths/repo-meta-path data-dir repo-id)
         existing (or (read-edn-safe meta-path) {})
         shas (ready-base-shas-on-disk data-dir repo-id)
@@ -415,6 +429,7 @@
           :document-version doc-ver
           :semantic-imported? semantic-imported?
           :created-at (System/currentTimeMillis)})
+        (invalidate-base-shas-cache! data-dir repo-id)
         (cond-> {:repo-id repo-id
                  :base-sha base-sha
                  :source-path (str (:db-dir ws-proj))
@@ -463,45 +478,55 @@
   (locking (:writer-lock repo-entry)
     (let [data-dir (:data-dir registry)
           repo-id (:repo-id repo-entry)
+          build-key [(str data-dir) repo-id]
           existing-shas (ready-base-shas-on-disk data-dir repo-id)]
       (if (and (not force-rebuild?) (some #{target-sha} existing-shas))
         (open-base-handle! registry repo-entry target-sha workspace-root settings)
         (do
           ;; Close any existing warm handle before replacing files on disk.
           (close-base-handle! repo-entry target-sha)
-          (let [clean-git? (and (not= "working-tree" target-sha)
-                                (git/git-repo? workspace-root))
-                temp-tree (when clean-git?
-                            (git/extract-tree-to-temp! workspace-root target-sha))
-                source-root (or temp-tree (paths/canonical-path workspace-root))
-                reader (when-not temp-tree
-                         (make-source-reader repo-entry target-sha workspace-root))
-                batch-reader (when-not temp-tree
-                               (make-source-batch-reader repo-entry target-sha workspace-root))
-                proj (base-project-context data-dir repo-id target-sha source-root reader batch-reader)
-                cfg (base-config data-dir repo-id target-sha settings)]
-            (try
-              (when force-rebuild?
-                (delete-tree! (paths/base-db-dir data-dir repo-id target-sha))
-                (delete-tree! (.resolve (paths/base-state-dir data-dir repo-id target-sha)
-                                        "analysis-staging")))
-              (paths/ensure-dir-0700! (paths/base-dir data-dir repo-id target-sha))
-              (paths/ensure-dir-0700! (paths/base-semantic-dir data-dir repo-id target-sha))
-              (let [result (full/analyze! proj cfg progress-fn)]
-                (write-edn-atomic!
-                 (paths/base-semantic-meta-path data-dir repo-id target-sha)
-                 {:status :ready
-                  :repo-id repo-id
-                  :base-sha target-sha
-                  :index-name (get-in cfg [:semantic :lateon-code :index-name])
-                  :document-version (get-in cfg [:semantic :lateon-code :document-version] 5)
-                  :created-at (System/currentTimeMillis)})
-                (update-repo-meta! data-dir repo-id @(:repo-info repo-entry))
-                {:handle (open-base-handle! registry repo-entry target-sha workspace-root settings)
-                 :analysis-result result})
-              (finally
-                (when temp-tree
-                  (delete-tree! temp-tree))))))))))
+          (swap! in-flight-base-builds update build-key (fnil inc 0))
+          (invalidate-base-shas-cache! data-dir repo-id)
+          (try
+            (let [clean-git? (and (not= "working-tree" target-sha)
+                                  (git/git-repo? workspace-root))
+                  temp-tree (when clean-git?
+                              (git/extract-tree-to-temp! workspace-root target-sha))
+                  source-root (or temp-tree (paths/canonical-path workspace-root))
+                  reader (when-not temp-tree
+                           (make-source-reader repo-entry target-sha workspace-root))
+                  batch-reader (when-not temp-tree
+                                 (make-source-batch-reader repo-entry target-sha workspace-root))
+                  proj (base-project-context data-dir repo-id target-sha source-root reader batch-reader)
+                  cfg (base-config data-dir repo-id target-sha settings)]
+              (try
+                (when force-rebuild?
+                  (delete-tree! (paths/base-db-dir data-dir repo-id target-sha))
+                  (delete-tree! (.resolve (paths/base-state-dir data-dir repo-id target-sha)
+                                          "analysis-staging")))
+                (paths/ensure-dir-0700! (paths/base-dir data-dir repo-id target-sha))
+                (paths/ensure-dir-0700! (paths/base-semantic-dir data-dir repo-id target-sha))
+                (let [result (full/analyze! proj cfg progress-fn)]
+                  (write-edn-atomic!
+                   (paths/base-semantic-meta-path data-dir repo-id target-sha)
+                   {:status :ready
+                    :repo-id repo-id
+                    :base-sha target-sha
+                    :index-name (get-in cfg [:semantic :lateon-code :index-name])
+                    :document-version (get-in cfg [:semantic :lateon-code :document-version] 5)
+                    :created-at (System/currentTimeMillis)})
+                  (update-repo-meta! data-dir repo-id @(:repo-info repo-entry))
+                  {:handle (open-base-handle! registry repo-entry target-sha workspace-root settings)
+                   :analysis-result result})
+                (finally
+                  (when temp-tree
+                    (delete-tree! temp-tree)))))
+            (finally
+              (swap! in-flight-base-builds
+                     (fn [m]
+                       (let [n (dec (long (get m build-key 1)))]
+                         (if (pos? n) (assoc m build-key n) (dissoc m build-key)))))
+              (invalidate-base-shas-cache! data-dir repo-id))))))))
 
 (defn resolve-base!
   "Resolve or build the base snapshot handle for workspace-root."

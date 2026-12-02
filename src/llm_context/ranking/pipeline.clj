@@ -68,6 +68,7 @@
             terms (vec (or query-terms (lexical/query-terms pos-term)))
             idf-weights (lexical/corpus-idf corpus-stats terms)
             matcher (lexical/prepare-query-matcher term)
+            container-term-count (count (lexical/query-terms term))
             norm-needle (:norm matcher)
             single-token? (:single-token? matcher)
             ft-fn (or field-tokens-fn lexical/symbol-field-tokens)
@@ -132,7 +133,7 @@
                           score (if (or exact? lit?)
                                   blended
                                   (->> blended
-                                       (hybrid/container-damping term false cand)
+                                       (hybrid/container-damping-for-count container-term-count false cand)
                                        (hybrid/alias-damping false cand)))]
                       (assoc cand ::tier tier ::score score))))
              (sort-by (juxt ::tier (comp - ::score) :qualified-name))

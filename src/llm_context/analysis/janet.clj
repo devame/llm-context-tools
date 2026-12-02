@@ -33,10 +33,10 @@
   (remove #(= "comment" (:type %)) (:children node)))
 
 (defn- text
-  [source-bytes node]
-  (let [start (min (alength source-bytes) (:start-byte node))
-        end (min (alength source-bytes) (:end-byte node))]
-    (String. source-bytes start (max 0 (- end start))
+  [^bytes source-bytes node]
+  (let [start (int (min (alength source-bytes) (:start-byte node)))
+        end (int (min (alength source-bytes) (:end-byte node)))]
+    (String. source-bytes start (int (max 0 (- end start)))
              StandardCharsets/UTF_8)))
 
 (defn- strip-backtick-delimiters [s]
@@ -306,7 +306,7 @@
         {:signature sig
          :doc doc
          :literals (literals/join-distinctive-literals raw-lits)
-         :body-terms (literals/extract-body-terms (text source-bytes node) doc)})
+         :body-terms (literals/extract-body-terms (text source-bytes node) doc {:syntax :janet})})
       (let [meta-nodes (butlast children)
             doc (or (some #(docstring-node-text source-bytes %) meta-nodes)
                     pre-doc)
@@ -317,7 +317,7 @@
         {:signature nil
          :doc doc
          :literals (literals/join-distinctive-literals raw-lits)
-         :body-terms (literals/extract-body-terms (text source-bytes node) doc)}))))
+         :body-terms (literals/extract-body-terms (text source-bytes node) doc {:syntax :janet})}))))
 
 (defn- definition-symbol
   ([file module source-bytes node name-node]
@@ -665,7 +665,7 @@
                           :janet-1.41.2-catalog node target)
 
                (and (contains? jpm-dsl-forms target)
-                    (jpm-project-module? (:module-name context)))
+                    (:jpm-project? context))
                (reference kind owner target :external
                           :janet-jpm-dsl node target)
 
@@ -995,6 +995,7 @@
         frames [module-frame]
         base-context {:source-bytes source-bytes
                       :module-name module-name
+                      :jpm-project? (jpm-project-module? module-name)
                       :modules modules
                       :exports exports
                       :facts facts}]
@@ -1054,21 +1055,23 @@
                                [module-name (module-exports definitions)]))
                         valid)
           outputs
-          (mapv
-           (fn [{:keys [input file parse-error?] :as parsed-file}]
-             (if parse-error?
-               {:file file
-                :entities []
-                :diagnostics
-                [{:level :warning
-                  :kind :parse-error
-                  :file (:relative-path input)
-                  :message
-                  "Janet parse failed; preserving the last complete semantic snapshot"}]
-                :status :malformed
-                :preserve? true}
-               (analyze-valid-file parsed-file modules exports)))
-           parsed)]
+          (let [analyze-parsed
+                (fn [{:keys [input file parse-error?] :as parsed-file}]
+                  (if parse-error?
+                    {:file file
+                     :entities []
+                     :diagnostics
+                     [{:level :warning
+                       :kind :parse-error
+                       :file (:relative-path input)
+                       :message
+                       "Janet parse failed; preserving the last complete semantic snapshot"}]
+                     :status :malformed
+                     :preserve? true}
+                    (analyze-valid-file parsed-file modules exports)))]
+            (if (> (count parsed) 8)
+              (vec (pmap analyze-parsed parsed))
+              (mapv analyze-parsed parsed)))]
       {:catalog-version catalog-version
        :outputs outputs
        :diagnostics []})))

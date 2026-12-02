@@ -170,6 +170,7 @@
        (delete-tree! (Paths/get path (make-array String 0)))
        (swap! affected-repos conj repo-id))
      (doseq [repo-id @affected-repos]
+       (repo/invalidate-base-shas-cache! data-dir repo-id)
        (let [meta-path (paths/repo-meta-path data-dir repo-id)
              existing (or (repo/read-edn-safe meta-path) {})
              remaining-bases (mapv #(str (.getFileName ^Path %))
@@ -226,6 +227,7 @@
                                                 :remote-name :remote-url])
                         {:base-shas shas
                          :updated-at (System/currentTimeMillis)}))
+                (repo/invalidate-base-shas-cache! data-dir repo-id)
                 imported)
               (finally
                 (.close ^Closeable local-graph)))))))))

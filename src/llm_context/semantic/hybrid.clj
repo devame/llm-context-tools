@@ -107,11 +107,19 @@
                                 (double (or caller-centrality 0.0))))}
     {:priv-mult 1.0 :centrality-mult 1.0}))
 
+(defn- resolve-weights [weights]
+  (cond
+    (nil? weights) default-ranking-weights
+    (or (identical? weights default-ranking-weights)
+        (::resolved-weights (meta weights))) weights
+    :else (with-meta (merge default-ranking-weights weights)
+            {::resolved-weights true})))
+
 (defn score-stage1-features
   "Compute the Stage-1 pre-propagation candidate score for `features` under
   `weights` (merged onto `default-ranking-weights`)."
   [weights features]
-  (let [rw (merge default-ranking-weights weights)
+  (let [rw (resolve-weights weights)
         tier (long (or (:tier features) 2))
         exact? (zero? tier)
         lit? (= 1 tier)
@@ -161,6 +169,39 @@
               (* (double (:shape-weight rw)) shape-bonus))))
       base-rrf)))
 
+(defn- score-tier2-values
+  [rw score-aware? prose-query? flow-strategy? has-caller-counts? private?
+   caller-centrality stage1-score ppr-score hub-score prf-score set-eligible?
+   contrastive-penalty? term-count container? alias?]
+  (let [{:keys [priv-mult centrality-mult]}
+        (caller-multipliers rw score-aware? false false
+                            has-caller-counts? private? caller-centrality)
+        prop-mult (if flow-strategy? constants/flow-propagation-multiplier 1.0)
+        prop-bonus (if score-aware?
+                     (* priv-mult centrality-mult prop-mult
+                        (+ (* (double (:ppr-weight rw)) (double ppr-score))
+                           (* (double (:hub-weight rw)) (double hub-score))))
+                     0.0)
+        prf-bonus (if score-aware?
+                    (* priv-mult centrality-mult (double (:prf-weight rw)) (double prf-score))
+                    0.0)
+        set-bonus (if (and score-aware? set-eligible?)
+                    (* priv-mult centrality-mult (double (:set-bonus-weight rw)))
+                    0.0)
+        contrastive-mult (if (and score-aware? contrastive-penalty?)
+                           (double (:contrastive-damp rw))
+                           1.0)
+        augmented (* contrastive-mult (+ (double stage1-score) prop-bonus prf-bonus set-bonus))
+        container-mult (if (and container? (> (long term-count) 1))
+                         (double (if (> (long term-count) 2)
+                                   (:container-damp-prose rw)
+                                   (:container-damp-short rw)))
+                         1.0)
+        alias-mult (if alias?
+                     (double (:alias-damp rw))
+                     1.0)]
+    (* alias-mult (* container-mult augmented))))
+
 (defn score-tier2-features
   "Compute the final Tier-2/Stage-2 score from `--explain` style `features`
   under `weights` (merged onto `default-ranking-weights`). Locks Tier 0/1 to
@@ -172,48 +213,37 @@
     (if (or exact? lit?)
       (double (or (:stage1-score features)
                   (score-stage1-features weights features)))
-      (let [rw (merge default-ranking-weights weights)
+      (let [rw (resolve-weights weights)
             score-aware? (if (contains? features :score-aware?)
                            (boolean (:score-aware? features))
                            true)
             prose-query? (boolean (:prose-query? features))
             flow-strategy? (boolean (:flow-strategy? features))
-            {:keys [priv-mult centrality-mult]}
-            (caller-multipliers rw score-aware? false false
-                                (:has-caller-counts? features)
-                                (:private? features)
-                                (:caller-centrality features))
-            stage1-score (double (or (:stage1-score features)
-                                     (score-stage1-features rw features)))
-            ppr-score (double (or (:ppr features) 0.0))
-            hub-score (double (or (:hub features) 0.0))
-            prf-score (double (or (:prf features) 0.0))
-            prop-mult (if flow-strategy? constants/flow-propagation-multiplier 1.0)
-            prop-bonus (if score-aware?
-                         (* priv-mult centrality-mult prop-mult
-                            (+ (* (double (:ppr-weight rw)) ppr-score)
-                               (* (double (:hub-weight rw)) hub-score)))
-                         0.0)
-            prf-bonus (if score-aware?
-                        (* priv-mult centrality-mult (double (:prf-weight rw)) prf-score)
-                        0.0)
-            set-bonus (if (and score-aware? (:set-eligible? features))
-                        (* priv-mult centrality-mult (double (:set-bonus-weight rw)))
-                        0.0)
-            contrastive-mult (if (and score-aware? (:contrastive-penalty? features))
-                               (double (:contrastive-damp rw))
-                               1.0)
-            augmented (* contrastive-mult (+ stage1-score prop-bonus prf-bonus set-bonus))
-            term-count (long (or (:term-count features) (if prose-query? 3 1)))
-            container-mult (if (and (:container? features) (> term-count 1))
-                             (double (if (> term-count 2)
-                                       (:container-damp-prose rw)
-                                       (:container-damp-short rw)))
-                             1.0)
-            alias-mult (if (:alias? features)
-                         (double (:alias-damp rw))
-                         1.0)]
-        (* alias-mult (* container-mult augmented))))))
+            stage1-score (or (:stage1-score features)
+                             (score-stage1-features rw features))
+            term-count (long (or (:term-count features) (if prose-query? 3 1)))]
+        (score-tier2-values
+         rw score-aware? prose-query? flow-strategy?
+         (:has-caller-counts? features) (:private? features) (:caller-centrality features)
+         stage1-score (or (:ppr features) 0.0) (or (:hub features) 0.0)
+         (or (:prf features) 0.0) (:set-eligible? features)
+         (:contrastive-penalty? features) term-count
+         (:container? features) (:alias? features))))))
+
+(defn container-damping-for-count
+  "Apply coarse namespace/module damping using a precomputed query term count."
+  ([term-count exact? symbol score]
+   (container-damping-for-count term-count exact? symbol score default-ranking-weights))
+  ([term-count exact? symbol score weights]
+   (if (and (not exact?)
+            (> (long term-count) 1)
+            (contains? container-kinds (:kind symbol)))
+     (let [rw (resolve-weights weights)]
+       (* (double (if (> (long term-count) 2)
+                    (:container-damp-prose rw)
+                    (:container-damp-short rw)))
+          (double score)))
+     (double score))))
 
 (defn container-damping
   "Multiply scores of coarse namespace/module containers by 0.85 on 2-term
@@ -221,16 +251,7 @@
   ([term exact? symbol score]
    (container-damping term exact? symbol score default-ranking-weights))
   ([term exact? symbol score weights]
-   (let [term-count (count (lexical/query-terms term))]
-     (if (and (not exact?)
-              (> term-count 1)
-              (contains? container-kinds (:kind symbol)))
-       (let [prose-damp (double (or (:container-damp-prose weights)
-                                    (:container-damp-prose default-ranking-weights)))
-             short-damp (double (or (:container-damp-short weights)
-                                    (:container-damp-short default-ranking-weights)))]
-         (* (if (> term-count 2) prose-damp short-damp) (double score)))
-       (double score)))))
+   (container-damping-for-count (count (lexical/query-terms term)) exact? symbol score weights)))
 
 (defn reexport-alias?
   "True for a thin var re-export alias enriched with sibling alias metadata."
@@ -367,7 +388,12 @@
           caller-counts (:caller-counts opts)
           router-strategy (:router-strategy opts)
           aggregate-symbol-ids (set (:aggregate-symbol-ids opts))
-          rw (merge default-ranking-weights (:ranking-weights opts))
+          rw (if-let [custom (:ranking-weights opts)]
+               (if (seq custom)
+                 (with-meta (merge default-ranking-weights custom)
+                   {::resolved-weights true})
+                 default-ranking-weights)
+               default-ranking-weights)
           include-features? (boolean (:include-features? opts))
           score-aware? (boolean (and opts (seq lex-keys) (seq sem-keys) (seq sem-score-by-id)))
           all-keys (distinct (concat lex-keys sem-keys))
@@ -477,7 +503,7 @@
                                        (lexical/literal-specificity lit-count enriched))
                                     0.0)
                    lit-bonus (+ (* constants/hybrid-lit-repeat-step
-                                   (min constants/lexical-lit-repeat-cap
+                                   (min constants/hybrid-lit-repeat-cap
                                         (max 0 (dec lit-count))))
                                 verbatim-lit-bonus
                                 lit-spec-bonus)
@@ -605,35 +631,43 @@
                                                           (not (matches-positive-name? terms ft))))))
                         container? (boolean (contains? container-kinds (:kind enriched)))
                         alias? (reexport-alias? enriched)
-                        features {:tier tier
-                                  :lex-rrf (:lex-rrf entry)
-                                  :sem-rrf (:sem-rrf entry)
-                                  :lex-factor (:lex-factor entry)
-                                  :lit-bonus (:lit-bonus entry)
-                                  :bm25f (:bm25f entry)
-                                  :norm-bm25f (:norm-bm25f entry)
-                                  :field-cov (double field-cov)
-                                  :sem-raw (:sem-raw entry)
-                                  :cal-sem (:cal-sem entry)
-                                  :ppr ppr-score
-                                  :hub hub-score
-                                  :prf prf-score
-                                  :shape-bonus (double shape-bonus)
-                                  :prod-callers (:prod-callers entry)
-                                  :caller-centrality (:caller-centrality entry)
-                                  :has-caller-counts? (:has-caller-counts? entry)
-                                  :private? (boolean (:private? enriched))
-                                  :container? container?
-                                  :alias? alias?
-                                  :contrastive-penalty? contrastive-penalty?
-                                  :set-eligible? set-eligible?
-                                  :prose-query? (boolean prose-query?)
-                                  :lookup-strategy? (boolean lookup-strategy?)
-                                  :flow-strategy? (boolean flow-strategy?)
-                                  :term-count full-term-count
-                                  :score-aware? (boolean score-aware?)
-                                  :stage1-score (double stage1-score)}
-                        score (score-tier2-features rw features)]
+                        score (if (or exact? lit?)
+                                (double stage1-score)
+                                (score-tier2-values
+                                 rw score-aware? prose-query? flow-strategy?
+                                 (:has-caller-counts? entry) (:private? enriched)
+                                 (:caller-centrality entry) stage1-score
+                                 ppr-score hub-score prf-score set-eligible?
+                                 contrastive-penalty? full-term-count container? alias?))
+                        features (when include-features?
+                                   {:tier tier
+                                    :lex-rrf (:lex-rrf entry)
+                                    :sem-rrf (:sem-rrf entry)
+                                    :lex-factor (:lex-factor entry)
+                                    :lit-bonus (:lit-bonus entry)
+                                    :bm25f (:bm25f entry)
+                                    :norm-bm25f (:norm-bm25f entry)
+                                    :field-cov (double field-cov)
+                                    :sem-raw (:sem-raw entry)
+                                    :cal-sem (:cal-sem entry)
+                                    :ppr ppr-score
+                                    :hub hub-score
+                                    :prf prf-score
+                                    :shape-bonus (double shape-bonus)
+                                    :prod-callers (:prod-callers entry)
+                                    :caller-centrality (:caller-centrality entry)
+                                    :has-caller-counts? (:has-caller-counts? entry)
+                                    :private? (boolean (:private? enriched))
+                                    :container? container?
+                                    :alias? alias?
+                                    :contrastive-penalty? contrastive-penalty?
+                                    :set-eligible? set-eligible?
+                                    :prose-query? (boolean prose-query?)
+                                    :lookup-strategy? (boolean lookup-strategy?)
+                                    :flow-strategy? (boolean flow-strategy?)
+                                    :term-count full-term-count
+                                    :score-aware? (boolean score-aware?)
+                                    :stage1-score (double stage1-score)})]
                     (cond-> (assoc enriched
                                    :matched-by (matched-sources k lex-set sem-set)
                                    :score score

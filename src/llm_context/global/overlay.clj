@@ -181,9 +181,10 @@
   "Compute exact tombstoned symbol IDs, edge EIDs, and entity counts from base-db."
   ([base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids]
    (tombstoned-base-info base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids nil))
-  ([base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids precomputed]
-   (let [{:keys [file-eids sym-rows]}
-         (or precomputed (tombstoned-symbol-rows base-db tombstone-file-ids))
+        sym-rows (or precomputed
+                     (tombstoned-symbol-rows base-db tombstone-file-ids))
+        file-eids (:file-eids sym-rows)
+        sym-rows (:sym-rows sym-rows)
         file-langs (frequencies
                     (map second
                          (when (seq file-eids)
@@ -191,23 +192,15 @@
                                   :in $ [?f ...]
                                   :where [?f :file/language ?lang]]
                                 base-db file-eids))))
-        sym-rows (if (seq file-eids)
-                   (d/q '[:find ?s ?sid ?kind
-                          :in $ [?f ...]
-                          :where
-                          [?s :symbol/file ?f]
-                          [?s :symbol/id ?sid]
-                          [?s :symbol/kind ?kind]]
-                        base-db file-eids)
-                   [])
         tombstone-sym-eids (mapv first sym-rows)
         tombstone-sym-ids (set (map second sym-rows))
         removed-symbol-ids (set/difference tombstone-sym-ids overlay-symbol-ids)
         removed-sym-eids (if (seq removed-symbol-ids)
-                           (d/q '[:find [?s ...]
-                                  :in $ [?sid ...]
-                                  :where [?s :symbol/id ?sid]]
-                                base-db (vec removed-symbol-ids))
+                           (into []
+                                 (keep (fn [[s sid _]]
+                                         (when (contains? removed-symbol-ids sid)
+                                           s)))
+                                 sym-rows)
                            [])
         sym-kinds (frequencies (map #(nth % 2) sym-rows))
         edges-from (if (seq tombstone-sym-eids)
@@ -356,8 +349,9 @@
                         :members (get members-by-agg (:aggregate/id a) [])}])))
              (group-by first)
              (into {} (map (fn [[k vs]] [k (->> vs (map second) (sort-by :id) vec)]))))
-        base-topic-ids (set (d/q '[:find [?tid ...] :where [_ :topic/id ?tid]] base-db))
-        new-topic-count (count (remove #(contains? base-topic-ids (:topic/id %)) raw-topics))
+        new-topic-count (if (seq raw-topics)
+                          (count (remove #(d/entid base-db [:topic/id (:topic/id %)]) raw-topics))
+                          0)
         overlay-counts {:entity-counts
                         {:entity.type/file (count files)
                          :entity.type/symbol (count raw-symbols)

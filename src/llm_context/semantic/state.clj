@@ -106,10 +106,8 @@
     []))
 
 (defn- eid-by [db attribute value]
-  (d/q '[:find ?entity .
-         :in $ ?attribute ?value
-         :where [?entity ?attribute ?value]]
-       db attribute value))
+  (when (some? value)
+    (d/entid db [attribute value])))
 
 (defn- retract-present [entity attributes]
   (keep (fn [attribute]
@@ -356,15 +354,16 @@
           candidates
           (d/q
            (conj
-            '[:find ?entity ?available ?id
+            '[:find ?entity ?available ?file-id ?id
               :in $ ?provider ?now
               :where
               [?entity :semantic.job/provider ?provider]
               [?entity :semantic.job/status :pending]
               [?entity :semantic.job/available-at ?available]
               [(<= ?available ?now)]
+              [?entity :semantic.job/file-id ?file-id]
               [?entity :semantic.job/id ?id]
-              :order-by [?available :asc ?id :asc]
+              :order-by [?available :asc ?file-id :asc ?id :asc]
               :limit]
             (long limit))
            (d/db conn) provider now)
@@ -875,18 +874,36 @@
 (defn failure-records
   "Return operator-facing terminal failures with graph file paths."
   [graph provider]
-  (let [db (store/database graph)]
-    (->> (job-records graph provider)
-         (filter #(= :failed (:semantic.job/status %)))
+  (let [db (store/database graph)
+        failed-eids (d/q '[:find [?e ...]
+                           :in $ ?provider
+                           :where
+                           [?e :semantic.job/provider ?provider]
+                           [?e :semantic.job/status :failed]]
+                         db provider)
+        jobs (if (seq failed-eids) (pull-many db failed-eids) [])
+        file-ids (into [] (comp (keep :semantic.job/file-id) (distinct)) jobs)
+        paths-by-id (if (seq file-ids)
+                      (into {}
+                            (d/q '[:find ?fid ?path
+                                   :in $ [?fid ...]
+                                   :where
+                                   [?f :file/id ?fid]
+                                   [?f :file/path ?path]]
+                                 db file-ids))
+                      {})]
+    (->> jobs
+         (sort-by (juxt :semantic.job/updated-at :semantic.job/id))
          (mapv
           (fn [job]
-            {:symbol-id (:semantic.job/symbol-id job)
-             :file-id (:semantic.job/file-id job)
-             :file (graph-read/file-path db (:semantic.job/file-id job))
-             :operation (:semantic.job/operation job)
-             :attempts (:semantic.job/attempts job)
-             :timestamp (:semantic.job/updated-at job)
-             :last-error (:semantic.job/last-error job)})))))
+            (let [fid (:semantic.job/file-id job)]
+              {:symbol-id (:semantic.job/symbol-id job)
+               :file-id fid
+               :file (get paths-by-id fid)
+               :operation (:semantic.job/operation job)
+               :attempts (:semantic.job/attempts job)
+               :timestamp (:semantic.job/updated-at job)
+               :last-error (:semantic.job/last-error job)}))))))
 
 (defn dirty-details
   "Return deferred file markers and their last durable reconciliation state."

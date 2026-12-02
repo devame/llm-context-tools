@@ -313,39 +313,49 @@
     "ctx" "env" "obj" "src" "dst" "out" "inp"})
 
 (defn- clean-body-for-terms
-  [^String source-text exclude-doc]
-  (let [n (.length source-text)
-        sb (StringBuilder. n)]
-    (loop [i 0
-           skipped-doc? (if (nil? exclude-doc) true false)]
-      (if (>= i n)
-        (str sb)
-        (let [ch (.charAt source-text i)]
-          (cond
-            (= ch \\)
-            (do (.append sb \space)
-                (recur (min n (+ i 2)) skipped-doc?))
+  ([^String source-text exclude-doc]
+   (clean-body-for-terms source-text exclude-doc :clojure))
+  ([^String source-text exclude-doc syntax]
+   (let [n (.length source-text)
+         sb (StringBuilder. n)
+         janet? (= :janet syntax)]
+     (loop [i 0
+            skipped-doc? (if (nil? exclude-doc) true false)]
+       (if (>= i n)
+         (str sb)
+         (let [ch (.charAt source-text i)]
+           (cond
+             (or (and janet? (= ch \#))
+                 (and (not janet?) (= ch \;)))
+             (let [nl (.indexOf source-text (int \newline) i)
+                   end (if (neg? nl) n (inc nl))]
+               (.append sb source-text i end)
+               (recur end skipped-doc?))
 
-            (and (= ch \#) (< (inc i) n) (= \" (.charAt source-text (inc i))))
-            (do (.append sb \space)
-                (recur (skip-regex-literal source-text (+ i 2)) skipped-doc?))
+             (and (not janet?) (= ch \\))
+             (do (.append sb \space)
+                 (recur (min n (+ i 2)) skipped-doc?))
 
-            (= ch \")
-            (let [[s next-i] (read-quoted-string source-text (inc i))]
-              (.append sb \space)
-              (if (and (not skipped-doc?) (= s exclude-doc))
-                (recur next-i true)
-                (do
-                  (when (and (string? s)
-                             (not (str/starts-with? s "http://"))
-                             (not (str/starts-with? s "https://")))
-                    (.append sb s)
-                    (.append sb \space))
-                  (recur next-i skipped-doc?))))
+             (and (not janet?) (= ch \#) (< (inc i) n) (= \" (.charAt source-text (inc i))))
+             (do (.append sb \space)
+                 (recur (skip-regex-literal source-text (+ i 2)) skipped-doc?))
 
-            :else
-            (do (.append sb ch)
-                (recur (inc i) skipped-doc?))))))))
+             (= ch \")
+             (let [[s next-i] (read-quoted-string source-text (inc i))]
+               (.append sb \space)
+               (if (and (not skipped-doc?) (= s exclude-doc))
+                 (recur next-i true)
+                 (do
+                   (when (and (string? s)
+                              (not (str/starts-with? s "http://"))
+                              (not (str/starts-with? s "https://")))
+                     (.append sb s)
+                     (.append sb \space))
+                   (recur next-i skipped-doc?))))
+
+             :else
+             (do (.append sb ch)
+                 (recur (inc i) skipped-doc?)))))))))
 
 (defn- extract-body-terms*
   [cleaned]
@@ -379,7 +389,8 @@
   identifiers, inline comments) from `source-text`, excluding `exclude-doc`,
   stop-words, and boilerplate. Preserves source order and caps per-term TF at
   3 and total emitted tokens at 64."
-  ([source-text] (extract-body-terms source-text nil))
-  ([source-text exclude-doc]
+  ([source-text] (extract-body-terms source-text nil nil))
+  ([source-text exclude-doc] (extract-body-terms source-text exclude-doc nil))
+  ([source-text exclude-doc opts]
    (when (string? source-text)
-     (extract-body-terms* (clean-body-for-terms source-text exclude-doc)))))
+     (extract-body-terms* (clean-body-for-terms source-text exclude-doc (:syntax opts :clojure))))))

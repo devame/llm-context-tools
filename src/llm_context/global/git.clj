@@ -618,29 +618,42 @@
                                     ^java.util.List
                                     ["git" "-C" (str (paths/canonical-path workspace-root))
                                      "cat-file" "--batch"])
-                                   .start)]
-          (with-open [out (.getOutputStream process)]
-            (doseq [rel rels]
-              (.write out (.getBytes (str sha ":" rel "\n") StandardCharsets/UTF_8)))
-            (.flush out))
-          (let [bis (BufferedInputStream. (.getInputStream process) 65536)
-                result (reduce (fn [acc rel]
-                                 (if-let [header (read-batch-header-line bis)]
-                                   (let [parts (str/split header #" ")]
-                                     (if (and (>= (count parts) 3)
-                                              (= "blob" (nth parts 1)))
-                                       (let [size (Long/parseLong (nth parts 2))
-                                             bytes (.readNBytes bis (int size))
-                                             _ (.read bis)]
-                                         (if (= (alength bytes) (int size))
-                                           (assoc acc rel bytes)
-                                           acc))
-                                       acc))
-                                   acc))
-                               {}
-                               rels)]
-            (.waitFor process git-timeout-seconds TimeUnit/SECONDS)
-            (when (.isAlive process)
-              (.destroyForcibly process))
-            result))
+                                   .start)
+              writer-fut (future
+                           (try
+                             (with-open [out (java.io.BufferedOutputStream.
+                                              (.getOutputStream process) 65536)]
+                               (doseq [rel rels]
+                                 (.write out (.getBytes (str sha ":" rel "\n") StandardCharsets/UTF_8)))
+                               (.flush out))
+                             (catch Throwable _ nil)))
+              stderr-fut (future
+                           (try
+                             (with-open [err (.getErrorStream process)]
+                               (.transferTo err (java.io.OutputStream/nullOutputStream)))
+                             (catch Throwable _ nil)))]
+          (try
+            (let [bis (BufferedInputStream. (.getInputStream process) 65536)
+                  result (reduce (fn [acc rel]
+                                   (if-let [header (read-batch-header-line bis)]
+                                     (let [parts (str/split header #" ")]
+                                       (if (and (>= (count parts) 3)
+                                                (= "blob" (nth parts 1)))
+                                         (let [size (Long/parseLong (nth parts 2))
+                                               bytes (.readNBytes bis (int size))
+                                               _ (.read bis)]
+                                           (if (= (alength bytes) (int size))
+                                             (assoc acc rel bytes)
+                                             acc))
+                                         acc))
+                                     acc))
+                                 {}
+                                 rels)]
+              (.waitFor process git-timeout-seconds TimeUnit/SECONDS)
+              result)
+            (finally
+              (when (.isAlive process)
+                (.destroyForcibly process))
+              @writer-fut
+              @stderr-fut)))
         (catch Throwable _ {})))))

@@ -118,7 +118,11 @@
         smi (nvidia-smi-info)
         wsl? (Files/exists (Paths/get "/dev/dxg" (make-array String 0))
                            (make-array LinkOption 0))
-        checks {:device-visible? (cuda-device-visible?)
+        device-visible? (or wsl?
+                            (Files/exists (Paths/get "/dev/nvidia0" (make-array String 0))
+                                          (make-array LinkOption 0))
+                            (some? smi))
+        checks {:device-visible? device-visible?
                 :driver-present? (some? smi)
                 :driver-compatible? (and smi
                                          (version-at-least?

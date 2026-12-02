@@ -211,8 +211,12 @@
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
                        :options {:quiet? true :local? true})
-        request (atom nil)]
-    (with-redefs [store/graph-state (constantly :incompatible)
+        request (atom nil)
+        cli-checked-graph? (atom false)
+        ran-full? (atom false)]
+    (with-redefs [store/graph-state (fn [_]
+                                     (reset! cli-checked-graph? true)
+                                     :incompatible)
                   service-client/request
                   (fn [_ payload options]
                     (reset! request [payload options])
@@ -221,8 +225,18 @@
                              :diagnostics []
                              :semantic {:enabled? false}}})]
       (is (zero? (cli/execute context "analyze" [])))
-      (is (= {:op :analyze :full? true} (first @request)))
-      (is (= 86400000 (:request-timeout (second @request)))))))
+      (is (false? @cli-checked-graph?))
+      (is (= {:op :analyze :full? false} (first @request)))
+      (is (= 86400000 (:request-timeout (second @request)))))
+    (with-redefs [service-client/request (constantly nil)
+                  store/graph-state (constantly :incompatible)
+                  analysis-full/analyze!
+                  (fn [_ _ _]
+                    (reset! ran-full? true)
+                    {:mode :full :files 1 :entities 2
+                     :diagnostics [] :semantic {:enabled? false}})]
+      (is (zero? (cli/execute context "analyze" [])))
+      (is (true? @ran-full?)))))
 
 (deftest local-analysis-publishes-durable-progress-when-no-service-owns-project
   (let [root (Files/createTempDirectory

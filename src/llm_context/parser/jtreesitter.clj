@@ -3,11 +3,11 @@
             [clojure.string :as str]
             [llm-context.parser.native-lookup :as native-lookup]
             [llm-context.parser.provider :as provider])
-  (:import [io.github.treesitter.jtreesitter Language Node Parser]
+  (:import [io.github.treesitter.jtreesitter Language Node Parser Tree]
            [java.io Closeable]
            [java.lang.foreign Arena SymbolLookup]
            [java.nio.file CopyOption Files LinkOption Path StandardCopyOption]
-           [java.util HashMap Map]
+           [java.util HashMap Map Optional]
            [java.util.concurrent ConcurrentLinkedQueue]))
 
 (def language-definitions
@@ -66,9 +66,10 @@
       (throw (ex-info (str "No packaged Tree-sitter grammar for " language)
                       {:language language
                        :supported (set (keys language-definitions))})))
-    (let [path (extract-library! native-directory library)
+    (let [^String sym symbol
+          path (extract-library! native-directory library)
           lookup (SymbolLookup/libraryLookup path arena)]
-      (Language/load lookup symbol))))
+      (Language/load lookup sym))))
 
 (declare node->map)
 
@@ -98,25 +99,26 @@
   provider/ParserProvider
   (supported-languages [_] (available-languages))
   (parse-source [_ language source]
-    (let [grammar (or (get @languages language)
-                      (get (swap! languages
-                                  #(if (contains? % language)
-                                     %
-                                     (assoc % language
-                                            (load-language arena native-directory language))))
-                           language))
+    (let [^Language grammar (or (get @languages language)
+                                (get (swap! languages
+                                            #(if (contains? % language)
+                                               %
+                                               (assoc % language
+                                                      (load-language arena native-directory language))))
+                                     language))
           ^Map tl-map (.get parsers-tl)
           ^Parser parser (or (.get tl-map language)
                              (let [p (Parser. grammar)]
                                (.put tl-map language p)
                                (.add all-parsers p)
-                               p))]
-      (with-open [tree (.orElseThrow (.parse parser source))]
+                               p))
+          ^String source-text source]
+      (with-open [^Tree tree (.orElseThrow ^Optional (.parse parser source-text))]
         (let [^Node root-node (.getRootNode tree)]
           {:language language
-           :source source
+           :source source-text
            :root (assoc (node->map root-node)
-                        :has-error? (.hasError root-node))}))))
+                        :has-error? (.hasError root-node))})))))
 
   Closeable
   (close [_]

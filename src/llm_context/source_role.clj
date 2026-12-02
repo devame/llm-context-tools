@@ -131,9 +131,6 @@
         {:requested :auto :resolved :production :reason :general-implementation-query})
       {:requested requested :resolved requested :reason :explicit-preference})))
 
-(defn- exact-result? [query result]
-  (lexical/exact-identifier-match? query result))
-
 (defn- preferred-role? [preference role]
   (case preference
     :production (= :production role)
@@ -146,32 +143,52 @@
   changed; fused and final ranks make policy ordering explicit."
   [results query requested overrides]
   (let [{:keys [resolved] :as resolution} (resolve-preference requested query)
-        annotated
-        (mapv (fn [rank result]
-                (assoc result
-                       :source-role (classify (:file result) overrides)
-                       :fused-rank rank))
-              (range 1 (inc (count results))) results)
-        [exact non-exact] ((juxt filter remove) #(exact-result? query %) annotated)
-        ordered-non-exact
-        (if (contains? #{:production :test} resolved)
-          (let [[preferred other]
-                ((juxt filter remove)
-                 #(preferred-role? resolved (:source-role %)) non-exact)]
-            (concat preferred other))
-          non-exact)
-        ordered (vec (concat exact ordered-non-exact))
-        final-results
-        (mapv (fn [rank result]
-                (cond-> (assoc result :final-rank rank)
-                  (not= rank (:fused-rank result))
-                  (assoc :ranking-reason
-                         (if (preferred-role? resolved (:source-role result))
-                           (keyword (str (name resolved) "-preferred"))
-                           :source-preference-demotion))))
-              (range 1 (inc (count ordered))) ordered)
-        role-counts (frequencies (map :source-role annotated))]
+        matcher (lexical/prepare-query-matcher query)
+        prefer? (contains? #{:production :test} resolved)
+        [exact-v pref-v other-v role-counts]
+        (loop [rank 1
+               s (seq results)
+               exact (transient [])
+               pref (transient [])
+               other (transient [])
+               rc (transient {})]
+          (if-not s
+            [(persistent! exact) (persistent! pref) (persistent! other) (persistent! rc)]
+            (let [result (first s)
+                  role (classify (:file result) overrides)
+                  annotated (assoc result :source-role role :fused-rank rank)
+                  exact? (lexical/exact-identifier-match?* matcher annotated)]
+              (recur (inc rank)
+                     (next s)
+                     (if exact? (conj! exact annotated) exact)
+                     (if (and (not exact?) prefer? (preferred-role? resolved role))
+                       (conj! pref annotated)
+                       pref)
+                     (if (and (not exact?) (not (and prefer? (preferred-role? resolved role))))
+                       (conj! other annotated)
+                       other)
+                     (assoc! rc role (inc (long (get rc role 0))))))))
+        ordered (into exact-v (concat pref-v other-v))
+        final-results (persistent!
+                       (reduce-kv
+                        (fn [acc idx result]
+                          (let [rank (inc idx)]
+                            (conj! acc
+                                   (cond-> (assoc result :final-rank rank)
+                                     (not= rank (:fused-rank result))
+                                     (assoc :ranking-reason
+                                            (if (preferred-role? resolved (:source-role result))
+                                              (keyword (str (name resolved) "-preferred"))
+                                              :source-preference-demotion))))))
+                        (transient [])
+                        ordered))
+        reordered? (loop [s1 (seq results)
+                          s2 (seq final-results)]
+                     (cond
+                       (and (nil? s1) (nil? s2)) false
+                       (not= (:id (first s1)) (:id (first s2))) true
+                       :else (recur (next s1) (next s2))))]
     {:results final-results
      :resolution resolution
      :role-counts role-counts
-     :reordered? (not= (mapv :id annotated) (mapv :id final-results))}))
+     :reordered? reordered?}))

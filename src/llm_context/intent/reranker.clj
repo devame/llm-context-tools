@@ -161,9 +161,14 @@
                        :returned (count encoded)})))
     (doseq [[entry embedding] (map vector missing-entries encoded)]
       (cache-put! cache (:key entry) embedding))
-    {:embeddings (mapv #(cache-get cache (:key %)) entries)
-     :cache-hits (- (count entries) (count missing-entries))
-     :cache-misses (count missing-entries)}))
+    (let [filled (persistent!
+                  (reduce (fn [acc [idx embedding]]
+                            (assoc! acc idx embedding))
+                          (transient (vec cached))
+                          (map vector missing-indexes encoded)))]
+      {:embeddings filled
+       :cache-hits (- (count entries) (count missing-entries))
+       :cache-misses (count missing-entries)})))
 
 (defn- z-stats [xs]
   (let [n (count xs)]
@@ -220,11 +225,13 @@
   (let [blend-w (or (:blend-weight settings) constants/reranker-default-blend-weight)
         preferred-role (:preferred-role settings)
         role-constrained? (contains? #{:production :test} preferred-role)
+        matcher (lexical/prepare-query-matcher query)
         strata
         (group-by
          (fn [c]
-           (let [exact? (lexical/exact-identifier-match? query c)
-                 lit? (and (not exact?) (lexical/exact-literal-match? query c))
+           (let [exact? (lexical/exact-identifier-match?* matcher c)
+                 lit? (and (not exact?)
+                           (pos? (lexical/exact-literal-match-count* matcher c)))
                  role-stratum (cond
                                 exact? 0
                                 (and role-constrained?

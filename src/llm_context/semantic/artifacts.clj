@@ -35,27 +35,37 @@
       (.transferTo input (java.io.OutputStream/nullOutputStream)))
     (.formatHex (HexFormat/of) (.digest digest))))
 
-(defn- verify-files [^Path directory files]
-  (reduce-kv
-   (fn [result filename expected]
-     (let [path (.resolve directory filename)]
-       (cond
-         (not (Files/isRegularFile path (make-array LinkOption 0)))
-         (update result :missing conj filename)
+(defn- verify-files
+  ([^Path directory files] (verify-files directory files {:verify-checksums? true}))
+  ([^Path directory files {:keys [verify-checksums?] :or {verify-checksums? true}}]
+   (reduce-kv
+    (fn [result filename expected]
+      (let [path (.resolve directory filename)]
+        (cond
+          (not (Files/isRegularFile path (make-array LinkOption 0)))
+          (update result :missing conj filename)
 
-         (not= expected (sha256 path))
-         (update result :mismatched conj filename)
+          (and (not verify-checksums?)
+               (not (pos? (Files/size path))))
+          (update result :mismatched conj filename)
 
-         :else result)))
-   {:missing [] :mismatched []}
-   files))
+          (and verify-checksums? (not= expected (sha256 path)))
+          (update result :mismatched conj filename)
+
+          :else result)))
+    {:missing [] :mismatched []}
+    files)))
 
 (defn verify-model
   "Return missing and mismatched files for the immutable LateOn directory."
-  [^Path directory]
-  (verify-files directory model-files))
+  ([^Path directory]
+   (verify-model directory {:verify-checksums? true}))
+  ([^Path directory opts]
+   (verify-files directory model-files opts)))
 
 (defn verify-query-router-model
   "Return missing and mismatched files for the immutable router directory."
-  [^Path directory]
-  (verify-files directory query-router-model-files))
+  ([^Path directory]
+   (verify-query-router-model directory {:verify-checksums? true}))
+  ([^Path directory opts]
+   (verify-files directory query-router-model-files opts)))

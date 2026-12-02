@@ -7,7 +7,8 @@
            [java.lang ProcessHandle]
            [java.net URI]
            [java.nio.file Files StandardCopyOption]
-           [java.security DigestInputStream MessageDigest]))
+           [java.security DigestInputStream MessageDigest]
+           [java.util HexFormat]))
 
 (def default-resource dependencies/default-resource)
 (def roles #{:semantic-retriever :query-router-reranker :answer-reader})
@@ -27,10 +28,8 @@
   (let [digest (MessageDigest/getInstance "SHA-256")]
     (with-open [input (DigestInputStream.
                        (BufferedInputStream. (io/input-stream source)) digest)]
-      (let [buffer (byte-array 65536)]
-        (loop []
-          (when-not (= -1 (.read input buffer)) (recur)))))
-    (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest digest)))))
+      (.transferTo input (java.io.OutputStream/nullOutputStream)))
+    (.formatHex (HexFormat/of) (.digest digest))))
 
 (defn- safe-relative-file? [value]
   (and (string? value)
@@ -114,11 +113,14 @@
   (str (str/replace base #"/$" "") "/" relative
        (when (str/starts-with? base "http") "?download=true")))
 
-(defn- copy-source! [source destination]
+(defn- copy-and-sha256! [source destination]
   (io/make-parents destination)
-  (with-open [input (io/input-stream source)]
-    (Files/copy input (.toPath ^File destination)
-                (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING]))))
+  (let [digest (MessageDigest/getInstance "SHA-256")]
+    (with-open [input (DigestInputStream.
+                       (BufferedInputStream. (io/input-stream source)) digest)]
+      (Files/copy input (.toPath ^File destination)
+                  (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING])))
+    (.formatHex (HexFormat/of) (.digest digest))))
 
 (defn install-package!
   [cache-root role package source-root]
@@ -132,8 +134,7 @@
                   source (if source-root
                            (io/file source-root relative)
                            (URI/create (source-url (:base-url package) relative)))]
-              (copy-source! source target)
-              (when-not (verified-file? target expected)
+              (when-not (= expected (copy-and-sha256! source target))
                 (throw (ex-info (str "Downloaded model checksum failed for " role "/" relative)
                                 {:exit-code 2 :role role :file relative})))))
           (io/make-parents (io/file destination ".keep"))
@@ -141,7 +142,6 @@
             (doseq [file (reverse (file-seq destination))] (.delete ^File file)))
           (Files/move (.toPath staging) (.toPath destination)
                       (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING])))))
-    (verify-package! destination package)
     {:model (:model package)
      :revision (:revision package)
      :format (:format package)

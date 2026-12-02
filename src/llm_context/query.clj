@@ -81,16 +81,17 @@
   and fuzzy full-text search on `symbol-names`, falling back to a normalized
   substring scan only for single-token mid-word fragments with zero FTS hits."
   [graph term limit]
-  (let [db (store/database graph)
-        limit (long (or limit 128))
-        trimmed (str/trim (or term ""))
-        norm-needle (lexical/normalize-identifier trimmed)
-        single-token? (and (not (str/blank? trimmed))
-                           (not (re-find #"\s" trimmed)))
-        fts-expr (symbol-name-fts-expr trimmed)
-        primary-rows
-        (when (and fts-expr (pos? limit))
-          (fulltext-or-literal
+  (let [trimmed (str/trim (or term ""))
+        limit (long (or limit 128))]
+    (if (or (str/blank? trimmed) (not (pos? limit)))
+      []
+      (let [db (store/database graph)
+            norm-needle (lexical/normalize-identifier trimmed)
+            single-token? (not (re-find #"\s" trimmed))
+            fts-expr (symbol-name-fts-expr trimmed)
+            primary-rows
+            (when fts-expr
+              (fulltext-or-literal
            #(graph-read/prepared-q
              db
              '[:find ?id ?name ?qualified ?platform ?score
@@ -136,7 +137,7 @@
              (sort-by (juxt :qualified-name :id))
              (take limit)
              vec)
-        []))))
+        [])))))
 
 (defn symbols
   "Find symbols by exact name, separator-normalized identifier, distinctive
@@ -144,7 +145,9 @@
   ([graph term]
    (symbols graph term 128))
   ([graph term limit]
-   (let [db (store/database graph)
+   (if (str/blank? term)
+     []
+     (let [db (store/database graph)
          candidate-limit (long (or limit 128))
          fetch-limit (min 320 (* 3 candidate-limit))
          {:keys [positive contrastive?]} (lexical/split-contrastive-query term)
@@ -320,7 +323,7 @@
   verbatim matches and collapsing dual-platform .cljc siblings."
   [db term limit]
   (let [variants (lexical/identifier-variants term)
-        raw (vec (distinct (mapcat #(graph-read/exact-symbols db % limit) variants)))]
+        raw (graph-read/exact-symbols-batch db variants limit)]
     (when (seq raw)
       (->> raw
            (sort-by (juxt (fn [s]
@@ -356,13 +359,9 @@
       (throw (ex-info "query outline requires a file path" {:exit-code 2})))
     (if (graph-read/exact-file-path? db norm)
       norm
-      (let [paths (->> (graph-read/files-by-path db) keys sort vec)
-            path-set (set paths)]
+      (let [paths (->> (graph-read/files-by-path db) keys sort vec)]
         (cond
-          (contains? path-set norm)
-          norm
-
-      (str/starts-with? norm "/")
+          (str/starts-with? norm "/")
       (let [abs-matches (filterv #(str/ends-with? norm (str "/" %)) paths)]
         (cond
           (= 1 (count abs-matches)) (first abs-matches)

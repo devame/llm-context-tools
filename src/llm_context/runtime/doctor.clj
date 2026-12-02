@@ -66,7 +66,7 @@
 
 (defn- check-local
   "Return structured runtime checks for project-local mode."
-  [project config]
+  [project config {:keys [verify-checksums?]}]
   (let [java (java-feature)
         java-check {:check :java
                     :required? true
@@ -171,7 +171,7 @@
                      (semantic-runtime/model-path project lateon-settings))
         model-verification
         (when model-path
-          (artifacts/verify-model model-path))
+          (artifacts/verify-model model-path {:verify-checksums? verify-checksums?}))
         model-ok? (and model-path
                        (empty? (:missing model-verification))
                        (empty? (:mismatched model-verification)))
@@ -192,33 +192,36 @@
            :else
            (str "checksum mismatch: "
                 (str/join ", " (:mismatched model-verification))))}
+        selection
+        (when (and lateon-enabled? executable model-path)
+          (try
+            (accelerator/resolve-runtime lateon-settings executable
+                                         model-path)
+            (catch clojure.lang.ExceptionInfo error
+              {:error error})))
         accelerator-check
-        (let [selection
-              (when (and lateon-enabled? executable model-path)
-                (try
-                  (accelerator/resolve-runtime lateon-settings executable
-                                               model-path)
-                  (catch clojure.lang.ExceptionInfo error
-                    {:error error})))]
-          {:check :semantic-accelerator
-           :required? lateon-enabled?
-           :warning? (and selection
-                          (seq (:fallback-reasons selection)))
-           :ok? (or (not lateon-enabled?)
-                    (and selection (nil? (:error selection))))
-           :detail
-           (cond
-             (not lateon-enabled?) "provider disabled"
-             (nil? executable) "NextPlaid executable unavailable"
-             (nil? model-path) "model path unavailable"
-             (:error selection) (.getMessage ^Throwable (:error selection))
-             :else (accelerator/describe selection))})
+        {:check :semantic-accelerator
+         :required? lateon-enabled?
+         :warning? (and selection
+                        (seq (:fallback-reasons selection)))
+         :ok? (or (not lateon-enabled?)
+                  (and selection (nil? (:error selection))))
+         :detail
+         (cond
+           (not lateon-enabled?) "provider disabled"
+           (nil? executable) "NextPlaid executable unavailable"
+           (nil? model-path) "model path unavailable"
+           (:error selection) (.getMessage ^Throwable (:error selection))
+           :else (accelerator/describe selection))}
         cuda-host-check
         (let [cuda-requested? (contains? #{:auto :cuda}
                                          (:accelerator lateon-settings))
+              cached-host (or (get-in selection [:cuda-readiness :host])
+                              (some-> (:error selection) ex-data :readiness :host))
               host (when (and lateon-enabled? cuda-requested?)
-                     (accelerator/cuda-host-readiness lateon-settings
-                                                      executable))]
+                     (or cached-host
+                         (accelerator/cuda-host-readiness lateon-settings
+                                                          executable)))]
           {:check :cuda-host
            :required? false
            :warning? (and host (not (:ready? host)))
@@ -237,7 +240,8 @@
                             (semantic-runtime/model-path project router-settings))
         router-verification
         (when router-model-path
-          (artifacts/verify-query-router-model router-model-path))
+          (artifacts/verify-query-router-model
+           router-model-path {:verify-checksums? verify-checksums?}))
         router-model-ok?
         (and router-model-path
              (empty? (:missing router-verification))
@@ -452,7 +456,7 @@
 
 (defn- check-global
   "Return structured runtime checks for global multi-worktree daemon mode."
-  [project config]
+  [project config {:keys [verify-checksums?]}]
   (let [java (java-feature)
         java-check {:check :java
                     :required? true
@@ -520,7 +524,9 @@
            onnx-path (str onnx-path " (requires " artifacts/onnx-runtime-version ")")
            :else "library not found beside next-plaid-api")}
         model-path (when lateon-enabled? (semantic-runtime/model-path project lateon-settings))
-        model-verification (when model-path (artifacts/verify-model model-path))
+        model-verification (when model-path
+                             (artifacts/verify-model
+                              model-path {:verify-checksums? verify-checksums?}))
         model-ok? (and model-path
                        (empty? (:missing model-verification))
                        (empty? (:mismatched model-verification)))
@@ -535,27 +541,30 @@
            (seq (:missing model-verification))
            (str "missing " (str/join ", " (:missing model-verification)) " below " model-path)
            :else (str "checksum mismatch: " (str/join ", " (:mismatched model-verification))))}
+        selection
+        (when (and lateon-enabled? executable model-path)
+          (try
+            (accelerator/resolve-runtime lateon-settings executable model-path)
+            (catch clojure.lang.ExceptionInfo error {:error error})))
         accelerator-check
-        (let [selection
-              (when (and lateon-enabled? executable model-path)
-                (try
-                  (accelerator/resolve-runtime lateon-settings executable model-path)
-                  (catch clojure.lang.ExceptionInfo error {:error error})))]
-          {:check :semantic-accelerator
-           :required? lateon-enabled?
-           :warning? (and selection (seq (:fallback-reasons selection)))
-           :ok? (or (not lateon-enabled?) (and selection (nil? (:error selection))))
-           :detail
-           (cond
-             (not lateon-enabled?) "provider disabled"
-             (nil? executable) "NextPlaid executable unavailable"
-             (nil? model-path) "model path unavailable"
-             (:error selection) (.getMessage ^Throwable (:error selection))
-             :else (accelerator/describe selection))})
+        {:check :semantic-accelerator
+         :required? lateon-enabled?
+         :warning? (and selection (seq (:fallback-reasons selection)))
+         :ok? (or (not lateon-enabled?) (and selection (nil? (:error selection))))
+         :detail
+         (cond
+           (not lateon-enabled?) "provider disabled"
+           (nil? executable) "NextPlaid executable unavailable"
+           (nil? model-path) "model path unavailable"
+           (:error selection) (.getMessage ^Throwable (:error selection))
+           :else (accelerator/describe selection))}
         cuda-host-check
         (let [cuda-requested? (contains? #{:auto :cuda} (:accelerator lateon-settings))
+              cached-host (or (get-in selection [:cuda-readiness :host])
+                              (some-> (:error selection) ex-data :readiness :host))
               host (when (and lateon-enabled? cuda-requested?)
-                     (accelerator/cuda-host-readiness lateon-settings executable))]
+                     (or cached-host
+                         (accelerator/cuda-host-readiness lateon-settings executable)))]
           {:check :cuda-host
            :required? false
            :warning? (and host (not (:ready? host)))
@@ -571,7 +580,8 @@
         router-model-path (when advisory-enabled?
                             (semantic-runtime/model-path project router-settings))
         router-verification (when router-model-path
-                              (artifacts/verify-query-router-model router-model-path))
+                              (artifacts/verify-query-router-model
+                               router-model-path {:verify-checksums? verify-checksums?}))
         router-model-ok? (and router-model-path
                               (empty? (:missing router-verification))
                               (empty? (:mismatched router-verification)))
@@ -652,10 +662,12 @@
 (defn check
   "Return structured runtime checks. Optional semantic providers are reported
   without making exact graph analysis unavailable."
-  [project config]
-  (if (= :local (effective-mode project config))
-    (check-local project config)
-    (check-global project config)))
+  ([project config]
+   (check project config {}))
+  ([project config opts]
+   (if (= :local (effective-mode project config))
+     (check-local project config opts)
+     (check-global project config opts))))
 
 (defn healthy? [checks]
   (every? #(or (not (:required? %)) (:ok? %)) checks))

@@ -160,15 +160,24 @@
 
 (defn- process-base-once! [pool base-handle prepared-bases]
   (let [base-key [(:repo-id base-handle) (:base-sha base-handle)]
-        raw-client (:client @(:state pool))
+        pool-state @(:state pool)
+        raw-client (:client pool-state)
+        inference (:inference pool-state)
         base-client (client-for-base pool base-handle)]
     (when base-client
       (locking (:semantic-lock base-handle)
         (when-not (some-> (:closed? base-handle) deref)
           (let [workers (:workers pool)
                 cached (when workers (get @workers base-key))
+                lateon (get-in (:config base-handle) [:semantic :lateon-code])
+                worker-settings (cond-> lateon
+                                  (:accelerator inference)
+                                  (assoc :accelerator (:accelerator inference))
+                                  (:update-concurrency inference)
+                                  (assoc :update-concurrency (:update-concurrency inference)))
                 worker (if (and cached
                                 (identical? raw-client (:raw-client cached))
+                                (= inference (:inference cached))
                                 (identical? (:graph base-handle)
                                             (:graph (:worker cached))))
                          (:worker cached)
@@ -177,13 +186,13 @@
                                       (:project base-handle)
                                       (:config base-handle)
                                       base-client
-                                      {:settings (get-in (:config base-handle)
-                                                         [:semantic :lateon-code])})]
+                                      {:settings worker-settings})]
                            (when-let [stale (:worker cached)]
                              (swap! prepared-bases disj base-key)
                              (try (semantic-worker/stop! stale) (catch Throwable _)))
                            (when workers
                              (swap! workers assoc base-key {:raw-client raw-client
+                                                            :inference inference
                                                             :worker fresh}))
                            fresh))]
             (when-not (contains? @prepared-bases base-key)
@@ -340,8 +349,11 @@
                      :query-router-status (if router-enabled? :starting :disabled)
                      :candidate-reranker-status (if (get-in cfg [:context :candidate-reranker :enabled])
                                                   :starting :disabled)
-                     :encode-fn encode-fn
-                     :vram (query-gpu-vram)})
+                     :encode-fn encode-fn})
+        _ (when semantic-enabled?
+            (future
+              (when-let [vram (query-gpu-vram)]
+                (swap! state assoc :vram vram))))
         embedding-cache (create-embedding-cache default-embedding-cache-entries)
         overlay-inflight (atom #{})
         overlay-factory (reify ThreadFactory

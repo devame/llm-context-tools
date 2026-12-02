@@ -381,7 +381,7 @@
 
    "doctor"
    {:text
-    (str "Usage: llm-context doctor\n\n"
+    (str "Usage: llm-context doctor [--verify-checksums]\n\n"
          "Check JVM, native parser, GPU/CUDA, and model package runtime health.\n")}
 
    "setup"
@@ -575,9 +575,13 @@
 (defn- diagnostic-count [diagnostics]
   (reduce + 0 (map #(long (or (:count %) 1)) diagnostics)))
 
-(defmethod execute "doctor" [context _ _]
-  (let [checks ((resolve-fn 'llm-context.runtime.doctor/check)
-                context (config/load-config context))]
+(defmethod execute "doctor" [context _ args]
+  (when-let [unknown (first (remove #{"--verify-checksums"} args))]
+    (throw (ex-info (str "Unknown doctor option: " unknown) {:exit-code 2})))
+  (let [verify-checksums? (boolean (some #{"--verify-checksums"} args))
+        checks ((resolve-fn 'llm-context.runtime.doctor/check)
+                context (config/load-config context)
+                {:verify-checksums? verify-checksums?})]
     ((resolve-fn 'llm-context.runtime.doctor/print-report) checks)
     (if ((resolve-fn 'llm-context.runtime.doctor/healthy?) checks) 0 1)))
 
@@ -803,24 +807,22 @@
         (let [_ (when (and (not check?) (not no-service?))
                   ((resolve-fn 'llm-context.service.daemon/ensure-compatible!)
                    context))
-              graph-state (when-not check?
-                            (with-graph
-                              context settings
-                              #((resolve-fn 'llm-context.store/graph-state) %)))
-              ;; An interrupted batched rebuild is explicitly unavailable. A normal
-              ;; analyze invocation repairs it with a new fully preflighted rebuild.
-              ;; The same automatic boundary also upgrades older graph formats.
-              full? (or force-full?
-                        (contains? #{:empty :incompatible :unavailable} graph-state))
               progress (when-not (get-in context [:options :quiet?])
                          print-analysis-progress!)
               remote (if check?
                        unavailable
                        (remote-value context
-                                     {:op :analyze :full? full?}
+                                     {:op :analyze :full? (boolean force-full?)}
                                      {:request-timeout 86400000}))
               local-progress-state (when (and (not check?) (= unavailable remote))
                                      (analysis-progress/create context))
+              full? (if (and (not check?) (= unavailable remote))
+                      (or force-full?
+                          (let [graph-state (with-graph
+                                              context settings
+                                              #((resolve-fn 'llm-context.store/graph-state) %))]
+                            (contains? #{:empty :incompatible :unavailable} graph-state)))
+                      (boolean force-full?))
               result
               (cond
                 check?

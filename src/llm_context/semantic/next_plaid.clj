@@ -4,7 +4,8 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [llm-context.semantic.index :as index])
-  (:import [java.net ConnectException URI]
+  (:import [java.lang AutoCloseable]
+           [java.net ConnectException URI]
            [java.net.http HttpClient HttpClient$Version HttpRequest
             HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio ByteBuffer ByteOrder]
@@ -78,8 +79,7 @@
                 (.getCause ^CompletionException error)
                 error)
         timeout? (instance? java.net.http.HttpTimeoutException cause)
-        connect? (or (instance? ConnectException cause)
-                     (instance? java.net.ConnectException cause))]
+        connect? (instance? ConnectException cause)]
     (ex-info (if timeout?
                "NextPlaid request timed out"
                (if connect?
@@ -205,7 +205,7 @@
                   (:code (ex-data error)))))
 
 (defrecord NextPlaidClient
-    [base-uri index-name expected-model expected-revision settings transport]
+    [base-uri index-name expected-model expected-revision settings transport http-client]
   index/SemanticIndex
 
   (index-health [client]
@@ -368,7 +368,11 @@
             (:scores first-result)
             (:metadata first-result))))
 
-  (close-index! [_] nil))
+  (close-index! [_]
+    (when (instance? AutoCloseable http-client)
+      (try
+        (.close ^AutoCloseable http-client)
+        (catch Throwable _ nil)))))
 
 (defn for-index
   "Return a NextPlaidClient targeting a different index name on the same
@@ -381,7 +385,8 @@
                      (:expected-model client)
                      (:expected-revision client)
                      (assoc (:settings client) :index-name index-name)
-                     (:transport client)))
+                     (:transport client)
+                     nil))
 
 (defn delete-index!
   "Delete the index targeted by this client if it exists on the sidecar."
@@ -414,6 +419,6 @@
                      (Duration/ofMillis (:health-timeout-ms settings)))
                     (.version HttpClient$Version/HTTP_1_1)
                     .build))
-         transport (or transport #(java-transport http base %))]
+         transport-fn (or transport #(java-transport http base %))]
      (->NextPlaidClient base index-name (:model settings)
-                        (:model-revision settings) settings transport))))
+                        (:model-revision settings) settings transport-fn http))))
