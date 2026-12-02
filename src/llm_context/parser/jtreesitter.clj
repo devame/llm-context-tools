@@ -118,7 +118,7 @@
           {:language language
            :source source-text
            :root (assoc (node->map root-node)
-                        :has-error? (.hasError root-node))})))))
+                        :has-error? (.hasError root-node))}))))
 
   Closeable
   (close [_]

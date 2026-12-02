@@ -137,7 +137,7 @@
              (sort-by (juxt :qualified-name :id))
              (take limit)
              vec)
-        [])))))
+        []))))))
 
 (defn symbols
   "Find symbols by exact name, separator-normalized identifier, distinctive
@@ -251,7 +251,7 @@
                            (/ raw max-fts)
                            0.0)))
        :exact-ids exact-ids
-       :limit candidate-limit}))))
+       :limit candidate-limit})))))
 
 (defn aggregate-symbols
   "Find canonical owner symbols through the independent aggregate full-text

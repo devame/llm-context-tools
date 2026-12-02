@@ -181,10 +181,11 @@
   "Compute exact tombstoned symbol IDs, edge EIDs, and entity counts from base-db."
   ([base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids]
    (tombstoned-base-info base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids nil))
-        sym-rows (or precomputed
-                     (tombstoned-symbol-rows base-db tombstone-file-ids))
-        file-eids (:file-eids sym-rows)
-        sym-rows (:sym-rows sym-rows)
+  ([base-db tombstone-file-ids overlay-symbol-ids suppressed-ref-ids precomputed]
+   (let [sym-rows (or precomputed
+                      (tombstoned-symbol-rows base-db tombstone-file-ids))
+         file-eids (:file-eids sym-rows)
+         sym-rows (:sym-rows sym-rows)
         file-langs (frequencies
                     (map second
                          (when (seq file-eids)
