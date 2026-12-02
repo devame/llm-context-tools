@@ -15,7 +15,7 @@
 
 (def ^:private default-connect-timeout-ms 750)
 (def ^:private default-request-timeout-ms 30000)
-(def ^:private start-timeout-ms 30000)
+(def ^:private start-timeout-ms 60000)
 
 (defn- java-executable []
   (let [name (if (paths/windows?) "java.exe" "java")]

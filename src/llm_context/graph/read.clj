@@ -737,11 +737,11 @@
                       eid (d/entid db [(if topic? :topic/id :symbol/id) id])]
                   (when eid
                     (when (and out? (not topic?))
-                      (doseq [d (d/datoms db :vae :edge/from eid)]
+                      (doseq [d (d/datoms db :ave :edge/from eid)]
                         (when-let [row (direct-edge-entry db (:e d) :outgoing kinds)]
                           (conj! rows row))))
                     (when in?
-                      (doseq [d (d/datoms db :vae :edge/to eid)]
+                      (doseq [d (d/datoms db :ave :edge/to eid)]
                         (when-let [row (direct-edge-entry db (:e d) :incoming kinds)]
                           (conj! rows row)))))))
               (->> (persistent! rows)
@@ -863,7 +863,7 @@
 (defn- compute-production-caller-count [db to-id]
   (if-let [to-eid (d/entid db [:symbol/id to-id])]
     (let [callers (HashSet.)]
-      (doseq [d (d/datoms db :vae :edge/to to-eid)]
+      (doseq [d (d/datoms db :ave :edge/to to-eid)]
         (let [edge-eid (:e d)]
           (when (contains? #{:edge.kind/calls :edge.kind/macro-invokes}
                            (eav-val db edge-eid :edge/kind))
@@ -949,7 +949,7 @@
                 (if (and (contains? kinds kind)
                          (not (some #(= :edge.kind/calls
                                         (eav-val db (:e %) :edge/kind))
-                                    (d/datoms db :vae :edge/to sym-eid))))
+                                    (d/datoms db :ave :edge/to sym-eid))))
                   (let [id (eav-val db sym-eid :symbol/id)
                         file-eid (eav-val db sym-eid :symbol/file)
                         path (when file-eid (eav-val db file-eid :file/path))

@@ -290,35 +290,18 @@
 
 (defn- documents-for-jobs [worker jobs]
   (let [settings (:settings worker)
-        rev (:model-revision settings)
-        ver (:document-version settings)
-        cached (into {}
-                     (keep (fn [job]
-                             (let [sid (:semantic.job/symbol-id job)]
-                               (when-let [doc (reconcile/take-handoff-document
-                                               reconcile/provider sid
-                                               (:semantic.job/document-hash job)
-                                               rev ver)]
-                                 [sid doc]))))
-                     jobs)
-        missing-ids (into []
-                          (comp (map :semantic.job/symbol-id)
-                                (remove #(contains? cached %)))
-                          jobs)]
-    (if (empty? missing-ids)
-      cached
-      (let [built (document/build-symbols
-                   (:graph worker) (:project worker) settings
-                   (:semantic.job/file-id (first jobs))
-                   missing-ids)]
-        (when-not (= :ready (:status built))
-          (throw
-           (ex-info "Source changed before semantic ingestion"
-                    {:type :semantic/source-not-ready
-                     :retriable? true
-                     :file-id (:semantic.job/file-id (first jobs))
-                     :status (:status built)})))
-        (into cached (map (juxt :symbol-id identity)) (:documents built))))))
+        built (document/build-symbols
+               (:graph worker) (:project worker) settings
+               (:semantic.job/file-id (first jobs))
+               (mapv :semantic.job/symbol-id jobs))]
+    (when-not (= :ready (:status built))
+      (throw
+       (ex-info "Source changed before semantic ingestion"
+                {:type :semantic/source-not-ready
+                 :retriable? true
+                 :file-id (:semantic.job/file-id (first jobs))
+                 :status (:status built)})))
+    (into {} (map (juxt :symbol-id identity)) (:documents built))))
 
 (defn- validate-desired! [job desired]
   (when-not desired

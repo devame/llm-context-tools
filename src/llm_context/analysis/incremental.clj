@@ -220,7 +220,7 @@
   incremental analysis needs zero `:output` storage inside manifest shards."
   [db ^java.util.HashMap eid->id unaffected-file-ids]
   (let [unaffected-feids (keep #(d/entid db [:file/id %]) unaffected-file-ids)
-        sym-eids (into [] (mapcat #(map :e (d/datoms db :vae :symbol/file %))) unaffected-feids)
+        sym-eids (into [] (mapcat #(map :e (d/datoms db :ave :symbol/file %))) unaffected-feids)
         syms (if (seq sym-eids)
                (mapv #(db-entity->canonical eid->id %) (d/pull-many db '[*] sym-eids))
                [])
@@ -246,12 +246,12 @@
         lang (:file/language file-ent)]
     (if (= :language/edn-data lang)
       {:file file-ent :entities [] :diagnostics []}
-      (let [sym-eids (mapv :e (d/datoms db :vae :symbol/file file-eid))
-            agg-eids (mapv :e (d/datoms db :vae :aggregate/file file-eid))
-            edge-eids (mapcat #(map :e (d/datoms db :vae :edge/from %)) sym-eids)
-            ref-eids (mapcat #(map :e (d/datoms db :vae :reference/symbol %)) sym-eids)
-            eff-eids (mapcat #(map :e (d/datoms db :vae :effect/symbol %)) sym-eids)
-            mem-eids (mapcat #(map :e (d/datoms db :vae :membership/aggregate %)) agg-eids)
+      (let [sym-eids (mapv :e (d/datoms db :ave :symbol/file file-eid))
+            agg-eids (mapv :e (d/datoms db :ave :aggregate/file file-eid))
+            edge-eids (mapcat #(map :e (d/datoms db :ave :edge/from %)) sym-eids)
+            ref-eids (mapcat #(map :e (d/datoms db :ave :reference/symbol %)) sym-eids)
+            eff-eids (mapcat #(map :e (d/datoms db :ave :effect/symbol %)) sym-eids)
+            mem-eids (mapcat #(map :e (d/datoms db :ave :membership/aggregate %)) agg-eids)
             all-eids (vec (distinct (concat sym-eids edge-eids ref-eids eff-eids agg-eids mem-eids)))
             raw-ents (if (seq all-eids) (d/pull-many db '[*] all-eids) [])
             sorted-ents (->> raw-ents

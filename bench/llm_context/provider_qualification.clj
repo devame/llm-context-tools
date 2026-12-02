@@ -51,13 +51,16 @@
 (defn- run-crash-child! [mode directory]
   (let [process (-> (ProcessBuilder.
                      ^java.util.List
-                     [(java-command) "-cp" (System/getProperty "java.class.path")
+                     [(java-command)
+                      "--enable-native-access=ALL-UNNAMED"
+                      "-XX:TieredStopAtLevel=1"
+                      "-cp" (System/getProperty "java.class.path")
                       "clojure.main" "-m"
                       "llm-context.datalevin-crash-child"
                       mode (str directory)])
                     (.redirectErrorStream true)
                     .start)
-        finished? (.waitFor process 30 TimeUnit/SECONDS)
+        finished? (.waitFor process 60 TimeUnit/SECONDS)
         output (String. (.readAllBytes (.getInputStream process)))]
     (when-not finished?
       (.destroyForcibly process)

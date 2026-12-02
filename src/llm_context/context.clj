@@ -123,12 +123,12 @@
         []
         (let [rows (transient [])]
           (when (and (directions :outgoing) (not topic?))
-            (doseq [datom (d/datoms db :vae :edge/from eid)]
+            (doseq [datom (d/datoms db :ave :edge/from eid)]
               (when-let [step (direct-node-step db id-by-eid eid-by-id
                                                 (:e datom) :outgoing edge-kinds)]
                 (conj! rows step))))
           (when (directions :incoming)
-            (doseq [datom (d/datoms db :vae :edge/to eid)]
+            (doseq [datom (d/datoms db :ave :edge/to eid)]
               (when-let [step (direct-node-step db id-by-eid eid-by-id
                                                 (:e datom) :incoming edge-kinds)]
                 (conj! rows step))))
@@ -734,14 +734,20 @@
           union (+ (count a) (count b) (- inter))]
       (if (pos? union) (/ (double inter) (double union)) 0.0))))
 
-(defn- mmr-score [entry catalog file-counts max-jac-by-id]
-  (let [sym (get catalog (:id entry))
-        rel (/ 1.0 (+ 1.0 (double (:cost entry 0.0))))
-        same-file (long (get file-counts (:file sym) 0))
-        file-pen (* 0.35 (min 1.0 (/ (double same-file) 3.0)))
-        max-jac (double (get max-jac-by-id (:id entry) 0.0))
-        redundancy (+ file-pen (* 0.25 max-jac))]
-    (- (* 0.72 rel) (* 0.28 redundancy))))
+(defn- mmr-score
+  ([entry catalog file-counts max-jac-by-id]
+   (let [sym (get catalog (:id entry))
+         rel (/ 1.0 (+ 1.0 (double (:cost entry 0.0))))
+         same-file (long (get file-counts (:file sym) 0))
+         file-pen (* 0.35 (min 1.0 (/ (double same-file) 3.0)))
+         max-jac (double (get max-jac-by-id (:id entry) 0.0))
+         redundancy (+ file-pen (* 0.25 max-jac))]
+     (- (* 0.72 rel) (* 0.28 redundancy))))
+  ([entry catalog file-counts accepted-stems stem-sets]
+   (let [id (:id entry)
+         estems (get stem-sets id #{})
+         max-jac (reduce max 0.0 (map #(jaccard-similarity estems %) accepted-stems))]
+     (mmr-score entry catalog file-counts {id max-jac}))))
 
 (defn- finalize-tail-packet
   [focus focus-resolution max-tokens traversal db compact-level metadata best-packet snapshots]

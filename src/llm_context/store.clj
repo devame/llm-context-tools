@@ -1259,10 +1259,18 @@
                               existing-identity-index)]
               (transact-stale-cleanup-batches! connection stale batch-size
                                                before-transaction on-progress))
-            (let [stats (lexical/build-corpus-stats (entities->lexical-records ordered))]
-              (d/transact! connection
-                           [{:llm-context/meta-key corpus-stats-meta-key
-                             :llm-context/corpus-stats (pr-str stats)}]))))))
+            (let [stats (lexical/build-corpus-stats (entities->lexical-records ordered))
+                  stats-str (pr-str stats)
+                  cur-db (d/db connection)
+                  cs-eid (d/entid cur-db [:llm-context/meta-key corpus-stats-meta-key])
+                  cur-stats (when cs-eid
+                              (some-> (first (d/datoms cur-db :eav cs-eid
+                                                       :llm-context/corpus-stats))
+                                      :v))]
+              (when (not= cur-stats stats-str)
+                (d/transact! connection
+                             [{:llm-context/meta-key corpus-stats-meta-key
+                               :llm-context/corpus-stats stats-str}])))))))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-file! [this file entities]
@@ -1349,7 +1357,7 @@
     (let [db (d/db connection)
           topic-eids (mapv :e (d/datoms db :ave :topic/id))
           orphans (filterv (fn [eid]
-                             (empty? (d/datoms db :vae :edge/to eid)))
+                             (empty? (d/datoms db :ave :edge/to eid)))
                            topic-eids)]
       (when (seq orphans)
         (with-canonical-write!

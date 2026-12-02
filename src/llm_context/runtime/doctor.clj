@@ -437,12 +437,11 @@
                 (when-let [diagnostic (:runtime-diagnostic service-runtime)]
                   (str "; warning: " (:detail diagnostic)
                        "; action: " (:action diagnostic)))))}]
-    [java-check writable-check storage-check clj-kondo-check janet-catalog-check
-     janet-grammar-check datalevin-check graph-format-check runtime-check
-     onnx-check model-check accelerator-check cuda-host-check
-     router-model-check analysis-check service-version-check execution-check
-     advisory-check
-     service-check queue-check health-check]))
+    (vec (concat prefix-checks
+                 [datalevin-check graph-format-check]
+                 provider-checks
+                 [analysis-check service-version-check execution-check
+                  advisory-check service-check queue-check health-check]))))
 
 (defn- check-global
   "Return structured runtime checks for global multi-worktree daemon mode."
@@ -513,10 +512,9 @@
            (str "autostart-ready"
                 (when vram
                   (str "; GPU VRAM " (:used-mib vram) "/" (:total-mib vram) " MiB"))))}]
-    [java-check writable-check storage-check clj-kondo-check janet-catalog-check
-     janet-grammar-check runtime-check onnx-check model-check accelerator-check
-     cuda-host-check router-model-check global-daemon-check global-repo-check
-     shared-sidecar-check]))
+    (vec (concat prefix-checks
+                 provider-checks
+                 [global-daemon-check global-repo-check shared-sidecar-check]))))
 
 (defn check
   "Return structured runtime checks. Optional semantic providers are reported

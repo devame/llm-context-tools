@@ -10,7 +10,8 @@
             [llm-context.source-role :as source-role]
             [llm-context.store :as store])
   (:import [java.nio.charset StandardCharsets]
-           [java.nio.file Files LinkOption Path]))
+           [java.nio.file Files LinkOption Path]
+           [java.util.concurrent ConcurrentHashMap]))
 
 (def ^:private relationship-labels
   {:edge.kind/calls "Calls"
@@ -826,18 +827,67 @@
                        [fid {:status :deleted :file-id fid :documents [] :diagnostics []}])))
               file-ids)))))
 
+(def ^:private max-handoff-docs 2048)
+(def ^:private ^ConcurrentHashMap handoff-docs
+  (ConcurrentHashMap.))
+
+(defn- handoff-key [file-id file-hash symbol-id model-revision doc-version]
+  [file-id file-hash symbol-id model-revision (long doc-version)])
+
+(defn cache-handoff-documents!
+  "Store built semantic documents in a bounded handoff cache so an immediately
+  waking worker can skip Datalevin per-symbol queries while still validating
+  current on-disk source."
+  [file-hash documents]
+  (when (and file-hash (seq documents))
+    (when (> (.size handoff-docs) max-handoff-docs)
+      (.clear handoff-docs))
+    (doseq [doc documents
+            :let [k (handoff-key (:file-id doc)
+                                 file-hash
+                                 (:symbol-id doc)
+                                 (:model-revision doc)
+                                 (:document-version doc))]]
+      (.put handoff-docs k doc))))
+
+(defn take-handoff-document
+  "Consume one cached handoff document matching file, source hash, symbol, and
+  model contract."
+  [file-id file-hash symbol-id model-revision doc-version]
+  (when file-hash
+    (.remove handoff-docs
+             (handoff-key file-id file-hash symbol-id model-revision doc-version))))
+
 (defn build-symbols
   "Build selected symbol documents while reading and indexing their file once."
   [graph project lateon file-id symbol-ids]
   (let [db (store/database graph)
         file (entity-by db :file/id file-id)
-        wanted (set symbol-ids)]
+        wanted (vec (distinct symbol-ids))]
     (if-not file
       {:status :deleted :file-id file-id :documents [] :diagnostics []}
       (let [source-state (validated-source project file-id file)]
         (if-not (= :ready (:status source-state))
           (assoc source-state :documents [])
-          (build-selected
-           db lateon file source-state
-           (filterv #(contains? wanted (:symbol/id %))
-                    (symbols-for-file db (:db/id file)))))))))
+          (let [file-hash (:file-hash source-state)
+                rev (:model-revision lateon)
+                ver (:document-version lateon)
+                cached (into {}
+                             (keep (fn [sid]
+                                     (when-let [doc (take-handoff-document
+                                                     file-id file-hash sid rev ver)]
+                                       [sid doc])))
+                             wanted)
+                missing-set (into #{} (remove #(contains? cached %)) wanted)]
+            (if (empty? missing-set)
+              (-> source-state
+                  (dissoc :source-text :source-bytes)
+                  (assoc :documents (canonical-documents (vals cached))
+                         :diagnostics []))
+              (let [built (build-selected
+                           db lateon file source-state
+                           (filterv #(contains? missing-set (:symbol/id %))
+                                    (symbols-for-file db (:db/id file))))]
+                (update built :documents
+                        (fn [docs]
+                          (canonical-documents (concat (vals cached) docs))))))))))))

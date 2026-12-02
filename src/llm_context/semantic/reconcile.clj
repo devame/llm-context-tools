@@ -113,32 +113,6 @@
    (sort (set (concat (keys desired) (keys current) (keys pending))))))
 
 (def ^:private default-build-file document/build-file)
-(def ^:private max-handoff-docs 2048)
-(def ^:private ^java.util.concurrent.ConcurrentHashMap handoff-docs
-  (java.util.concurrent.ConcurrentHashMap.))
-
-(defn- handoff-key [provider symbol-id doc-hash model-revision doc-version]
-  [provider symbol-id doc-hash model-revision (long doc-version)])
-
-(defn cache-handoff-documents!
-  "Store built semantic documents in a bounded handoff cache so an immediately
-  waking worker can skip duplicate file reads and Datalevin builds."
-  [provider documents]
-  (when (seq documents)
-    (when (> (.size handoff-docs) max-handoff-docs)
-      (.clear handoff-docs))
-    (doseq [doc documents
-            :let [k (handoff-key provider
-                                 (:symbol-id doc)
-                                 (:document-hash doc)
-                                 (:model-revision doc)
-                                 (:document-version doc))]]
-      (.put handoff-docs k doc))))
-
-(defn take-handoff-document
-  "Consume one cached handoff document matching the exact job/model contract."
-  [provider symbol-id doc-hash model-revision doc-version]
-  (.remove handoff-docs (handoff-key provider symbol-id doc-hash model-revision doc-version)))
 
 (defn- reconcile-file-once!
   [graph project lateon marker now prebuilt]
@@ -180,8 +154,8 @@
         (if (:applied? applied)
           (do
             (when (pos? (long (:queued-upserts plan 0)))
-              (cache-handoff-documents!
-               provider
+              (document/cache-handoff-documents!
+               (:file-hash built)
                (keep (fn [{:keys [action job]}]
                        (when (and (= :enqueue action)
                                   (= :upsert (:operation job)))
