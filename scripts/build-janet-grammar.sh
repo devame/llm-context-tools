@@ -15,7 +15,7 @@ output_dir=
 
 usage() {
   cat >&2 <<'USAGE'
-Usage: script/build-janet-grammar.sh [options]
+Usage: scripts/build-janet-grammar.sh [options]
 
 Options:
   --platform NAME    linux-x86_64 (default), linux-aarch64, macos-x86_64,

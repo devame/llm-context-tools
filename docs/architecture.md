@@ -4,72 +4,59 @@
 
 ```text
 Clojure files ─> embedded clj-kondo ─┐
-Janet files  ─> parser + resolver ───┼─> exact facts/references ─> Datalevin
+Janet files  ─> parser + resolver ───┼─> exact facts/references ─> Datalevin (Format 5)
 selected EDN ─> data facts ──────────┘                              │
                          ┌───────────────────────────────────────────┤
-                         ├─> bounded Datalog queries and traversal
-                         ├─> durable LateOn indexing jobs
-                         ├─> advisory 32M query-shape scoring
-                         └─> deterministic exports
+                         ├─> Datalog queries & bounded traversal
+                         ├─> base snapshot + per-worktree overlays
+                         ├─> durable LateOn indexing + overlay MaxSim delta
+                         └─> deterministic exports (EDN / JSON / JSONL / MD)
 ```
 
-Clj-kondo runs once over the explicit Clojure-family source set. It uses its
-own cache but no inferred build classpath, project command, or macro execution.
-Janet uses a two-pass analyzer: collect modules, definitions, imports, exports,
-and lexical scopes, then resolve uses against those facts and the pinned Janet
-1.41.2 catalog. Focused source readers inspect arguments only after an API has
-already been resolved, enabling re-frame and literal application-state topics.
+Clj-kondo runs once over the explicit Clojure-family source set using its own
+cache, with no build classpath or macro execution. Janet uses a two-pass
+Tree-sitter analyzer aligned with the pinned Janet 1.41.2 catalog.
 
-Analyzer adapters emit their final exact edges and classified references.
-There is no generic syntax-to-call index, global `by-name` promotion, or
-post-persistence relationship resolver.
+Analyzer adapters emit final exact edges (`:resolution/exact`, confidence `1.0`)
+and classified diagnostic `reference` records. External, dynamic, ambiguous, and
+unresolved references never become traversable graph edges.
 
-## Datalevin-first execution
+## Global daemon and Datalevin execution
 
-Datalevin is the graph execution engine, not a serialized backing file:
+A single user-level global daemon owns repository stores under the user data
+directory (`llm-context.global`):
 
-- query filters, joins, ordering, limits, and aggregates stay in Datalog;
-- callers and callees traverse only exact project edges;
-- references remain independently queryable but cannot become neighbours;
-- context selects each bounded frontier from one immutable snapshot and ranks
-  typed paths by cost and evidence;
-- file replacement, deletion, dirty marking, and semantic job transitions are
-  transactions;
-- only explicit export, full rebuild, and desired-state reconciliation
-  enumerate project-wide facts.
+- Shared base snapshots are keyed by canonical repository ID and target base SHA.
+- Per-workspace overlays track only dirty/added/deleted files relative to the base
+  snapshot and merge transparently through `OverlayReadable` views.
+- Delta semantic search reuses base LateOn hashes for untouched symbols and
+  scores changed overlay chunks on demand via ColBERT MaxSim.
+- Clients connect over owner-only Unix domain sockets on Linux/macOS or
+  authenticated loopback TCP on Windows.
+- `--no-service` runs directly in-process against project-local `.llm-context/db`
+  for CI or standalone invocations.
 
-The resident project service owns one warm Datalevin connection. Clients use
-an owner-only Unix socket on Linux/macOS and authenticated loopback TCP on
-Windows. Analysis is delegated to the owner, and graph plus semantic mutations
-synchronize on that shared store, preventing competing writers. Requests use a
-bounded pool so overload is explicit.
-
-Full replacement retracts and asserts graph facts in batches of 100. A rebuild
-also resets obsolete semantic operational state, writes graph-format metadata,
-and queues documents for a versioned NextPlaid index.
+Datalevin acts as the query and state engine:
+- Filters, joins, ordering, limits, and full-text search stay in Datalog.
+- Incremental file updates, deletions, dirty markers, and semantic worker leases
+  are transactional CAS operations.
+- Malformed or conflicting snapshots fail closed before transaction commit.
 
 ## Gains
 
-- One Clojure data vocabulary spans analyzer snapshots, schema, transactions,
-  Datalog queries, jobs, packets, configuration, and exports.
-- Clj-kondo provides authoritative namespaces, aliases, vars, locals, macros,
-  protocols, and CLJC platform realms without another process.
-- Exact-edge invariants make reverse traversal and context paths trustworthy.
-- Typed event/state topics cross asynchronous ClojureScript boundaries.
-- Stable identities reduce semantic re-embedding after ordinary edits.
-- Embedded FTS remains fast and model-free when LateOn is absent.
+- One Clojure data vocabulary spans analyzer snapshots, Datalevin schema,
+  merged base/overlay views, Datalog queries, context packets, and exports.
+- Exact-edge invariants make reverse traversal and context paths deterministic
+  across multi-worktree edits.
+- Embedded FTS remains fast and dependency-free whenever semantic sidecars are
+  stopped or absent.
 
 ## Costs
 
-- The focused product intentionally ignores non-Clojure/Janet source.
-- JDK 23+ and packaged Janet native grammar binaries are required.
-- Cold JVM startup is visible; the resident service adds lifecycle machinery.
-- Source-first clj-kondo analysis cannot know dependencies that require a
-  project build classpath, and macros are never executed.
-- Dynamic Clojure and Janet calls stay diagnostic instead of being guessed.
-- LateOn improves retrieval but adds local model disk, memory, and background
-  indexing cost. The advisory 32M router adds a second small resident inference
-  process; it runs concurrently with retrieval and may be disabled independently.
-
-These constraints favor a smaller graph with defensible evidence over broad
-language coverage and noisy apparent connectivity.
+- Intentionally focused on Clojure, ClojureScript, CLJC, Janet, and selected
+  project EDN files.
+- Requires JDK 23+ and platform native Janet Tree-sitter libraries.
+- Source-first clj-kondo analysis cannot see dynamically macro-generated vars;
+  dynamic calls stay diagnostic rather than speculative edges.
+- Local LateOn semantic indexing requires `next-plaid-api` and model artifacts
+  when hybrid retrieval is enabled.

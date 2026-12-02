@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 JAR_PATH=${1:-"$ROOT_DIR/dist/llm-context.jar"}
 FIXTURE_DIR="$ROOT_DIR/quality/release-corpus"
-CHECKER="$ROOT_DIR/script/verify-release-graph.clj"
+CHECKER="$ROOT_DIR/scripts/verify-release-graph.clj"
 EXPECTED_VERSION=${EXPECTED_VERSION:-$(sed -n 's/^(def value "\(.*\)")$/\1/p' \
   "$ROOT_DIR/src/llm_context/version.clj")}
 EXPECTED_GRAPH_FORMAT=5

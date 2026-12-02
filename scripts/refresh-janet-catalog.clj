@@ -46,13 +46,13 @@
             (when-not (and url output)
               (throw
                (ex-info
-                "usage: clojure -M script/refresh-janet-catalog.clj --refresh URL FILE"
+                "usage: clojure -M scripts/refresh-janet-catalog.clj --refresh URL FILE"
                 {:exit-code 2})))
             (refresh! url output)
             [output])
           args)]
   (when-not path
-    (throw (ex-info "usage: clojure -M script/refresh-janet-catalog.clj FILE"
+    (throw (ex-info "usage: clojure -M scripts/refresh-janet-catalog.clj FILE"
                     {:exit-code 2})))
   (let [catalog (edn/read-string (slurp (io/file path)))]
     (when-not (re-matches #"\d+\.\d+\.\d+" (:version catalog))

@@ -3,7 +3,7 @@
 
  ;; This is the repository's authoritative dependency inventory. Values in
  ;; installers, workflows, generated release metadata, and runtime code must
- ;; agree with this file; script/verify-dependencies.clj enforces that rule.
+ ;; agree with this file; scripts/verify-dependencies.clj enforces that rule.
  :project
  {:name "llm-context"
   :version "0.12.13"

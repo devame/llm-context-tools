@@ -112,19 +112,53 @@
     (doseq [path ["resources/llm_context/janet/catalog-1.41.2.edn"
                  "resources/llm_context/janet/LICENSE.md"]]
       (require-literal! path (:version janet) "Janet catalog version"))
-    (doseq [path ["script/build-janet-grammar.sh"
+    (doseq [path ["scripts/build-janet-grammar.sh"
                  "resources/llm_context/native/JANET_GRAMMAR.md"]]
       (require-literal! path (:revision grammar) "Janet grammar revision")
       (require-literal! path (:version tree-sitter) "Tree-sitter version"))
-    (require-literal! "script/build-janet-grammar.sh"
+    (require-literal! "scripts/build-janet-grammar.sh"
                       (:archive-sha256 grammar)
                       "Janet grammar archive checksum")
-    (require-literal! "script/build-janet-grammar.sh"
+    (require-literal! "scripts/build-janet-grammar.sh"
                       (:archive-sha256 tree-sitter)
                       "Tree-sitter archive checksum")
     (require-literal! "resources/llm_context/native/JANET_GRAMMAR.md"
                       (:zig-minimum-version grammar)
                       "minimum Zig version")))
+
+(defn github-files []
+  (filter #(.isFile ^java.io.File %)
+          (file-seq (io/file root ".github"))))
+
+(defn require-github-literal! [value description]
+  (check! (some #(str/includes? (slurp ^java.io.File %) value)
+                (github-files))
+          (str description " is missing from .github: " value)))
+
+(defn verify-actions! []
+  (let [actions (get-in manifest [:github :actions])]
+    (doseq [[action version] actions]
+      (let [qualified (case action
+                        "setup-clojure" "DeLaGuardo/setup-clojure"
+                        "setup-zig" "mlugg/setup-zig"
+                        "rust-toolchain" "dtolnay/rust-toolchain"
+                        "rust-cache" "Swatinem/rust-cache"
+                        (str "actions/" action))]
+        (require-github-literal! (str qualified "@" version)
+                                 "GitHub Action pin")))
+    (require-literal! ".github/actions/llm-context-action/action.yml"
+                      (str "v" (get-in manifest [:github :composite-action-release]))
+                      "composite action release")))
+
+(defn verify-removed-mirror! []
+  (doseq [path ["README.md" "docs/user-guide.md" "src" "test"]]
+    (let [file (io/file root path)]
+      (when (.exists file)
+        (doseq [candidate (if (.isDirectory file) (file-seq file) [file])
+                :when (and (.isFile ^java.io.File candidate)
+                           (re-find #"\.(clj|edn|md)$" (.getName ^java.io.File candidate)))]
+          (check! (not (str/includes? (slurp candidate) "llm_context/model-packages.edn"))
+                  (str "removed model manifest path remains in " (.getPath ^java.io.File candidate))))))))
 
 (defn -main [& _]
   (verify-shape!)

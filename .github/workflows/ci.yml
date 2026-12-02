@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p native-artifacts
-          script/build-janet-grammar.sh \
+          scripts/build-janet-grammar.sh \
             --platform "${{ matrix.platform }}" \
             --output-dir native-artifacts
       - name: Verify native parser artifacts
