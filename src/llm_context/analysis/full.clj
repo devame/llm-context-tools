@@ -205,7 +205,8 @@
   [project config candidate]
   (files/candidate-inventory-stale?
    project config supported-languages
-   (:files candidate) (:diagnostics candidate)))
+   (or (:all-files candidate) (:files candidate))
+   (:diagnostics candidate)))
 
 (defn prepare-current
   "Prepare and revalidate once, retrying one stale preparation."
