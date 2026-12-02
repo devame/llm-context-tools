@@ -345,11 +345,10 @@
       (finally
         (delete-tree! tmp)))))
 
-(deftest phase-3-delta-lateon-embeddings-gc-and-systemd
+(deftest phase-3-delta-lateon-embeddings-and-gc
   (let [tmp (temp-dir "llm-context-e2e-p3-")
         rt (.resolve tmp "rt")
-        dd (.resolve tmp "dd")
-        sysd (.resolve tmp "systemd")]
+        dd (.resolve tmp "dd")]
     (try
       (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo") "ws-a" "ws-c")
             ws-a (get clones "ws-a")
@@ -402,7 +401,7 @@
                 ;; Base snapshot & clean clone remain intact
                 (is (= 1 (count (:bases (first (maintenance/list-repos dd))))))
                 (is (= :base (get-in (req (str rt) ws-c {:op :query :subcommand "stats" :args []})
-                                     [:meta :source])))))))
+                                     [:meta :source]))))))))
       (finally
         (delete-tree! tmp)))))
 

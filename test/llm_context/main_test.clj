@@ -96,7 +96,7 @@
                                   :quantization :int8
                                   :fallback-reasons [:cudnn-missing]}}}))]
     (is (str/includes? output "Warning: semantic inference is using cpu/int8"))
-    (is (str/includes? output "libcudnn.so.9"))
+    (is (str/includes? output "auto fallback: cudnn-missing"))
     (is (str/includes? output "llm-context doctor"))))
 
 (deftest semantic-status-surfaces-runtime-provider-failure
