@@ -10,7 +10,6 @@
             [llm-context.query :as query]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.document :as semantic-document]
-            [llm-context.storage :as storage]
             [llm-context.store :as store]
             [llm-context.version :as version]))
 
@@ -47,12 +46,8 @@
 
 (defn- persist!
   ([graph config entities progress]
-   (persist! graph nil config entities nil progress nil))
+   (persist! graph config entities nil progress))
   ([graph config entities analyzers progress]
-   (persist! graph nil config entities analyzers progress nil))
-  ([graph project config entities analyzers progress]
-   (persist! graph project config entities analyzers progress nil))
-  ([graph project config entities analyzers progress operation-guard]
   ;; A full analysis is the format upgrade boundary. Semantic operational
   ;; records belong to a versioned document/index contract and must not make a
   ;; new graph appear complete merely because an older index was complete.
@@ -65,18 +60,6 @@
                          :batch-size persistence-batch-size
                          :max-transaction-weight
                          (get-in config [:store :max-transaction-weight])
-                         :before-transaction
-                         (when project
-                           (fn [{:keys [phase]}]
-                             (let [snapshot
-                                   (if operation-guard
-                                     (storage/assert-operation-safe!
-                                      operation-guard)
-                                     (storage/assert-headroom!
-                                      project config
-                                      (keyword (str "graph-" (name phase)))))]
-                               (when (and progress (:sampled? snapshot))
-                                 (emit! progress :storage-sample snapshot)))))
                          :on-progress
                          (when progress
                            #(emit! progress :persist-progress %))})
@@ -171,11 +154,7 @@
   ([project config progress] (prepare-current project config progress :full))
   ([project config progress mode]
    (loop [attempt 0]
-     (let [space (when (and project config)
-                   (storage/assert-headroom! project config
-                                             :analysis-preflight))
-           _ (when space (emit! progress :storage-preflight space))
-           candidate (prepare project config progress mode)]
+     (let [candidate (prepare project config progress mode)]
        (if-not (stale-candidate? project config candidate)
          candidate
          (if (zero? attempt)
@@ -189,13 +168,10 @@
   "Activate a prepared full candidate. Callers coordinate this short mutation
   boundary; semantic reconciliation intentionally happens afterward."
   [graph project config candidate progress]
-  (let [entities (:entities candidate)
-        operation-guard (storage/operation-guard
-                         project config :graph-analysis #{:graph :recovery})]
+  (let [entities (:entities candidate)]
     (emit! progress :persist-start
            {:entities (count entities) :batch-size persistence-batch-size})
-    (persist! graph project config entities (:analyzers candidate) progress
-              operation-guard)
+    (persist! graph config entities (:analyzers candidate) progress)
     (emit! progress :analyzer-finalize-start {})
     (let [quality (query/graph-quality graph)
           graph-revision (semantic-document/graph-revision

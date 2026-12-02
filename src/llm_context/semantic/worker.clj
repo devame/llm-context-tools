@@ -8,7 +8,6 @@
             [llm-context.semantic.progress :as semantic-progress]
             [llm-context.semantic.reconcile :as reconcile]
             [llm-context.semantic.state :as state]
-            [llm-context.storage :as storage]
             [llm-context.store :as store])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]
@@ -820,14 +819,7 @@
 (defn process-once!
   "Lease and synchronously process one bounded job batch."
   [worker]
-  (let [storage-snapshot
-        (if-let [guard (:storage-guard worker)]
-          (storage/assert-operation-safe! guard)
-          (storage/assert-headroom! (:project worker) (:config worker)
-                                    :semantic-index-batch
-                                    (get-in worker
-                                            [:settings :index-path])))
-        time (now worker)
+  (let [time (now worker)
         settings (:settings worker)
         dirty? (seq (with-graph-lock
                       worker
@@ -939,17 +931,14 @@
                  :graph-revision
                  (document/graph-revision
                   (store/database (:graph worker)))})))
-          (cond-> summary
-            (:sampled? storage-snapshot)
-            (assoc :storage storage-snapshot)))))))
+          summary))))
 
 (defn- report-progress! [worker result]
   (let [time (now worker)
         before @(:progress worker)
         snapshot (swap! (:progress worker)
                         semantic-progress/record result time)
-        event (cond-> (assoc snapshot :phase :semantic-indexing)
-                (:storage result) (assoc :storage (:storage result)))
+        event (assoc snapshot :phase :semantic-indexing)
         rate-changed?
         (not= (:recent-completed-symbols-per-second before)
               (:recent-completed-symbols-per-second snapshot))]
@@ -1010,10 +999,6 @@
     :last-renewed (atom {:at nil :job-ids #{}})
     :executor (atom nil)
     :fresh-index? (atom false)
-    :storage-guard
-    (when (and project config)
-      (storage/operation-guard project config :semantic-indexing
-                               #{:semantic-index}))
     :active-profile (atom :steady)
     :backpressure
     (atom {:limited? false

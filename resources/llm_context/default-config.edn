@@ -6,11 +6,7 @@
 
  :store
  {:path ".llm-context/db"
- :max-transaction-weight 16000
-  :minimum-free-space-bytes 10737418240
-  :maximum-operation-growth-bytes 34359738368
-  :storage-sample-interval-ms 5000
-  :free-space-probe-path nil}
+ :max-transaction-weight 16000}
 
  :service
  {:repo-id nil

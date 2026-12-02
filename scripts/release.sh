@@ -30,9 +30,9 @@ creates the matching annotated v<version> tag, and waits for the GitHub release
 workflow unless --no-wait is supplied.
 
 The tagged checkout must already contain the local x86_64 Linux native parser
-library. Build it with scripts/install-dependencies.sh install --with-native
-and commit that Linux artifact; the release workflow builds and overlays the
-ARM Linux, macOS, and Windows variants from GitHub Actions.
+library. Build it with script/build-janet-grammar.sh and commit that Linux
+artifact; the release workflow builds and overlays the ARM Linux, macOS, and
+Windows variants from GitHub Actions.
 
 Environment overrides: REPOSITORY, REMOTE, BRANCH.
 EOF
@@ -221,7 +221,7 @@ VERSION=$(version)
 TAG="v$VERSION"
 
 [[ -s "$ROOT_DIR/resources/lib/x86_64-linux-gnu-tree-sitter-janet.so" ]] || {
-  echo "local Linux native parser artifact is missing; run install-dependencies.sh install --with-native and commit it" >&2
+  echo "local Linux native parser artifact is missing; run script/build-janet-grammar.sh and commit it" >&2
   exit 1
 }
 

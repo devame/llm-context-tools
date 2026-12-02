@@ -19,17 +19,7 @@
 
 (def complete-host
   {:device-visible? true
-   :driver-present? true
-   :driver-compatible? true
-   :libcuda-present? true
-   :cuda-runtime-present? true
-   :cuda-libraries-present? true
-   :cudnn-present? true
-   :ready? true
-   :wsl? false
-   :gpu-name "Test GPU"
-   :driver-version "591.86"
-   :minimum-driver accelerator/minimum-cuda-driver})
+   :ready? true})
 
 (deftest auto-falls-back-to-cpu-int8-with-visible-reasons
   (let [{:keys [executable model]} (temp-layout)]
@@ -59,8 +49,8 @@
                   (constantly {:device-visible? true
                                :cuda-provider-present? false
                                :shared-provider-present? false
-                               :cudnn-present? false
                                :fp32-model-present? true
+                               :reasons [:cuda-provider-missing :shared-provider-missing]
                                :ready? false})]
       (let [error (try
                     (accelerator/resolve-runtime
@@ -73,18 +63,16 @@
                     nil
                     (catch clojure.lang.ExceptionInfo error error))]
         (is (= :accelerator/cuda-unavailable (:type (ex-data error))))
-        (is (= #{:cuda-provider-missing :shared-provider-missing
-                 :cudnn-missing}
+        (is (= #{:cuda-provider-missing :shared-provider-missing}
                (set (:reasons (ex-data error)))))))))
 
 (deftest complete-cuda-selection-emits-only-cuda-switch
   (let [{:keys [executable model root]} (temp-layout)]
     (doseq [path [(.resolve model "model.onnx")
                   (.resolve root "libonnxruntime_providers_cuda.so")
-                  (.resolve root "libonnxruntime_providers_shared.so")
-                  (.resolve root "libcudnn.so.9")]]
+                  (.resolve root "libonnxruntime_providers_shared.so")]]
       (touch path))
-    (with-redefs [accelerator/cuda-host-readiness (constantly complete-host)]
+    (with-redefs [accelerator/cuda-device-visible? (constantly true)]
       (let [selection (accelerator/resolve-runtime
                        {:accelerator :auto :quantization :auto
                         :encoding-sessions 4 :encoding-batch-size 1
@@ -99,42 +87,6 @@
         (is (= 8 (:encoding-batch-size selection)))
         (is (= 1 (:update-concurrency selection)))
         (is (nil? (:fallback-reasons selection)))))))
-
-(deftest host-description-surfaces-corrective-action
-  (let [description (accelerator/describe-host
-                     (assoc complete-host
-                            :driver-present? false
-                            :driver-compatible? false
-                            :cudnn-present? false
-                            :ready? false))]
-    (is (re-find #"GPU: Test GPU" description))
-    (is (re-find #"NVIDIA driver: 591[.]86" description))
-    (is (re-find #"cuDNN 9: missing" description))
-    (is (re-find #"install an NVIDIA driver" description))
-    (is (not (re-find #"install cuDNN 9 and expose" description)))))
-
-(deftest cuda-dependency-installation-is-offered-for-compatible-gpu
-  (is (accelerator/cudnn-installation-eligible?
-       (assoc complete-host :cudnn-present? false)))
-  (is (accelerator/cuda-dependency-installation-eligible?
-       (assoc complete-host
-              :cuda-runtime-present? false
-              :cudnn-present? false)))
-  (doseq [host [(assoc complete-host :device-visible? false :cudnn-present? false)
-                (assoc complete-host :driver-present? false :cudnn-present? false)
-                (assoc complete-host :driver-compatible? false :cudnn-present? false)
-                complete-host]]
-    (is (not (accelerator/cudnn-installation-eligible? host))))
-  (is (not (some #{"install cuDNN 9"}
-                 (accelerator/host-actions
-                  (assoc complete-host
-                         :device-visible? false
-                         :cudnn-present? false)))))
-  (is (some #{"install cuDNN 9 and expose libcudnn.so.9"}
-            (accelerator/host-actions
-             (assoc complete-host
-                    :cuda-runtime-present? false
-                    :cudnn-present? false)))))
 
 (deftest selected-model-artifact-must-exist
   (let [{:keys [executable model]} (temp-layout)

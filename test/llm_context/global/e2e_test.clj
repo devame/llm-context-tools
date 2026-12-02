@@ -15,7 +15,6 @@
             [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
             [llm-context.global.server :as server]
-            [llm-context.global.systemd :as systemd]
             [llm-context.project :as project]
             [llm-context.semantic.document :as semantic-document]
             [llm-context.semantic.index :as semantic-index]
@@ -404,24 +403,6 @@
                 (is (= 1 (count (:bases (first (maintenance/list-repos dd))))))
                 (is (= :base (get-in (req (str rt) ws-c {:op :query :subcommand "stats" :args []})
                                      [:meta :source])))))))
-
-        (testing "systemd unit rendering and install/uninstall"
-          (let [res (systemd/install! {:systemd-dir (str sysd)
-                                       :executable "/opt/bin/llm-context"
-                                       :enable? false})]
-            (is (Files/isRegularFile (Paths/get (:socket-unit res) (make-array String 0))
-                                     (make-array LinkOption 0)))
-            (is (Files/isRegularFile (Paths/get (:service-unit res) (make-array String 0))
-                                     (make-array LinkOption 0)))
-            (let [sock-txt (Files/readString (Paths/get (:socket-unit res) (make-array String 0)))
-                  srv-txt (Files/readString (Paths/get (:service-unit res) (make-array String 0)))]
-              (is (str/includes? sock-txt "ListenStream=%t/llm-context/service.sock"))
-              (is (str/includes? srv-txt "ExecStart=/opt/bin/llm-context service foreground --global --systemd-socket")))
-            (let [uninstalled (systemd/uninstall! {:systemd-dir (str sysd)
-                                                   :skip-systemctl? true})]
-              (is (= 2 (count (:removed uninstalled))))
-              (is (not (Files/exists (.resolve sysd "llm-context.socket")
-                                     (make-array LinkOption 0))))))))
       (finally
         (delete-tree! tmp)))))
 

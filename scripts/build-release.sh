@@ -49,7 +49,7 @@ cd "$ROOT_DIR"
 # The local release input is the Linux/WSL parser library. GitHub Actions
 # overlays the ARM Linux, macOS, and Windows variants before its release build.
 test -s resources/lib/x86_64-linux-gnu-tree-sitter-janet.so || {
-  echo "missing local x86_64 Linux native parser library; run install-dependencies.sh install --with-native" >&2
+  echo "missing local x86_64 Linux native parser library; run script/build-janet-grammar.sh" >&2
   exit 1
 }
 

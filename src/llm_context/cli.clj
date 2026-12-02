@@ -203,58 +203,6 @@
         (throw (ex-info (unknown-msg arg) {:exit-code 2})))
       acc)))
 
-(defn- parse-model-options [args]
-  (parse-options
-   args
-   {:source-roots {}}
-   {"--manifest" {:type :string :key :manifest}
-    "--manifest-sha256" {:type :string :key :manifest-sha256}
-    "--cache" {:type :string :key :cache}
-    "--registry" {:type :string :key :registry}
-    "--roles" {:type :fn
-               :parse (fn [acc value]
-                        (assoc acc :selected-roles
-                               (mapv keyword (str/split (or value "") #","))))}
-    "--source-root" {:type :fn
-                     :parse (fn [acc value]
-                              (let [[role path] (str/split (or value "") #"=" 2)]
-                                (when (or (str/blank? role) (str/blank? path))
-                                  (throw (ex-info "--source-root requires ROLE=PATH"
-                                                  {:exit-code 2})))
-                                (assoc-in acc [:source-roots (keyword role)] path)))}}
-   #(str "Unknown models option: " %)))
-
-(defmethod execute "models" [_ _ args]
-  (let [[subcommand & options] args]
-    (case subcommand
-      "install"
-      (let [parsed (parse-model-options options)
-            cache (or (:cache parsed) (System/getenv "LLM_CONTEXT_MODEL_CACHE"))]
-        (when (str/blank? cache)
-          (throw (ex-info "models install requires --cache or LLM_CONTEXT_MODEL_CACHE"
-                          {:exit-code 2})))
-        (let [result ((resolve-fn 'llm-context.model-packages/install!)
-                      (assoc parsed :cache cache))]
-          (doseq [[role package] (:roles result)]
-            (println (format "%s: %s@%s -> %s"
-                             (name role) (:model package) (:revision package)
-                             (:path package)))))
-        0)
-
-      "status"
-      (let [parsed (parse-model-options options)
-            registry (or (:registry parsed)
-                         (System/getenv "LLM_CONTEXT_MODEL_REGISTRY"))
-            installed ((resolve-fn 'llm-context.model-packages/read-registry)
-                       registry)]
-        (if installed
-          (pprint! installed)
-          (println "No installed model registry is configured."))
-        0)
-
-      (throw (ex-info "Usage: llm-context models install|status [options]"
-                      {:exit-code 2})))))
-
 (defn- confirm-project-root? [context]
   (printf "Initialize llm-context in %s? [y/N] " (:root-str context))
   (flush)
@@ -296,44 +244,25 @@
   (reduce + 0 (map #(long (or (:count %) 1)) diagnostics)))
 
 (defmethod execute "doctor" [context _ args]
-  (when-let [unknown (first (remove #{"--verify-checksums"} args))]
+  (when-let [unknown (first args)]
     (throw (ex-info (str "Unknown doctor option: " unknown) {:exit-code 2})))
-  (let [verify-checksums? (boolean (some #{"--verify-checksums"} args))
-        checks ((resolve-fn 'llm-context.runtime.doctor/check)
-                context (load-config context)
-                {:verify-checksums? verify-checksums?})]
+  (let [checks ((resolve-fn 'llm-context.runtime.doctor/check)
+                context (load-config context) {})]
     ((resolve-fn 'llm-context.runtime.doctor/print-report) checks)
     (if ((resolve-fn 'llm-context.runtime.doctor/healthy?) checks) 0 1)))
-
-(defmethod execute "setup" [_ _ args]
-  (let [unknown (first (remove #{"--install-cudnn" "--yes"} args))]
-    (when unknown
-      (throw (ex-info (str "Unknown setup option: " unknown) {:exit-code 2})))
-    ((resolve-fn 'llm-context.runtime.setup/run!)
-     {:install-cudnn? (boolean (some #{"--install-cudnn"} args))
-      :yes? (boolean (some #{"--yes"} args))})))
 
 (defn- analysis-progress-message
   [{:keys [stage files diagnostics completed total file entities
            exact-edges references external dynamic ambiguous unresolved
            upserts deletes deferred batch-size phase
            written skipped
-           elapsed-seconds archive-path probe-path usable-bytes
-           minimum-free-space-bytes]
+           elapsed-seconds archive-path]
     :as event}]
   (case stage
     :discover-start "Discovering source files..."
     :legacy-graph-archived
     (str "Archived the interrupted legacy graph at " archive-path
          "; rebuilding from a fresh database...")
-    :storage-preflight
-    (format "Storage preflight: %.1f GiB usable at %s (%.1f GiB reserve)"
-            (/ (double usable-bytes) 1073741824.0) probe-path
-            (/ (double minimum-free-space-bytes) 1073741824.0))
-    :storage-sample
-    (format "Storage growth: %.2f GiB"
-            (/ (double (or (:operation-growth-bytes event) 0))
-               1073741824.0))
     :discover-complete
     (format "Discovered %d supported files (%d diagnostics)" files diagnostics)
     :parse-progress (format "Parsing %d/%d: %s" completed total file)
@@ -1253,53 +1182,6 @@
 (defmethod execute "summary" [cli-context _ args]
   (execute cli-context "export" (concat ["--format" "markdown"] args)))
 
-(defmethod execute "integrate" [cli-context _ args]
-  (let [target (some-> (first args) keyword)
-        force? (boolean (some #{"--force"} (next args)))]
-    (when-not target
-      (throw (ex-info "integrate requires claude, codex, or generic"
-                      {:exit-code 2})))
-    (when-let [unknown (first (remove #{"--force"} (next args)))]
-      (throw (ex-info (str "Unexpected integrate argument: " unknown)
-                      {:exit-code 2})))
-    (println "Installed"
-             (str ((resolve-fn 'llm-context.integrations/install!)
-                   cli-context target force?)))
-    0))
-
-(defn- compact-copy-destination [cli-context args]
-  (let [{:keys [output]}
-        (parse-options
-         args
-         {:output nil}
-         {"--output" {:type :string :key :output
-                      :missing "maintenance compact-copy --output requires a path"}}
-         #(str "Unknown maintenance compact-copy option: " %))
-        relative (or output
-                     (str ".llm-context/maintenance/graph-copy-"
-                          (System/currentTimeMillis)))]
-    (.normalize
-     (let [path (java.nio.file.Paths/get relative (make-array String 0))]
-       (if (.isAbsolute path)
-         path
-         (.resolve ^java.nio.file.Path (:root cli-context) path))))))
-
-(defn- parse-cleanup-options [args]
-  (let [options
-        (parse-options
-         args
-         {:apply? false}
-         {"--older-than-days"
-          {:type :pos-int :key :older-than-days
-           :missing "maintenance cleanup --older-than-days requires a value"
-           :invalid "--older-than-days requires a positive integer"}
-          "--apply" {:type :bool :key :apply?}}
-         #(str "Unknown maintenance cleanup option: " %))]
-    (when-not (:older-than-days options)
-      (throw (ex-info "maintenance cleanup requires --older-than-days DAYS"
-                      {:exit-code 2})))
-    options))
-
 (defn- parse-gc-options [args defaults]
   (parse-options
    args
@@ -1315,43 +1197,8 @@
      :invalid "--keep-bases requires a positive integer"}}
    #(str "Unknown maintenance gc option: " %)))
 
-(defn- parse-install-systemd-options [args]
-  (parse-options
-   args
-   {:enable? false}
-   {"--enable" {:type :bool :key :enable?}
-    "--executable" {:type :string :key :executable
-                    :missing "service install-systemd --executable requires a path"}}
-   #(str "Unknown service install-systemd option: " %)))
-
 (defmethod execute "maintenance" [cli-context _ args]
-  (case (or (first args) "status")
-    "status"
-    (do
-      (when-let [unknown (second args)]
-        (throw (ex-info (str "Unknown maintenance status option: " unknown)
-                        {:exit-code 2})))
-      (pprint!
-       ((resolve-fn 'llm-context.storage/inventory)
-        cli-context (load-config cli-context)))
-      0)
-    "compact-copy"
-    (let [destination (compact-copy-destination cli-context (next args))
-          settings (load-config cli-context)
-          result (with-compatible-graph
-                   cli-context settings
-                   #((resolve-fn 'llm-context.store/compact-copy!) % destination))]
-      (pprint! result)
-      0)
-    "cleanup"
-    (let [{:keys [apply? older-than-days]} (parse-cleanup-options (next args))
-          operation (if apply?
-                      'llm-context.storage/apply-cleanup!
-                      'llm-context.storage/cleanup-plan)]
-      (pprint!
-       ((resolve-fn operation) cli-context (load-config cli-context)
-        older-than-days))
-      0)
+  (case (or (first args) "repos")
     "repos"
     (do
       (when-let [unknown (second args)]
@@ -1396,19 +1243,6 @@
 (defmethod execute "service" [cli-context _ args]
   (let [subcommand (or (first args) "status")]
     (case subcommand
-      "install-systemd"
-      (let [options (parse-install-systemd-options (next args))]
-        (pprint!
-         ((resolve-fn 'llm-context.global.systemd/install!) options))
-        0)
-      "uninstall-systemd"
-      (do
-        (when-let [unknown (second args)]
-          (throw (ex-info (str "Unknown service uninstall-systemd option: " unknown)
-                          {:exit-code 2})))
-        (pprint!
-         ((resolve-fn 'llm-context.global.systemd/uninstall!) {}))
-        0)
       "foreground"
       (let [unknown (first (remove #{"--systemd-socket"} (next args)))
             _ (when unknown
@@ -1482,7 +1316,7 @@
 (defn run [args]
   (try
     (let [{:keys [project command args] :as options} (parse-args args)
-          needs-project? (not (#{"help" "version" "models"} command))
+          needs-project? (not (#{"help" "version"} command))
           context (when needs-project?
                     ((resolve-fn 'llm-context.project/context)
                      (resolve-project-path project)))

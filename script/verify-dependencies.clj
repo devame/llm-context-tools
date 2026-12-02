@@ -2,8 +2,7 @@
   "Check that repository dependency declarations agree with the canonical EDN manifest."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
-            [clojure.string :as str]
-            [llm-context.model-packages :as model-packages]))
+            [clojure.string :as str]))
 
 (def root (io/file (System/getProperty "user.dir")))
 (def manifest
@@ -38,11 +37,16 @@
 (defn verify-shape! []
   (check! (= 1 (:dependency-contract-version manifest))
           ":dependency-contract-version must be 1")
-  (try
-    (model-packages/validate! manifest)
-    (catch Exception error
-      (check! false (str "model package contract is invalid: "
-                         (.getMessage error))))))
+  (let [pkg (get-in manifest [:roles :semantic-retriever])]
+    (check! (and (map? pkg)
+                 (string? (:model pkg)) (not (str/blank? (:model pkg)))
+                 (string? (:revision pkg)) (boolean (re-matches #"[0-9a-f]{40}" (:revision pkg)))
+                 (string? (:entrypoint pkg)) (not (str/blank? (:entrypoint pkg)))
+                 (map? (:files pkg)) (seq (:files pkg))
+                 (every? (fn [[f h]]
+                           (and (string? f) (string? h) (re-matches #"[0-9a-f]{64}" h)))
+                         (:files pkg)))
+            "[:roles :semantic-retriever] model package contract is invalid")))
 
 (defn verify-jvm! []
   (check! (= (get-in manifest [:jvm :deps]) (:deps deps))
@@ -86,21 +90,17 @@
 (defn verify-runtime! []
   (let [next-plaid (get-in manifest [:semantic :next-plaid])
         ort (get-in manifest [:semantic :onnx-runtime])
-        cuda (get-in manifest [:semantic :cuda])
         janet (get-in manifest [:language :janet])
         grammar (get-in manifest [:native :janet-grammar])
         tree-sitter (get-in manifest [:native :tree-sitter])]
-    (doseq [path ["install.sh" "install.ps1" "resources/llm_context/default-config.edn"]]
-      (require-literal! path (:version next-plaid) "NextPlaid version")
-      (require-literal! path (:revision (get-in manifest [:roles :semantic-retriever]))
-                        "LateOn model revision")
-      (require-literal! path (:model (get-in manifest [:roles :semantic-retriever]))
-                        "LateOn model ID"))
-    (doseq [path ["install.sh" "install.ps1"]]
-      (require-literal! path (:revision (get-in manifest [:roles :query-router-reranker]))
-                        "query-router model revision")
-      (require-literal! path (:model (get-in manifest [:roles :query-router-reranker]))
-                        "query-router model ID"))
+    (require-literal! "resources/llm_context/default-config.edn"
+                      (:version next-plaid) "NextPlaid version")
+    (require-literal! "resources/llm_context/default-config.edn"
+                      (:revision (get-in manifest [:roles :semantic-retriever]))
+                      "LateOn model revision")
+    (require-literal! "resources/llm_context/default-config.edn"
+                      (:model (get-in manifest [:roles :semantic-retriever]))
+                      "LateOn model ID")
     (require-literal! ".github/workflows/release.yml"
                       (:source-revision next-plaid)
                       "NextPlaid source revision")
@@ -109,11 +109,6 @@
                         "ONNX Runtime archive")
       (require-literal! ".github/workflows/release.yml" sha256
                         "ONNX Runtime archive checksum"))
-    (doseq [path ["install.sh"]]
-      (require-literal! path (:minimum-driver cuda) "minimum NVIDIA driver")
-      (require-literal! path (:debian-package cuda) "cuDNN package"))
-    (require-literal! "src/llm_context/runtime/setup.clj"
-                      "cudnn-package" "cuDNN package binding")
     (doseq [path ["resources/llm_context/janet/catalog-1.41.2.edn"
                  "resources/llm_context/janet/LICENSE.md"]]
       (require-literal! path (:version janet) "Janet catalog version"))
@@ -131,55 +126,12 @@
                       (:zig-minimum-version grammar)
                       "minimum Zig version")))
 
-(defn verify-model-hashes! []
-  (doseq [[role package] (:roles manifest)
-          [filename sha256] (:files package)
-          :when (contains? #{:semantic-retriever :query-router-reranker} role)
-          path ["install.sh" "install.ps1"]]
-    (require-literal! path sha256
-                      (str (name role) " " filename " checksum"))))
-
-(defn github-files []
-  (filter #(.isFile ^java.io.File %)
-          (file-seq (io/file root ".github"))))
-
-(defn require-github-literal! [value description]
-  (check! (some #(str/includes? (slurp ^java.io.File %) value)
-                (github-files))
-          (str description " is missing from .github: " value)))
-
-(defn verify-actions! []
-  (let [actions (get-in manifest [:github :actions])]
-    (doseq [[action version] actions]
-      (let [qualified (case action
-                        "setup-clojure" "DeLaGuardo/setup-clojure"
-                        "setup-zig" "mlugg/setup-zig"
-                        "rust-toolchain" "dtolnay/rust-toolchain"
-                        "rust-cache" "Swatinem/rust-cache"
-                        (str "actions/" action))]
-        (require-github-literal! (str qualified "@" version)
-                                 "GitHub Action pin")))
-    (require-literal! ".github/actions/llm-context-action/action.yml"
-                      (str "v" (get-in manifest [:github :composite-action-release]))
-                      "composite action release")))
-
-(defn verify-removed-mirror! []
-  (doseq [path ["README.md" "docs/user-guide.md" "src" "test"]]
-    (let [file (io/file root path)]
-      (when (.exists file)
-        (doseq [candidate (if (.isDirectory file) (file-seq file) [file])
-                :when (and (.isFile ^java.io.File candidate)
-                           (re-find #"\.(clj|edn|md)$" (.getName ^java.io.File candidate)))]
-          (check! (not (str/includes? (slurp candidate) "llm_context/model-packages.edn"))
-                  (str "removed model manifest path remains in " (.getPath ^java.io.File candidate))))))))
-
 (defn -main [& _]
   (verify-shape!)
   (verify-jvm!)
   (verify-project-version!)
   (verify-toolchain!)
   (verify-runtime!)
-  (verify-model-hashes!)
   (verify-actions!)
   (verify-removed-mirror!)
   (if (seq @errors)

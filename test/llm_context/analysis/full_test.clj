@@ -133,15 +133,14 @@
       (is (= 1 (:files result)))
       (is (pos? (:entities result)))
       (is (= 1 (get-in result [:manifest :files])))
-      (is (= [:storage-preflight
-              :discover-start :discover-complete :parse-progress
+      (is (= [:discover-start :discover-complete :parse-progress
               :analyzer-phase-start :analyzer-phase-complete
               :analyzer-phase-start :analyzer-phase-complete
               :analyzer-phase-start :analyzer-phase-complete
               :analyzer-phase-start :analyzer-phase-complete
               :analyzer-phase-start :analyzer-phase-complete
               :parse-complete
-              :persist-start :storage-sample :persist-progress
+              :persist-start :persist-progress
               :analyzer-finalize-start :analyzer-finalize-complete
               :semantic-reconcile-start :semantic-reconcile-complete
               :complete]

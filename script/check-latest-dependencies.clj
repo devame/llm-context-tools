@@ -192,9 +192,7 @@
       ["tools.build" #(maven-check "tools.build" "io.github.clojure" "tools.build"
                                     [:jvm :build-deps 'io.github.clojure/tools.build])]
       ["Node.js LTS" node-lts-check]
-      ["LateOn-Code" #(model-check :semantic-retriever)]
-      ["query router" #(model-check :query-router-reranker)]
-      ["answer reader" #(model-check :answer-reader)]])))
+      ["LateOn-Code" #(model-check :semantic-retriever)]])))
 
 (defn -main [& args]
   (if (some #{"--offline"} args)

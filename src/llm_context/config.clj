@@ -4,7 +4,6 @@
             [clojure.string :as str]
             [llm-context.accelerator :as accelerator]
             [llm-context.intent :as intent]
-            [llm-context.model-packages :as model-packages]
             [llm-context.source-role :as source-role])
   (:import [java.io PushbackReader]
            [java.nio.file FileAlreadyExistsException Files LinkOption OpenOption Path
@@ -147,14 +146,6 @@
         [[:store :path] string? ":store/:path must be a path string"]
         [[:store :max-transaction-weight] pos-int?
          ":store/:max-transaction-weight must be a positive integer"]
-        [[:store :minimum-free-space-bytes] non-neg-int?
-         ":store/:minimum-free-space-bytes must be a non-negative integer"]
-        [[:store :maximum-operation-growth-bytes] pos-int?
-         ":store/:maximum-operation-growth-bytes must be a positive integer"]
-        [[:store :storage-sample-interval-ms] pos-int?
-         ":store/:storage-sample-interval-ms must be a positive integer"]
-        [[:store :free-space-probe-path] optional-non-blank?
-         ":store/:free-space-probe-path must be nil or a non-blank path"]
         [[:service :repo-id] #(or (nil? %) (valid-repo-id? %))
          ":service/:repo-id must be nil or match [A-Za-z0-9._-]+"]
         [[:global] map? ":global must be a map"]
@@ -255,25 +246,15 @@
   model installation."
   [{:keys [^Path config-file]}]
   (let [cfg-str (some-> config-file str)
-        reg-env (System/getenv "LLM_CONTEXT_MODEL_REGISTRY")
-        reg-path (when (and reg-env (not (str/blank? reg-env)))
-                   (try (Paths/get reg-env (make-array String 0))
-                        (catch Throwable _ nil)))
         cfg-stamp (file-stamp config-file)
-        reg-stamp (file-stamp reg-path)
-        cache-key [cfg-str (:key cfg-stamp) reg-env (:key reg-stamp)]
+        cache-key [cfg-str (:key cfg-stamp)]
         now (System/currentTimeMillis)
-        cacheable? (and (or (nil? cfg-stamp)
-                            (>= (- now (long (:mtime-ms cfg-stamp))) racy-mtime-window-ms))
-                        (or (nil? reg-stamp)
-                            (>= (- now (long (:mtime-ms reg-stamp))) racy-mtime-window-ms)))]
+        cacheable? (or (nil? cfg-stamp)
+                       (>= (- now (long (:mtime-ms cfg-stamp))) racy-mtime-window-ms))]
     (or (when cacheable? (.get loaded-config-cache cache-key))
         (let [user-config (when cfg-stamp
                             (read-edn (.toFile config-file)))
-              registry (model-packages/read-registry reg-env)
-              loaded (validate! (deep-merge (defaults)
-                                            (model-packages/config-overlay registry)
-                                            (or user-config {})))]
+              loaded (validate! (deep-merge (defaults) (or user-config {})))]
           (when cacheable?
             (when (> (.size loaded-config-cache) max-config-cache-entries)
               (.clear loaded-config-cache))

@@ -6,11 +6,8 @@
             [llm-context.cli :as cli]
             [llm-context.config :as config]
             [llm-context.global.client :as global-client]
-            [llm-context.global.systemd :as global-systemd]
             [llm-context.main :as main]
             [llm-context.project :as project]
-            [llm-context.runtime.setup :as runtime-setup]
-            [llm-context.storage :as storage]
             [llm-context.store :as store]
             [llm-context.version :as version])
   (:import [java.nio.file Files]))
@@ -24,17 +21,6 @@
            (with-out-str (main/run ["version"])))))
   (testing "unknown commands are usage errors"
     (is (= 2 (main/run ["no-such-command"])))))
-
-(deftest setup-command-forwards-explicit-installation-confirmation
-  (let [options (atom nil)]
-    (with-redefs [runtime-setup/run!
-                  (fn [value]
-                    (reset! options value)
-                    0)]
-      (is (zero? (cli/execute (project/context ".")
-                              "setup"
-                              ["--install-cudnn" "--yes"]))))
-    (is (= {:install-cudnn? true :yes? true} @options))))
 
 (deftest global-argument-parsing
   (is (= {:project "/tmp/example"
@@ -390,59 +376,6 @@
                       :documents-per-minute 120.0}}}
           nil nil))))
 
-(deftest compact-copy-runs-directly-on-local-store
-  (let [root (Files/createTempDirectory
-              "llm-context-maintenance-copy-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root))
-                       :options {:quiet? true})
-        copied-dest (atom nil)
-        output (with-out-str
-                 (with-redefs
-                  [store/open (fn [_ _] (reify java.io.Closeable (close [_])))
-                   store/assert-query-compatible! (fn [_] nil)
-                   store/compact-copy!
-                   (fn [_ dest]
-                     (reset! copied-dest (str dest))
-                     {:verified? true :copy-path (str dest)})]
-                   (is (zero? (cli/execute
-                               context "maintenance"
-                               ["compact-copy" "--output" "copy"])))))]
-    (is (= (str (.resolve root "copy")) @copied-dest))
-    (is (str/includes? output ":verified? true"))))
-
-(deftest maintenance-status-is-read-only-and-local
-  (let [root (Files/createTempDirectory
-              "llm-context-maintenance-status-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root))
-                       :options {:quiet? true})
-        requested? (atom false)
-        output (with-out-str
-                 (with-redefs [global-client/request!
-                               (fn [& _] (reset! requested? true))]
-                   (is (zero? (cli/execute context "maintenance" ["status"])))))]
-    (is (false? @requested?))
-    (is (str/includes? output ":components"))
-    (is (str/includes? output ":semantic-index"))))
-
-(deftest maintenance-cleanup-is-dry-run-unless-apply-is-explicit
-  (let [root (Files/createTempDirectory
-              "llm-context-maintenance-cleanup-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root))
-                       :options {:quiet? true})
-        calls (atom [])]
-    (with-redefs [storage/cleanup-plan
-                  (fn [_ _ days] (swap! calls conj [:plan days]) {:applied? false})
-                  storage/apply-cleanup!
-                  (fn [_ _ days] (swap! calls conj [:apply days]) {:applied? true})]
-      (with-out-str (cli/execute context "maintenance"
-                                ["cleanup" "--older-than-days" "30"]))
-      (with-out-str (cli/execute context "maintenance"
-                                ["cleanup" "--older-than-days" "30" "--apply"])))
-    (is (= [[:plan 30] [:apply 30]] @calls))))
-
 (deftest global-cli-flag-validation-and-routing
   (let [root (Files/createTempDirectory
               "llm-context-global-cli-"
@@ -457,9 +390,6 @@
     (is (= {:dry-run? true :overlay-ttl-days 3 :keep-bases 1}
            (#'cli/parse-gc-options ["--dry-run" "--overlay-ttl-days" "3" "--keep-bases" "1"]
                                    {:dry-run? false})))
-    (is (= {:enable? true :executable "/usr/local/bin/llm-context"}
-           (#'cli/parse-install-systemd-options
-            ["--enable" "--executable" "/usr/local/bin/llm-context"])))
     (let [requests (atom [])]
       (with-redefs [global-client/request!
                     (fn [_ payload _]
@@ -468,18 +398,7 @@
         (let [out (with-out-str
                     (is (zero? (cli/execute context "maintenance" ["gc" "--dry-run"]))))]
           (is (str/includes? out ":dry-run? true"))
-          (is (= :maintenance-gc (:op (first @requests)))))))
-    (let [installed (atom nil)]
-      (with-redefs [global-systemd/install!
-                    (fn [opts]
-                      (reset! installed opts)
-                      {:socket-unit "/tmp/llm-context.socket"
-                       :service-unit "/tmp/llm-context.service"
-                       :enabled? false})]
-        (let [out (with-out-str
-                    (is (zero? (cli/execute context "service" ["install-systemd"]))))]
-          (is (str/includes? out "llm-context.socket"))
-          (is (= {:enable? false} @installed)))))))
+          (is (= :maintenance-gc (:op (first @requests)))))))))
 
 (deftest initialization-confirms-the-project-root
   (let [root (Files/createTempDirectory

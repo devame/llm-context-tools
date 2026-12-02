@@ -1,5 +1,5 @@
 {:usage-body
- "Usage: llm-context [global-options] <command> [command-options]\n\nGlobal options:\n  -C, --project PATH   Project root (default: current directory)\n  --no-service         Run in-process without starting or contacting a daemon\n  --no-autostart       Fail immediately if global daemon is not running\n  --repo-id ID         Override canonical repository ID\n  -q, --quiet          Suppress informational output\n  -h, --help           Show this help\n\nCommands:\n  init [--yes]         Confirm the project root and write llm-context.edn\n  analyze              Update the semantic graph\n    --promote-base     Build or advance the shared base snapshot\n    --overlay-only     Refresh only the calling workspace's delta overlay\n    --full             Rebuild the active base snapshot from scratch\n    --check            Validate a source snapshot without writing data\n    --no-service       Run analysis in-process without starting a daemon\n  query                Query the semantic graph\n  semantic             Inspect or synchronize LateOn indexing\n  maintenance          Inspect storage or GC global overlays and bases\n  models               Install or inspect verified model packages\n  context              Build a symbol or natural-language context packet\n  export               Export graph data\n  summary              Export a Markdown graph summary\n  integrate            Install agent guidance\n  service              Manage the global multi-worktree daemon\n  stats                Show graph statistics\n  entry-points         Show inferred entry points\n  side-effects         Show classified side effects\n  doctor               Check runtime capabilities\n  setup                Check GPU/CUDA prerequisites and offer safe fixes\n  version              Print the application version\n\nRun 'llm-context <command> --help' or 'llm-context help <command> [subcommand]' for command options.\n"
+ "Usage: llm-context [global-options] <command> [command-options]\n\nGlobal options:\n  -C, --project PATH   Project root (default: current directory)\n  --no-service         Run in-process without starting or contacting a daemon\n  --no-autostart       Fail immediately if global daemon is not running\n  --repo-id ID         Override canonical repository ID\n  -q, --quiet          Suppress informational output\n  -h, --help           Show this help\n\nCommands:\n  init [--yes]         Confirm the project root and write llm-context.edn\n  analyze              Update the semantic graph\n    --promote-base     Build or advance the shared base snapshot\n    --overlay-only     Refresh only the calling workspace's delta overlay\n    --full             Rebuild the active base snapshot from scratch\n    --check            Validate a source snapshot without writing data\n    --no-service       Run analysis in-process without starting a daemon\n  query                Query the semantic graph\n  semantic             Inspect or synchronize LateOn indexing\n  maintenance          Inspect or GC global overlays and bases\n  context              Build a symbol or natural-language context packet\n  export               Export graph data\n  summary              Export a Markdown graph summary\n  service              Manage the global multi-worktree daemon\n  stats                Show graph statistics\n  entry-points         Show inferred entry points\n  side-effects         Show classified side effects\n  doctor               Check runtime capabilities\n  version              Print the application version\n\nRun 'llm-context <command> --help' or 'llm-context help <command> [subcommand]' for command options.\n"
 
  :topic-subcommands
  ["topics" "registrations" "dispatchers" "subscribers" "state-readers" "state-writers"]
@@ -57,29 +57,20 @@
 
   "maintenance"
   {:text
-   "Usage: llm-context maintenance <subcommand> [options]\n\nInspect local or global storage, run GC, or create compact copies.\n\nSubcommands:\n  status                                     Inspect local/project storage usage (default)\n  compact-copy [--output PATH]               Create a verified compact local DB copy\n  cleanup --older-than-days N [--apply]      Plan or apply local artifact cleanup\n  repos                                      List registered global repository stores\n  gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]  Garbage-collect global overlays/bases\n"
+   "Usage: llm-context maintenance <subcommand> [options]\n\nInspect registered global repos or GC stale overlays and bases.\n\nSubcommands:\n  repos                                      List registered global repository stores (default)\n  gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]  Garbage-collect global overlays/bases\n"
    :subcommands
-   {"status" "Usage: llm-context maintenance status\n\nInventory project-owned graph, semantic index, staging, recovery, and log storage.\n"
-    "compact-copy" "Usage: llm-context maintenance compact-copy [--output PATH]\n\nCreate a provider-native compact graph copy without modifying the live DB.\n"
-    "cleanup" "Usage: llm-context maintenance cleanup --older-than-days N [--apply]\n\nDry-run by default; pass --apply to delete eligible old recovery/staging archives.\n"
-    "repos" "Usage: llm-context maintenance repos\n\nList repositories, base snapshots, and overlays in the global store.\n"
+   {"repos" "Usage: llm-context maintenance repos\n\nList repositories, base snapshots, and overlays in the global store.\n"
     "gc" "Usage: llm-context maintenance gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]\n\nPrune stale global workspace overlays and old base snapshots.\n"}}
 
   "service"
   {:text
-   "Usage: llm-context service <subcommand> [options]\n\nManage the global multi-worktree daemon.\n\nSubcommands:\n  start                          Start the global daemon\n  stop                           Stop the global daemon\n  restart                        Restart the global daemon\n  status [--all]                 Show service and sidecar status (--all shows all global repos)\n  foreground [--systemd-socket]  Run the global daemon in the foreground\n  install-systemd [--enable] [--executable PATH]  Install user systemd socket + service units\n  uninstall-systemd              Remove installed user systemd units\n"
+   "Usage: llm-context service <subcommand> [options]\n\nManage the global multi-worktree daemon.\n\nSubcommands:\n  start                          Start the global daemon\n  stop                           Stop the global daemon\n  restart                        Restart the global daemon\n  status [--all]                 Show service and sidecar status (--all shows all global repos)\n  foreground [--systemd-socket]  Run the global daemon in the foreground\n"
    :subcommands
    {"start" "Usage: llm-context service start\n\nStart the global daemon.\n"
     "stop" "Usage: llm-context service stop\n\nStop the running global daemon.\n"
     "restart" "Usage: llm-context service restart\n\nStop and restart the running global daemon.\n"
     "status" "Usage: llm-context service status [--all]\n\nInspect daemon PID, socket, sidecar readiness, and loaded repositories.\n"
-    "foreground" "Usage: llm-context service foreground [--systemd-socket]\n\nRun the global daemon in the foreground (supports systemd socket activation).\n"
-    "install-systemd" "Usage: llm-context service install-systemd [--enable] [--executable PATH]\n\nInstall ~/.config/systemd/user/llm-context.{socket,service}.\n"
-    "uninstall-systemd" "Usage: llm-context service uninstall-systemd\n\nDisable and remove user systemd units for llm-context.\n"}}
-
-  "models"
-  {:text
-   "Usage: llm-context models install|status [options]\n\nInstall or inspect verified retrieval and routing model packages.\n\nSubcommands:\n  install [--cache PATH] [--manifest PATH] [--manifest-sha256 HASH] [--roles ROLES] [--source-root ROLE=PATH]\n  status [--registry PATH]\n"}
+    "foreground" "Usage: llm-context service foreground [--systemd-socket]\n\nRun the global daemon in the foreground (supports systemd socket activation).\n"}}
 
   "export"
   {:text "Usage: llm-context export [--format edn|json|jsonl|markdown] [--output PATH|-]\n\nExport canonical graph entities or a Markdown summary.\n"}
@@ -90,14 +81,8 @@
   "init"
   {:text "Usage: llm-context init [--yes]\n\nConfirm the canonical project root and write llm-context.edn.\n"}
 
-  "integrate"
-  {:text "Usage: llm-context integrate <claude|codex|generic> [--force]\n\nInstall agent guidance templates into the repository.\n"}
-
   "doctor"
-  {:text "Usage: llm-context doctor [--verify-checksums]\n\nCheck JVM, native parser, GPU/CUDA, and model package runtime health.\n"}
-
-  "setup"
-  {:text "Usage: llm-context setup [--install-cudnn] [--yes]\n\nCheck GPU/CUDA prerequisites and offer safe fixes.\n"}
+  {:text "Usage: llm-context doctor\n\nCheck JVM, native parser, GPU/CUDA, and runtime health.\n"}
 
   "stats"
   {:text "Usage: llm-context stats [--format edn|compact]\n\nAlias for 'llm-context query stats'.\n"}
