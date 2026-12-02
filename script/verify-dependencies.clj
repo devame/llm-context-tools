@@ -95,7 +95,8 @@
       (require-literal! path (:revision (get-in manifest [:roles :semantic-retriever]))
                         "LateOn model revision")
       (require-literal! path (:model (get-in manifest [:roles :semantic-retriever]))
-                        "LateOn model ID")
+                        "LateOn model ID"))
+    (doseq [path ["install.sh" "install.ps1"]]
       (require-literal! path (:revision (get-in manifest [:roles :query-router-reranker]))
                         "query-router model revision")
       (require-literal! path (:model (get-in manifest [:roles :query-router-reranker]))

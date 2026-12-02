@@ -147,77 +147,11 @@
               (query/search-explain-with-attempt
                graph (config/defaults) "river"
                {:mode :fts-only :status :not-requested :candidates []}
-               {:mode :fts-only :intent-rerank? true
-                :intent-advisory
-                {:provider :fixture :status :available
-                 :suggested-shape :set :margin 0.8}})]
+               {:mode :fts-only :intent-rerank? true :seed-mode :multi})]
           (is (= [(:symbol/id owner)] (mapv :id (:results response))))
           (is (= :supported
                  (get-in response [:retrieval :query-plan
                                    :answerability :status]))))))))
-
-(deftest advisory-flow-plan-requires-an-exact-candidate-relationship
-  (let [{:keys [project file entities]} (fixture)
-        candidates [{:id "symbol:caller" :name "validate-input"
-                     :qualified-name "sample/validate-input" :file "src/a.clj"
-                     :scope :scope/top-level :role :role/definition}
-                    {:id "symbol:callee" :name "validate-output"
-                     :qualified-name "sample/validate-output" :file "src/b.clj"
-                     :scope :scope/top-level :role :role/definition}]
-        advisory {:provider :mixedbread-32m :status :available
-                  :suggested-shape :flow
-                  :scores {:flow 10.0 :lookup 9.9 :set 9.8}
-                  :margin 0.1}]
-    (store/with-store [graph project (config/defaults)]
-      (store/replace-file! graph file entities)
-      (with-redefs [query/symbols (fn [_ _ limit]
-                                    ;; The original query is the only lexical
-                                    ;; request and receives the full budget.
-                                    (is (= 100 limit))
-                                    candidates)]
-        (let [response
-              (query/search-explain-with-attempt
-               graph (config/defaults) "how is input validated before output"
-               {:mode :fts-only :status :not-requested :candidates []}
-               {:mode :fts-only :intent-rerank? true
-                :intent-advisory advisory})
-              plan (get-in response [:retrieval :query-plan])]
-          (is (= :flow (:shape plan)))
-          (is (= :model-plus-structure (:planning-authority plan)))
-          (is (= 1 (get-in plan [:structural-support
-                                 :exact-relationships])))
-          (is (= advisory (:advisory plan))))))))
-
-(deftest advisory-flow-plan-rejects-non-execution-relationships
-  (let [{:keys [project file entities]} (fixture)
-        entities (mapv #(if (= "edge:call" (:edge/id %))
-                          (assoc % :edge/kind :edge.kind/contains)
-                          %)
-                       entities)
-        candidates [{:id "symbol:caller" :name "validate-input"
-                     :qualified-name "sample/validate-input" :file "src/a.clj"
-                     :scope :scope/top-level :role :role/definition}
-                    {:id "symbol:callee" :name "validate-output"
-                     :qualified-name "sample/validate-output" :file "src/b.clj"
-                     :scope :scope/top-level :role :role/definition}]
-        advisory {:provider :mixedbread-32m :status :available
-                  :suggested-shape :flow :scores {:flow 10.0 :set 9.8}
-                  :margin 0.2}]
-    (store/with-store [graph project (config/defaults)]
-      (store/replace-file! graph file entities)
-      (with-redefs [query/symbols (fn [_ _ _] candidates)]
-        (let [response
-              (query/search-explain-with-attempt
-               graph (config/defaults) "how is input validated before output"
-               {:mode :fts-only :status :not-requested :candidates []}
-               {:mode :fts-only :intent-rerank? true
-                :intent-advisory advisory})
-              plan (get-in response [:retrieval :query-plan])]
-          (is (= :adaptive (:shape plan)))
-          (is (= :advisory-not-structurally-supported (:reason plan)))
-          (is (= :shape-neutral-fallback (:planning-authority plan)))
-          (is (= 0 (get-in plan [:structural-support
-                                 :exact-relationships]))))))))
 
 (defn trace-fixture [unrelated-count]
   (let [root (Files/createTempDirectory "llm-context-trace-"
@@ -349,62 +283,6 @@
                       (throw (ex-info "fallback should not run" {})))]
         (is (= "sample/caller"
                (:qualified-name (first (query/symbols graph "caller")))))))))
-
-(deftest below-margin-advisory-does-not-disqualify-canonical-functions
-  (let [{:keys [project file entities]} (fixture)
-        owner (first entities)
-        agg {:entity/type :entity.type/aggregate
-             :aggregate/id "aggregate:keys"
-             :aggregate/name "stub-keys"
-             :aggregate/kind :aggregate.kind/literal-set
-             :aggregate/owner (:symbol/id owner)
-             :aggregate/file (:file/id file)
-             :aggregate/completeness :complete-static
-             :aggregate/member-count 2
-             :aggregate/member-kind :keyword
-             :aggregate/analyzer :neutral-fixture
-             :aggregate/search-text "stub keys alpha beta"
-             :source/start-line 1 :source/start-column 1
-             :source/end-line 2 :source/end-column 1}
-        member {:entity/type :entity.type/membership
-                :membership/id "membership:alpha"
-                :membership/aggregate (:aggregate/id agg)
-                :membership/value ":alpha"
-                :membership/value-kind :keyword
-                :membership/ordinal 1
-                :membership/evidence :literal
-                :source/start-line 1 :source/start-column 2}
-        fn-candidate {:id "symbol:callee" :name "callee"
-                      :qualified-name "sample/callee" :file "src/a.clj"
-                      :scope :scope/top-level :role :role/definition}
-        owner-candidate {:id "symbol:caller" :name "caller"
-                         :qualified-name "sample/caller" :file "src/a.clj"
-                         :scope :scope/top-level :role :role/definition}]
-    (store/with-store [graph project (config/defaults)]
-      (store/replace-file! graph file (into entities [agg member]))
-      (with-redefs [query/symbols (fn [_ _ _] [fn-candidate owner-candidate])
-                    query/aggregate-symbols (fn [_ _ _] [])]
-        (let [response
-              (query/search-explain-with-attempt
-               graph (config/defaults) "where is callee implemented"
-               {:mode :fts-only :status :not-requested :candidates []}
-               {:mode :fts-only
-                :intent-rerank? true
-                :intent-advisory {:provider :mixedbread-32m
-                                  :status :available
-                                  :suggested-shape :set
-                                  :margin 0.017}})
-              results (:results response)
-              by-id (into {} (map (juxt :id identity)) results)]
-          (is (true? (get-in by-id ["symbol:callee" :structurally-qualified?])))
-          (is (= [:canonical-definition]
-                 (get-in by-id ["symbol:callee" :structural-reasons])))
-          (is (= :adaptive (get-in response [:retrieval :query-plan :shape])))
-          (is (= :advisory-below-margin
-                 (get-in response [:retrieval :query-plan :reason])))
-          (is (= :unknown
-                 (get-in response [:retrieval :query-plan
-                                   :answerability :status]))))))))
 
 (deftest fulltext-symbol-search-honors-limits-beyond-ten
   (let [root (Files/createTempDirectory "llm-context-fts-top-"

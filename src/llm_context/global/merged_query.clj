@@ -606,8 +606,7 @@
 (defn- fuse-merged-search
   [base-graph overlay config term semantic-attempt overlay-candidates
    {:keys [mode source-preference intent-rerank? seed-mode max-seeds
-           intent-advisory candidate-reranker precomputed-lexical-results
-           precomputed-rerank-query ranking-weights include-features?]}]
+           precomputed-lexical-results ranking-weights include-features?]}]
   (let [merged-graph (merged-view/wrap-graph base-graph overlay)
         db (store/database merged-graph)
         mode (retrieval-mode/normalize (or mode (:mode semantic-attempt) retrieval-mode/default))
@@ -626,9 +625,9 @@
                                  base-graph overlay term candidate-limit intent-rerank?))
         lex-by-id (into {} (map (juxt :id identity)) lexical-results)
         ov-syms-map (:symbols-by-id overlay)
-        {:keys [response agg-cache]}
+        response
         (if (= :fts-only mode)
-          {:response (hybrid/fts-explain lexical-results)}
+          (hybrid/fts-explain lexical-results)
           (let [lateon (get-in config [:semantic :lateon-code])
                 delta (overlay-semantic/semantic-delta base-graph overlay config)
                 ov-map? (map? overlay-candidates)
@@ -687,11 +686,6 @@
                                    db (vec (distinct (concat (take 25 lexical-ids)
                                                              (take 25 semantic-ids))))))
                 pref-resolved (:resolved (source-role/resolve-preference source-preference term))
-                router-strategy (pipeline/router-strategy-for-search
-                                 config term plan mode intent-advisory)
-                agg-for-all (when (and (= :hybrid mode) (= :set router-strategy))
-                              (graph-read/aggregates-for-symbols db all-ids))
-                aggregate-symbol-ids (when agg-for-all (set (keys agg-for-all)))
                 results (hybrid/fuse-ranked-ids all-syms term lexical-ids semantic-ids
                                                 (when (= :hybrid mode)
                                                   (cond-> {:semantic-score-by-id sem-score-by-id
@@ -699,8 +693,6 @@
                                                            :corpus-stats corpus-stats
                                                            :field-tokens-fn (merged-field-tokens-fn base-db overlay)
                                                            :candidate-edges candidate-edges
-                                                           :router-strategy router-strategy
-                                                           :aggregate-symbol-ids aggregate-symbol-ids
                                                            :production-only? (= :production pref-resolved)
                                                            :source-role-overrides (get-in config [:context :source-role-overrides])
                                                            :include-features? (boolean include-features?)}
@@ -719,46 +711,35 @@
 
                              :else
                              (:status semantic-attempt))]
-            {:response
-             {:results results
-              :retrieval (cond-> {:mode mode
-                                  :status sem-status
-                                  :latency-ms (:latency-ms semantic-attempt 0)
-                                  :requested-timeout-ms (:requested-timeout-ms semantic-attempt)
-                                  :effective-timeout-ms (:effective-timeout-ms semantic-attempt)
-                                  :fallback? (and (= :hybrid mode) (not= :ok sem-status))
-                                  :raw-candidate-count raw-count
-                                  :accepted-fresh-candidate-count accepted-count
-                                  :rejected-stale-candidate-count rejected-count
-                                  :overlay-semantic-freshness (if ov-map?
-                                                                (or (:overlay-semantic-freshness overlay-candidates) :complete)
-                                                                :complete)
-                                  :overlay-reused-base-symbols (:reused-count delta)
-                                  :overlay-delta-chunks (:delta-chunk-count delta)
-                                  :overlay-encoded-chunks (if ov-map?
-                                                            (or (:delta-chunks-encoded overlay-candidates) (count ov-cands))
-                                                            (count ov-cands))}
-                           (:qpp telemetry) (assoc :qpp (:qpp telemetry))
-                           (:prf telemetry) (assoc :prf (:prf telemetry))
-                           (:router-strategy telemetry) (assoc :router-strategy (:router-strategy telemetry))
-                           (:contrastive telemetry) (assoc :contrastive? true)
-                           (:overfetched? semantic-attempt)
-                           (assoc :base-overfetched? true
-                                  :base-overfetch-candidate-count (:overfetch-candidate-count semantic-attempt))
-                           (:error semantic-attempt)
-                           (assoc :error (:error semantic-attempt)))}
-             :agg-cache (when agg-for-all
-                          {:all-id-set (set all-ids) :by-id agg-for-all})}))]
+            {:results results
+             :retrieval (cond-> {:mode mode
+                                 :status sem-status
+                                 :latency-ms (:latency-ms semantic-attempt 0)
+                                 :requested-timeout-ms (:requested-timeout-ms semantic-attempt)
+                                 :effective-timeout-ms (:effective-timeout-ms semantic-attempt)
+                                 :fallback? (and (= :hybrid mode) (not= :ok sem-status))
+                                 :raw-candidate-count raw-count
+                                 :accepted-fresh-candidate-count accepted-count
+                                 :rejected-stale-candidate-count rejected-count
+                                 :overlay-semantic-freshness (if ov-map?
+                                                               (or (:overlay-semantic-freshness overlay-candidates) :complete)
+                                                               :complete)
+                                 :overlay-reused-base-symbols (:reused-count delta)
+                                 :overlay-delta-chunks (:delta-chunk-count delta)
+                                 :overlay-encoded-chunks (if ov-map?
+                                                           (or (:delta-chunks-encoded overlay-candidates) (count ov-cands))
+                                                           (count ov-cands))}
+                          (:qpp telemetry) (assoc :qpp (:qpp telemetry))
+                          (:contrastive telemetry) (assoc :contrastive? true)
+                          (:overfetched? semantic-attempt)
+                          (assoc :base-overfetched? true
+                                 :base-overfetch-candidate-count (:overfetch-candidate-count semantic-attempt))
+                          (:error semantic-attempt)
+                          (assoc :error (:error semantic-attempt)))}))]
     (pipeline/finalize-search-response
      db config term plan response
-     {:mode mode
-      :source-preference source-preference
-      :intent-rerank? intent-rerank?
-      :intent-advisory intent-advisory
-      :candidate-reranker candidate-reranker
-      :precomputed-rerank-query precomputed-rerank-query
-      :include-features? (boolean include-features?)
-      :agg-cache agg-cache})))
+     {:source-preference source-preference
+      :intent-rerank? intent-rerank?})))
 
 (defn search-explain
   ([base-graph overlay semantic-client config term opts]

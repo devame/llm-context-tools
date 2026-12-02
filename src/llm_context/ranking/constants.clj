@@ -1,8 +1,8 @@
 (ns llm-context.ranking.constants
   "Centralized internal tuning constants for lexical scoring, hybrid RRF fusion,
-  query-conditioned graph propagation, pseudo-relevance feedback, and learned
-  candidate reranking. Kept internal rather than in user-facing config until an
-  off-line ablation proves external configuration is warranted.")
+  and query-conditioned graph propagation. Kept internal rather than in
+  user-facing config until an off-line ablation proves external configuration is
+  warranted.")
 
 ;; ---------------------------------------------------------------------------
 ;; Lexical BM25F, field coverage, and idiomatic shape heuristics
@@ -131,8 +131,6 @@
    :shape-weight 0.15
    :ppr-weight 0.030
    :hub-weight 0.025
-   :prf-weight 0.018
-   :set-bonus-weight 0.015
    :centrality-scale 0.03
    :private-mult 0.98
    :container-damp-prose 0.70
@@ -176,18 +174,6 @@
   "Upper clamp on QPP-adjusted lexical RRF weight for prose queries."
   1.15)
 
-(def lookup-sem-weight-multiplier
-  "Semantic RRF dampening when the query router detects a `:lookup` shape."
-  0.94)
-
-(def lookup-lexical-boost
-  "BM25F/field-coverage boost factor when the query router detects `:lookup`."
-  1.08)
-
-(def flow-propagation-multiplier
-  "Graph-propagation multiplier when the query router detects a `:flow` shape."
-  1.20)
-
 (def lit-lex-priority-weight
   "Lexical RRF weight applied to single-token literal hits present in both pools."
   1.8)
@@ -224,14 +210,6 @@
   "Cap on `log1p(prod-callers)` used in Tier-1/Tier-2 centrality scaling."
   2.5)
 
-(def prf-max-top3-coverage
-  "Skip PRF expansion when a top-3 Tier-2 hit already reaches this field coverage."
-  0.55)
-
-(def set-hub-threshold
-  "Minimum HITS hub score for a shaped symbol to receive the `:set` strategy bonus."
-  0.4)
-
 (def overlay-semantic-quantization-scale
   "Multiplicative calibration factor aligning exact float32 overlay MaxSim scores
   with 4-bit quantized NextPlaid base MaxSim scores."
@@ -267,48 +245,3 @@
 (def max-ppr-seeds
   "Maximum number of top Stage-1 entries included in the PPR teleport vector."
   20)
-
-;; ---------------------------------------------------------------------------
-;; In-memory RM3/Bo1 pseudo-relevance feedback (PRF)
-;; ---------------------------------------------------------------------------
-
-(def prf-default-top-docs
-  "Default number of top Stage-1 Tier-2 documents sampled for PRF feedback."
-  3)
-
-(def prf-default-expansion-terms
-  "Maximum expansion terms selected per query in PRF feedback."
-  4)
-
-(def prf-softmax-temp-floor
-  "Minimum temperature floor in Stage-1 PRF document softmax weighting."
-  0.02)
-
-(def prf-max-df-fraction
-  "Maximum corpus document-frequency fraction permitted for PRF expansion terms."
-  0.25)
-
-(def prf-min-term-length
-  "Minimum character length for candidate PRF expansion stems."
-  3)
-
-;; ---------------------------------------------------------------------------
-;; Learned candidate reranker calibration
-;; ---------------------------------------------------------------------------
-
-(def reranker-learned-sigma-floor
-  "Minimum spread floor applied when standardizing learned MaxSim scores to
-  prevent flat score ties from dominating Stage-1 signals."
-  0.012)
-
-(def reranker-default-blend-weight
-  "Default blend weight mixing learned reranker probability with Stage-1 prob."
-  0.22)
-
-(def reranker-z-clip
-  "Symmetric z-score clip bound before logistic probability mapping."
-  3.0)
-
-(def reranker-sigma-epsilon
-  "Numerical floor below which score spread is treated as degenerate."
-  1.0e-4)

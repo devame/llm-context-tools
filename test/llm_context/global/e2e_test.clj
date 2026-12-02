@@ -16,8 +16,6 @@
             [llm-context.global.repo :as repo]
             [llm-context.global.server :as server]
             [llm-context.global.systemd :as systemd]
-            [llm-context.intent.reranker :as candidate-reranker]
-            [llm-context.intent.router :as intent-router]
             [llm-context.project :as project]
             [llm-context.semantic.document :as semantic-document]
             [llm-context.semantic.index :as semantic-index]
@@ -157,13 +155,10 @@
 (defn- with-test-daemon [rt dd opts f]
   (let [client (stub-semantic-client)
         runtime-starts (atom 0)
-        router-starts (atom 0)
         settings (-> (config/defaults)
                      (assoc-in [:semantic :providers] [:lateon-code])
                      (assoc-in [:semantic :lateon-code :enabled] true)
-                     (assoc-in [:semantic :lateon-code :idle-poll-ms] 100)
-                     (assoc-in [:context :query-router :enabled] true)
-                     (assoc-in [:context :candidate-reranker :enabled] false))
+                     (assoc-in [:semantic :lateon-code :idle-poll-ms] 100))
         srv-opts (merge {:runtime-dir (str rt)
                          :data-dir (str dd)
                          :settings settings
@@ -174,13 +169,7 @@
                                              :client client
                                              :client-for-index (fn [_] client)
                                              :endpoint "http://127.0.0.1:0"
-                                             :inference {:accelerator :cpu :quantization :int8}})
-                         :router-factory (fn [_ _]
-                                           (swap! router-starts inc)
-                                           {:status :ready
-                                            :client (intent-router/unavailable :test-stub)
-                                            :reranker (candidate-reranker/unavailable :test-stub)
-                                            :process nil})}
+                                             :inference {:accelerator :cpu :quantization :int8}})}
                         opts)
         srv-future (future (server/start! srv-opts))]
     (try
@@ -188,7 +177,6 @@
       (f {:rt (str rt)
           :dd (str dd)
           :runtime-starts runtime-starts
-          :router-starts router-starts
           :srv-future srv-future})
       (finally
         (try (global-client/stop! {:runtime-dir (str rt)}) (catch Throwable _))
@@ -671,9 +659,7 @@
             settings (-> (config/defaults)
                          (assoc-in [:semantic :providers] [:lateon-code])
                          (assoc-in [:semantic :lateon-code :enabled] true)
-                         (assoc-in [:semantic :lateon-code :idle-poll-ms] 50)
-                         (assoc-in [:context :query-router :enabled] false)
-                         (assoc-in [:context :candidate-reranker :enabled] false))]
+                         (assoc-in [:semantic :lateon-code :idle-poll-ms] 50))]
         (Files/createDirectories bare (make-array FileAttribute 0))
         (git! bare "init" "--bare" "-b" "main")
         (git! tmp "clone" (str bare) (str seed))
@@ -891,31 +877,6 @@
       (let [expected (overlay-semantic/max-sim-score q-par (:embedding (nth entries idx)))]
         (is (< (Math/abs (- (aget parallel-scores idx) (double expected))) 1.0e-9))))))
 
-(deftest force-full-analysis-removes-base-analysis-staging
-  (let [tmp (temp-dir "llm-context-e2e-staging-reset-")
-        rt (.resolve tmp "rt")
-        dd (.resolve tmp "dd")]
-    (try
-      (let [{:keys [clones]} (init-bare-and-clones! (.resolve tmp "repo") "c1")
-            c1 (get clones "c1")]
-        (with-test-daemon rt dd {}
-          (fn [_]
-            (let [r1 (req (str rt) c1 {:op :query :subcommand "stats" :args []})
-                  repo-id (get-in r1 [:meta :repo-id])
-                  base-sha (get-in r1 [:meta :base-sha])
-                  staging-dir (.resolve (paths/base-state-dir dd repo-id base-sha)
-                                        "analysis-staging")
-                  stale-marker (.resolve staging-dir "stale-shard.edn.gz")]
-              (Files/createDirectories staging-dir
-                                       (make-array java.nio.file.attribute.FileAttribute 0))
-              (spit (str stale-marker) "stale")
-              (is (Files/exists stale-marker (make-array LinkOption 0)))
-              (let [rebuild (req (str rt) c1 {:op :analyze :full? true})]
-                (is (:ok rebuild))
-                (is (not (Files/exists stale-marker (make-array LinkOption 0)))))))))
-      (finally
-        (delete-tree! tmp)))))
-
 (deftest overlay-semantic-score-calibration-handles-small-and-divergent-pools
   (let [base-5 (mapv (fn [s] {:score s :metadata {:llm_symbol_id (str "b" s)}})
                      [3.5 3.4 3.3 3.2 3.1])
@@ -952,9 +913,7 @@
             settings (-> (config/defaults)
                          (assoc-in [:semantic :providers] [:lateon-code])
                          (assoc-in [:semantic :lateon-code :enabled] true)
-                         (assoc-in [:semantic :lateon-code :idle-poll-ms] 50)
-                         (assoc-in [:context :query-router :enabled] false)
-                         (assoc-in [:context :candidate-reranker :enabled] false))]
+                         (assoc-in [:semantic :lateon-code :idle-poll-ms] 50))]
         (Files/createDirectories bare (make-array FileAttribute 0))
         (git! bare "init" "--bare" "-b" "main")
         (git! tmp "clone" (str bare) (str seed))

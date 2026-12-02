@@ -74,9 +74,6 @@
 (defn shared-semantic-index-dir ^Path [data]
   (.resolve ^Path data "semantic/next-plaid"))
 
-(defn shared-router-index-dir ^Path [data]
-  (.resolve ^Path data "query-router/next-plaid"))
-
 (defn repos-dir ^Path [data]
   (.resolve ^Path data "repos"))
 

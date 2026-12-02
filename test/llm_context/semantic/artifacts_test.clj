@@ -22,8 +22,7 @@
 
 (deftest pinned-versions-match-the-runtime-contract
   (let [defaults (config/defaults)
-        settings (get-in defaults [:semantic :lateon-code])
-        router (get-in defaults [:context :query-router])]
+        settings (get-in defaults [:semantic :lateon-code])]
     (is (= "1.7.0" artifacts/next-plaid-version))
     (is (= "mixedbread-ai/mxbai-edge-colbert-v0-32m"
            artifacts/query-router-model-id))
@@ -33,10 +32,6 @@
            (:next-plaid-version settings)))
     (is (= artifacts/model-id (:model settings)))
     (is (= artifacts/model-revision (:model-revision settings)))
-    (is (= artifacts/query-router-model-id (:model router)))
-    (is (= artifacts/query-router-model-revision
-           (:model-revision router)))
-    (is (= artifacts/next-plaid-version (:next-plaid-version router)))
     (is (= "v1.7.0"
            (dependencies/value [:semantic :next-plaid :source-tag])))
     (is (= {:encoding {:maximum-texts 64 :collection-window-ms 10}

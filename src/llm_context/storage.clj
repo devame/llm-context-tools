@@ -2,7 +2,6 @@
   "Host-aware free-space protection for generated indexes."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
-            [llm-context.analysis.staging :as staging]
             [llm-context.util.fs :as fs])
   (:import [java.nio.file FileVisitOption Files LinkOption Path Paths]
            [java.nio.file.attribute BasicFileAttributes]
@@ -141,11 +140,6 @@
      :semantic-index
      (configured-path project
                       (get-in config [:semantic :lateon-code :index-path]))
-     :query-router-index
-     (configured-path project
-                      (get-in config [:context :query-router :index-path]))
-     :analysis-staging
-     (configured-path project (get-in config [:analysis :staging-directory]))
      :maintenance (.resolve state-dir "maintenance")
      :logs (.resolve state-dir "logs")}))
 
@@ -154,8 +148,7 @@
   component list is explicit: arbitrary project paths are never traversed."
   [project config]
   (let [paths-by-component (component-paths project config)
-        order [:graph :recovery :semantic-index :query-router-index
-               :analysis-staging :maintenance :logs]]
+        order [:graph :recovery :semantic-index :maintenance :logs]]
     {:storage (status project config)
      :components
      (mapv (fn [component]
@@ -182,10 +175,6 @@
           (= components #{:semantic-index})
           (configured-path project
                            (get-in config [:semantic :lateon-code :index-path]))
-
-          (= components #{:query-router-index})
-          (configured-path project
-                           (get-in config [:context :query-router :index-path]))
 
           :else nil)
         sizes (selected-sizes project config components)]
@@ -273,28 +262,6 @@
        (sort-by :created-at >)
        vec))
 
-(defn- staging-artifacts [project config]
-  (->> (direct-children (staging/root-path project config))
-       (keep
-        (fn [^Path artifact]
-          (when (and (Files/isDirectory artifact no-follow-links)
-                     (re-matches #"[0-9a-f]{32}" (str (.getFileName artifact))))
-            (let [artifact (.normalize (.toAbsolutePath artifact))
-                  index (marker-data (.resolve artifact "index.edn"))
-                  complete? (and (= staging/format-version (:format index))
-                                 (= (str (.getFileName artifact))
-                                    (:generation index))
-                                 (integer? (:completed-at index)))
-                  measured (path-stat artifact)]
-              (assoc measured
-                     :created-at (if complete?
-                                   (:completed-at index)
-                                   (:modified-at measured))
-                     :complete? complete?)))))
-       (filter :created-at)
-       (sort-by :created-at >)
-       vec))
-
 (defn cleanup-plan
   "Plan retention cleanup without mutating the filesystem. Only artifacts
   carrying llm-context's exact marker contract are eligible. The newest
@@ -314,8 +281,7 @@
          [:maintenance
           (marked-artifacts (.resolve ^Path (:state-dir project) "maintenance")
                             ".verified.edn"
-                            :verified-compact-copy)]
-         [:analysis-staging (staging-artifacts project config)]]
+                            :verified-compact-copy)]]
         artifacts
         (mapcat
          (fn [[component entries]]

@@ -4,7 +4,6 @@
   (:require [datalevin.core :as d]
             [llm-context.graph.read :as graph-read]
             [llm-context.semantic.document :as document]
-            [llm-context.semantic.ingestion-plan :as ingestion-plan]
             [llm-context.semantic.index :as index]
             [llm-context.semantic.progress :as semantic-progress]
             [llm-context.semantic.reconcile :as reconcile]
@@ -234,33 +233,15 @@
 
 (defn- ingestion-plan [worker]
   (let [settings (:settings worker)
-        operation-mix (pending-operation-mix worker)
-        pending (reduce + 0 (vals operation-mix))
-        selected
-        (ingestion-plan/plan
-         {:pending-symbol-jobs pending
-          ;; Until documents are rendered, one document per symbol is the
-          ;; deterministic lower-bound estimate. Runtime submission still
-          ;; enforces the exact rendered document bound.
-          :pending-provider-documents-estimate pending
-          :operation-mix operation-mix
-          :accelerator (:accelerator settings)
-          :provider-version (:next-plaid-version settings)
-          :configured-request-batch (:update-batch-size settings)
-          :configured-request-concurrency (:update-concurrency settings)
-          :configured-max-inflight-documents
-          (* (:update-batch-size settings) (:update-concurrency settings))
-          :profile (:ingestion-profile settings)
-          :previous-profile @(:active-profile worker)
-          :cold-ingestion (:cold-ingestion settings)})
-        effective
-        (effective-request-concurrency
-         worker (:request-concurrency-limit selected))
-        selected (assoc selected
-                        :request-concurrency-effective effective
-                        :backpressure @(:backpressure worker))]
-    (reset! (:active-profile worker) (:profile selected))
-    selected))
+        batch (long (or (:update-batch-size settings) 32))
+        concurrency (long (or (:update-concurrency settings) 4))]
+    {:profile :steady
+     :lease-symbol-limit (* batch concurrency)
+     :request-provider-document-limit batch
+     :request-concurrency-limit concurrency
+     :request-concurrency-effective (effective-request-concurrency worker concurrency)
+     :max-inflight-provider-documents (* batch concurrency)
+     :backpressure @(:backpressure worker)}))
 
 (defn- renew-leases! [worker jobs]
   (when (seq jobs)
@@ -535,8 +516,7 @@
                 existing
                 (let [pool-size
                       (int (max (long threads)
-                                (long (or (get-in worker [:settings :update-concurrency]) 1))
-                                (long (or (get-in worker [:settings :cold-ingestion :update-concurrency]) 1))))
+                                (long (or (get-in worker [:settings :update-concurrency]) 1))))
                       factory (reify ThreadFactory
                                 (newThread [_ r]
                                   (doto (Thread. r "llm-context-semantic-upload")

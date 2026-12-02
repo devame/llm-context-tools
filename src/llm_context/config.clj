@@ -131,10 +131,7 @@
     section-errs))
 
 (defn- validation-errors [config]
-  (let [lateon (get-in config [:semantic :lateon-code])
-        cold-ingestion (:cold-ingestion lateon)
-        router (get-in config [:context :query-router])
-        reranker (get-in config [:context :candidate-reranker])]
+  (let [lateon (get-in config [:semantic :lateon-code])]
     (vec
      (concat
       (when-not (map? config)
@@ -147,12 +144,6 @@
          ":analysis/:exclude must be a vector of paths"]
         [[:analysis :max-file-bytes] pos-int?
          ":analysis/:max-file-bytes must be a positive integer"]
-        [[:analysis :resumable-staging] boolean?
-         ":analysis/:resumable-staging must be true or false"]
-        [[:analysis :staging-directory] non-blank-string?
-         ":analysis/:staging-directory must be a non-blank path"]
-        [[:analysis :maximum-staging-generation-bytes] pos-int?
-         ":analysis/:maximum-staging-generation-bytes must be a positive integer"]
         [[:store :path] string? ":store/:path must be a path string"]
         [[:store :max-transaction-weight] pos-int?
          ":store/:max-transaction-weight must be a positive integer"]
@@ -201,25 +192,6 @@
          ":context/:intent-rerank must be true or false"]
         [[:context :intent-candidate-count] pos-int?
          ":context/:intent-candidate-count must be a positive integer"]])
-      (when-not (map? reranker) [":context/:candidate-reranker must be a map"])
-      (collect-path-errors
-       reranker
-       (field-rules
-        ":context/:candidate-reranker"
-        [[:enabled boolean? "must be true or false"]
-         [:blend-weight #(and (number? %) (<= 0.0 (double %) 1.0))
-          "must be between 0.0 and 1.0"]
-         [:candidate-count pos-int? "must be a positive integer"]
-         [:query-timeout-ms pos-int? "must be a positive integer"]
-         [:search-enabled boolean? "must be true or false"]
-         [:search-candidate-count pos-int? "must be a positive integer"]
-         [:search-timeout-ms pos-int? "must be a positive integer"]
-         [:document-cache-size pos-int? "must be a positive integer"]]))
-      (next-plaid-section-errors
-       router ":context/:query-router"
-       "must contain only letters, digits, underscore, or hyphen"
-       [[:minimum-margin #(and (number? %) (not (neg? %)))
-         "must be a non-negative number"]])
       (collect-path-errors
        config
        [[[:context :source-role-overrides]
@@ -243,28 +215,6 @@
         [:update-batch-size pos-int? "must be a positive integer"]
         [:update-concurrency pos-int? "must be a positive integer"]
         [:cuda-update-concurrency pos-int? "must be a positive integer"]])
-      (when-not (map? cold-ingestion)
-        [":semantic/:lateon-code/:cold-ingestion must be a map"])
-      (collect-path-errors
-       cold-ingestion
-       (field-rules
-        ":semantic/:lateon-code/:cold-ingestion"
-        [[:enabled boolean? "must be true or false"]
-         [:backlog-threshold pos-int? "must be a positive integer"]
-         [:exit-threshold pos-int? "must be a positive integer"]
-         [:update-batch-size pos-int? "must be a positive integer"]
-         [:update-concurrency pos-int? "must be a positive integer"]
-         [:max-inflight-provider-documents pos-int? "must be a positive integer"]]))
-      (when (and (pos-int? (:backlog-threshold cold-ingestion))
-                 (pos-int? (:exit-threshold cold-ingestion))
-                 (> (:exit-threshold cold-ingestion)
-                    (:backlog-threshold cold-ingestion)))
-        [":semantic/:lateon-code/:cold-ingestion/:exit-threshold must not exceed :backlog-threshold"])
-      (when (and (pos-int? (:update-batch-size cold-ingestion))
-                 (pos-int? (:max-inflight-provider-documents cold-ingestion))
-                 (< (:max-inflight-provider-documents cold-ingestion)
-                    (:update-batch-size cold-ingestion)))
-        [":semantic/:lateon-code/:cold-ingestion/:max-inflight-provider-documents must hold at least one request"])
       (collect-path-errors
        lateon
        (field-rules

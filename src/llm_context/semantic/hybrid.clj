@@ -9,7 +9,6 @@
             [llm-context.semantic.graph-propagation :as graph-propagation]
             [llm-context.semantic.index :as index]
             [llm-context.semantic.mode :as retrieval-mode]
-            [llm-context.semantic.prf :as prf]
             [llm-context.semantic.reconcile :as reconcile]
             [llm-context.semantic.state :as state]
             [llm-context.source-role :as source-role]
@@ -132,7 +131,6 @@
         base-rrf (+ lex-rrf sem-rrf lit-bonus)]
     (if (and score-aware? (not exact?) (not lit?))
       (let [prose-query? (boolean (:prose-query? features))
-            lookup-strategy? (boolean (:lookup-strategy? features))
             field-cov (double (or (:field-cov features) 0.0))
             lex-factor (double (or (:lex-factor features)
                                    (if prose-query?
@@ -144,14 +142,8 @@
                                 (:has-caller-counts? features)
                                 (:private? features)
                                 (:caller-centrality features))
-            base-bm25f-w (double (:bm25f-weight rw))
-            base-cov-w (double (:field-cov-weight rw))
-            bm25f-w (if lookup-strategy?
-                      (* constants/lookup-lexical-boost base-bm25f-w)
-                      base-bm25f-w)
-            cov-w (if lookup-strategy?
-                    (* constants/lookup-lexical-boost base-cov-w)
-                    base-cov-w)
+            bm25f-w (double (:bm25f-weight rw))
+            cov-w (double (:field-cov-weight rw))
             sem-scale (if prose-query?
                         (double (:sem-scale-prose rw))
                         (double (:sem-scale-short rw)))
@@ -170,28 +162,21 @@
       base-rrf)))
 
 (defn- score-tier2-values
-  [rw score-aware? prose-query? flow-strategy? has-caller-counts? private?
-   caller-centrality stage1-score ppr-score hub-score prf-score set-eligible?
+  [rw score-aware? has-caller-counts? private?
+   caller-centrality stage1-score ppr-score hub-score
    contrastive-penalty? term-count container? alias?]
   (let [{:keys [priv-mult centrality-mult]}
         (caller-multipliers rw score-aware? false false
                             has-caller-counts? private? caller-centrality)
-        prop-mult (if flow-strategy? constants/flow-propagation-multiplier 1.0)
         prop-bonus (if score-aware?
-                     (* priv-mult centrality-mult prop-mult
+                     (* priv-mult centrality-mult
                         (+ (* (double (:ppr-weight rw)) (double ppr-score))
                            (* (double (:hub-weight rw)) (double hub-score))))
                      0.0)
-        prf-bonus (if score-aware?
-                    (* priv-mult centrality-mult (double (:prf-weight rw)) (double prf-score))
-                    0.0)
-        set-bonus (if (and score-aware? set-eligible?)
-                    (* priv-mult centrality-mult (double (:set-bonus-weight rw)))
-                    0.0)
         contrastive-mult (if (and score-aware? contrastive-penalty?)
                            (double (:contrastive-damp rw))
                            1.0)
-        augmented (* contrastive-mult (+ (double stage1-score) prop-bonus prf-bonus set-bonus))
+        augmented (* contrastive-mult (+ (double stage1-score) prop-bonus))
         container-mult (if (and container? (> (long term-count) 1))
                          (double (if (> (long term-count) 2)
                                    (:container-damp-prose rw)
@@ -218,15 +203,13 @@
                            (boolean (:score-aware? features))
                            true)
             prose-query? (boolean (:prose-query? features))
-            flow-strategy? (boolean (:flow-strategy? features))
             stage1-score (or (:stage1-score features)
                              (score-stage1-features rw features))
             term-count (long (or (:term-count features) (if prose-query? 3 1)))]
         (score-tier2-values
-         rw score-aware? prose-query? flow-strategy?
+         rw score-aware?
          (:has-caller-counts? features) (:private? features) (:caller-centrality features)
          stage1-score (or (:ppr features) 0.0) (or (:hub features) 0.0)
-         (or (:prf features) 0.0) (:set-eligible? features)
          (:contrastive-penalty? features) term-count
          (:container? features) (:alias? features))))))
 
@@ -386,8 +369,6 @@
          prose-query? (and (str/includes? pos-trimmed " ") (> term-count 2))
           sem-score-by-id (:semantic-score-by-id opts)
           caller-counts (:caller-counts opts)
-          router-strategy (:router-strategy opts)
-          aggregate-symbol-ids (set (:aggregate-symbol-ids opts))
           rw (if-let [custom (:ranking-weights opts)]
                (if (seq custom)
                  (with-meta (merge default-ranking-weights custom)
@@ -478,12 +459,7 @@
                                    constants/prose-lex-weight-min
                                    constants/prose-lex-weight-max)
                             1.0)
-          lookup-strategy? (and score-aware? prose-query? (= :lookup router-strategy))
-          flow-strategy? (and score-aware? prose-query? (= :flow router-strategy))
-          set-strategy? (and score-aware? prose-query? (= :set router-strategy))
-          semantic-weight (if lookup-strategy?
-                            (* constants/lookup-sem-weight-multiplier base-sem-weight)
-                            base-sem-weight)
+          semantic-weight base-sem-weight
           stage1-entries
           (mapv
            (fn [{:keys [k ids-for-k syms-for-k enriched platforms sem-raw]}]
@@ -550,7 +526,6 @@
                               rw {:tier tier
                                   :score-aware? score-aware?
                                   :prose-query? (boolean prose-query?)
-                                  :lookup-strategy? (boolean lookup-strategy?)
                                   :lex-rrf lex-rrf
                                   :sem-rrf sem-rrf
                                   :lit-bonus lit-bonus
@@ -592,38 +567,17 @@
                   (:candidate-edges opts)
                   {:production-only? (get opts :production-only? true)
                    :source-role-overrides (:source-role-overrides opts)}))
-          tier2-entries (filterv #(= 2 (:tier %)) stage1-entries)
-          max-top3-cov (if (seq tier2-entries)
-                         (->> tier2-entries
-                              (sort-by (comp - :stage1-score))
-                              (take 3)
-                              (map #(double (or (:field-cov %) 0.0)))
-                              (reduce max 0.0))
-                         0.0)
-          prf-res (if (and score-aware? prose-query? (>= (count tier2-entries) 3)
-                           (< max-top3-cov constants/prf-max-top3-coverage))
-                    (prf/feedback-scores
-                     stage1-entries terms corpus-stats field-token-map
-                     {:production-only? (get opts :production-only? true)
-                      :source-role-overrides (:source-role-overrides opts)})
-                    {:scores {} :telemetry {:applied? false :expansion-terms []}})
           neg-terms (:negative-terms split)
           apply-contrastive? (boolean (and score-aware? (:contrastive? split) (seq neg-terms)))
           full-term-count (count (lexical/query-terms term))
           scored
           (->> stage1-entries
                (mapv
-                (fn [{:keys [k ids-for-k enriched platforms tier exact? lit?
+                (fn [{:keys [k enriched platforms tier exact? lit?
                              shape-bonus field-cov stage1-score]
                       :as entry}]
                   (let [ppr-score (double (get-in prop [:ppr k] 0.0))
                         hub-score (double (get-in prop [:hub k] 0.0))
-                        prf-score (double (get-in prf-res [:scores k] 0.0))
-                        set-eligible? (boolean
-                                       (and set-strategy? (not exact?) (not lit?)
-                                            (or (some #(contains? aggregate-symbol-ids %) ids-for-k)
-                                                (and (>= hub-score constants/set-hub-threshold)
-                                                     (pos? (double shape-bonus))))))
                         contrastive-penalty? (boolean
                                               (and apply-contrastive? (= 2 tier)
                                                    (let [ft (get field-token-map k)]
@@ -634,10 +588,10 @@
                         score (if (or exact? lit?)
                                 (double stage1-score)
                                 (score-tier2-values
-                                 rw score-aware? prose-query? flow-strategy?
+                                 rw score-aware?
                                  (:has-caller-counts? entry) (:private? enriched)
                                  (:caller-centrality entry) stage1-score
-                                 ppr-score hub-score prf-score set-eligible?
+                                 ppr-score hub-score
                                  contrastive-penalty? full-term-count container? alias?))
                         features (when include-features?
                                    {:tier tier
@@ -652,7 +606,6 @@
                                     :cal-sem (:cal-sem entry)
                                     :ppr ppr-score
                                     :hub hub-score
-                                    :prf prf-score
                                     :shape-bonus (double shape-bonus)
                                     :prod-callers (:prod-callers entry)
                                     :caller-centrality (:caller-centrality entry)
@@ -661,10 +614,7 @@
                                     :container? container?
                                     :alias? alias?
                                     :contrastive-penalty? contrastive-penalty?
-                                    :set-eligible? set-eligible?
                                     :prose-query? (boolean prose-query?)
-                                    :lookup-strategy? (boolean lookup-strategy?)
-                                    :flow-strategy? (boolean flow-strategy?)
                                     :term-count full-term-count
                                     :score-aware? (boolean score-aware?)
                                     :stage1-score (double stage1-score)})]
@@ -682,14 +632,12 @@
         out
         {::telemetry
          (cond-> {:contrastive (boolean (:contrastive? split))}
-           router-strategy (assoc :router-strategy router-strategy)
            (or lex-qpp sem-qpp)
            (assoc :qpp {:lex lex-qpp
                         :sem sem-qpp
                         :ratio qpp-ratio
                         :semantic-weight semantic-weight
-                        :lexical-weight base-lex-weight})
-           (:telemetry prf-res) (assoc :prf (:telemetry prf-res)))}))))
+                        :lexical-weight base-lex-weight}))}))))
 
 (defn fts-results
   "Annotate bounded Datalevin results for the FTS-only ablation."
@@ -813,10 +761,6 @@
                                                       (take 25 semantic-ids))))))
          pref-resolved (:resolved (source-role/resolve-preference
                                    (or (:source-preference opts) :auto) term))
-         router-strategy (:router-strategy opts)
-         aggregate-symbol-ids (when (and (= :hybrid retrieval-mode-value)
-                                         (= :set router-strategy))
-                                (set (keys (graph-read/aggregates-for-symbols db candidate-ids))))
          results (fuse-ranked-ids symbols term lexical-ids semantic-ids
                                   (when (= :hybrid retrieval-mode-value)
                                     (cond-> {:semantic-score-by-id sem-score-by-id
@@ -824,8 +768,6 @@
                                              :corpus-stats corpus-stats
                                              :field-tokens-fn field-tokens-fn
                                              :candidate-edges candidate-edges
-                                             :router-strategy router-strategy
-                                             :aggregate-symbol-ids aggregate-symbol-ids
                                              :production-only? (= :production pref-resolved)
                                              :source-role-overrides (get-in config [:context :source-role-overrides])
                                              :include-features? (boolean (:include-features? opts))}
@@ -850,8 +792,6 @@
                :accepted-fresh-candidate-count accepted-count
                :rejected-stale-candidate-count (- raw-count accepted-count)}
         (:qpp telemetry) (assoc :qpp (:qpp telemetry))
-        (:prf telemetry) (assoc :prf (:prf telemetry))
-        (:router-strategy telemetry) (assoc :router-strategy (:router-strategy telemetry))
         (:contrastive telemetry) (assoc :contrastive? true)
         (:error semantic-attempt)
         (assoc :error (:error semantic-attempt)))})))

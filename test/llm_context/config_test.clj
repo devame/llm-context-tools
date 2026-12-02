@@ -30,8 +30,6 @@
            (get-in loaded [:semantic :lateon-code :update-concurrency])))
     (is (= :steady
            (get-in loaded [:semantic :lateon-code :ingestion-profile])))
-    (is (false?
-         (get-in loaded [:semantic :lateon-code :cold-ingestion :enabled])))
     (is (= 120000
            (get-in loaded [:semantic :lateon-code :startup-timeout-ms])))
     (is (= 0.4
@@ -45,25 +43,6 @@
     (is (= 4 (get-in loaded [:context :intent-max-seeds])))
     (is (true? (get-in loaded [:context :intent-rerank])))
     (is (= 100 (get-in loaded [:context :intent-candidate-count])))
-    (is (false? (get-in loaded [:context :candidate-reranker :enabled])))
-    (is (not (contains? (get-in loaded [:context :candidate-reranker]) :mode)))
-    (is (= 0.22 (get-in loaded [:context :candidate-reranker :blend-weight])))
-    (is (false? (get-in loaded [:context :candidate-reranker :search-enabled])))
-    (is (= 15 (get-in loaded [:context :candidate-reranker
-                              :search-candidate-count])))
-    (is (= 250 (get-in loaded [:context :candidate-reranker
-                               :search-timeout-ms])))
-    (is (= 30 (get-in loaded [:context :candidate-reranker
-                              :candidate-count])))
-    (is (= 5000 (get-in loaded [:context :candidate-reranker
-                                :query-timeout-ms])))
-    (is (false? (get-in loaded [:context :query-router :enabled])))
-    (is (= "mixedbread-ai/mxbai-edge-colbert-v0-32m"
-           (get-in loaded [:context :query-router :model])))
-    (is (= :cpu (get-in loaded [:context :query-router :accelerator])))
-    (is (= :int8 (get-in loaded [:context :query-router :quantization])))
-    (is (= 250 (get-in loaded [:context :query-router :query-timeout-ms])))
-    (is (= 0.02 (get-in loaded [:context :query-router :minimum-margin])))
     (is (nil? (get-in loaded [:service :repo-id])))
     (is (= :auto (get-in loaded [:global :base-ref])))
     (is (= 200 (get-in loaded [:global :overlay-max-files])))
@@ -205,35 +184,22 @@
           (pr-str
            {:semantic
             {:lateon-code
-             {:ingestion-profile :fast
-              :cold-ingestion
-              {:enabled true
-               :backlog-threshold 100
-               :exit-threshold 101
-               :update-batch-size 512
-               :update-concurrency 2
-               :max-inflight-provider-documents 128}}}}))
+             {:ingestion-profile :fast}}}))
     (let [errors (:errors
                   (ex-data
                    (try (config/load-config context)
                         nil
                         (catch clojure.lang.ExceptionInfo error error))))]
-      (is (some #(re-find #"ingestion-profile" %) errors))
-      (is (some #(re-find #"exit-threshold" %) errors))
-      (is (some #(re-find #"hold at least one request" %) errors)))))
+      (is (some #(re-find #"ingestion-profile" %) errors)))))
 
 (deftest accelerator-and-quantization-settings-are-validated
   (let [context (temp-project)]
     (spit (str (:config-file context))
           (pr-str {:semantic {:lateon-code {:accelerator :cuda
-                                            :quantization :int8}}
-                   :context {:query-router {:accelerator :tpu
-                                            :quantization :binary}}}))
+                                            :quantization :int8}}}))
     (let [errors (:errors
                   (ex-data
                    (try (config/load-config context)
                         nil
                         (catch clojure.lang.ExceptionInfo error error))))]
-      (is (some #(re-find #"lateon-code CUDA cannot use" %) errors))
-      (is (some #(re-find #"query-router/:accelerator" %) errors))
-      (is (some #(re-find #"query-router/:quantization" %) errors)))))
+      (is (some #(re-find #"lateon-code CUDA cannot use" %) errors)))))

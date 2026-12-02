@@ -609,8 +609,7 @@
     graph config term semantic-attempt {}))
   ([graph config term semantic-attempt options-or-mode]
    (let [{:keys [mode source-preference intent-rerank? seed-mode max-seeds
-                 intent-advisory candidate-reranker precomputed-lexical-results
-                 precomputed-rerank-query ranking-weights include-features?]}
+                 precomputed-lexical-results ranking-weights include-features?]}
          (if (map? options-or-mode)
            options-or-mode
            {:mode options-or-mode})
@@ -631,8 +630,6 @@
                            :else (intent-lexical-results
                                   graph term candidate-limit intent-rerank?))
          db (store/database graph)
-         router-strategy (pipeline/router-strategy-for-search
-                          config term plan mode intent-advisory)
          response
          (case mode
            :fts-only (hybrid/fts-explain lexical-results)
@@ -641,18 +638,12 @@
            :hybrid (hybrid/fuse-with-metadata
                     graph config term lexical-results semantic-attempt mode
                     (cond-> {:source-preference source-preference
-                             :router-strategy router-strategy
                              :include-features? (boolean include-features?)}
                       ranking-weights (assoc :ranking-weights ranking-weights))))]
      (pipeline/finalize-search-response
       db config term plan response
-      {:mode mode
-       :source-preference source-preference
-       :intent-rerank? intent-rerank?
-       :intent-advisory intent-advisory
-       :candidate-reranker candidate-reranker
-       :precomputed-rerank-query precomputed-rerank-query
-       :include-features? (boolean include-features?)}))))
+      {:source-preference source-preference
+       :intent-rerank? intent-rerank?}))))
 
 (defn search-explain
   "Run semantic retrieval (when enabled) and fuse with lexical and graph state."
@@ -661,9 +652,7 @@
   ([graph semantic-client config term {:keys [mode source-preference
                                               intent-rerank?
                                               semantic-timeout-ms seed-mode
-                                              max-seeds intent-advisory
-                                              candidate-reranker
-                                              ranking-weights
+                                              max-seeds ranking-weights
                                               include-features?]
                                        :or {mode retrieval-mode/default
                                             source-preference :none}}]
@@ -680,8 +669,7 @@
         :candidate-count (:semantic-candidate-count plan)})
       (cond-> {:mode mode :source-preference source-preference
                :intent-rerank? intent-rerank? :seed-mode seed-mode
-               :max-seeds max-seeds :intent-advisory intent-advisory
-               :candidate-reranker candidate-reranker
+               :max-seeds max-seeds
                :include-features? (boolean include-features?)}
         ranking-weights (assoc :ranking-weights ranking-weights))))))
 

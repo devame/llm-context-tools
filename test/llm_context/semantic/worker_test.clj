@@ -270,35 +270,6 @@
           (is (= 32 @maximum-pending))
           (is (empty? @pending)))))))
 
-(deftest opt-in-cold-profile-routes-leasing-and-requests-through-the-planner
-  (let [definitions (apply str (for [index (range 30)]
-                                 (format "(def value-%d %d)\n" index index)))
-        {:keys [project]} (fixture (str "(ns sample.app)\n" definitions))
-        client (fake/create)
-        cold-settings
-        (-> settings
-            (assoc-in [:semantic :lateon-code :update-batch-size] 2)
-            (assoc-in [:semantic :lateon-code :update-concurrency] 1)
-            (assoc-in [:semantic :lateon-code :ingestion-profile] :cold)
-            (assoc-in [:semantic :lateon-code :cold-ingestion]
-                      {:enabled true
-                       :backlog-threshold 1
-                       :exit-threshold 1
-                       :update-batch-size 10
-                       :update-concurrency 2
-                       :max-inflight-provider-documents 20}))]
-    (store/with-store [graph project cold-settings]
-      (let [semantic-worker
-            (worker/create graph project cold-settings client
-                           {:owner "cold-profile-worker"})
-            result (worker/process-once! semantic-worker)]
-        (is (= :cold (get-in result [:ingestion-plan :profile])))
-        (is (= :configured-cold (get-in result [:ingestion-plan :reason])))
-        (is (= 20 (:leased result)))
-        (is (= 2 (:request-count result)))
-        (is (= 2 (:request-concurrency-effective result)))
-        (is (= 20 (:request-provider-documents result)))))))
-
 (deftest worker-recovers-leases-that-expire-after-startup
   (let [{:keys [project]} (fixture)
         client (fake/create)

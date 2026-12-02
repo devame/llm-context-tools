@@ -10,7 +10,6 @@
             [llm-context.global.paths :as global-paths]
             [llm-context.global.repo :as global-repo]
             [llm-context.global.semantic-pool :as semantic-pool]
-            [llm-context.intent.router :as intent-router]
             [llm-context.parser.jtreesitter :as jtreesitter]
             [llm-context.parser.provider :as parser]
             [llm-context.semantic.artifacts :as artifacts]
@@ -164,33 +163,15 @@
            (cond
              (not lateon-enabled?) "provider disabled"
              (not cuda-requested?) "CUDA not requested; configured for CPU"
-             :else (accelerator/describe-host host))})
-        router-settings (get-in config [:context :query-router])
-        router-enabled? (:enabled router-settings)
-        reranker-enabled? (get-in config [:context :candidate-reranker :enabled])
-        advisory-enabled? (or router-enabled? reranker-enabled?)
-        router-model-path (when advisory-enabled?
-                            (semantic-runtime/model-path project router-settings))
-        router-verification
-        (when router-model-path
-          (artifacts/verify-query-router-model
-           router-model-path {:verify-checksums? verify-checksums?}))
-        {router-model-ok? :ok? router-model-check :check}
-        (verify-model-check
-         :query-router-model advisory-enabled? "router and reranker disabled"
-         router-model-path artifacts/query-router-model-revision router-verification)]
+             :else (accelerator/describe-host host))})]
     {:prefix-checks [java-check writable-check storage-check
                      clj-kondo-check janet-catalog-check janet-grammar-check]
      :provider-checks [runtime-check onnx-check model-check
-                       accelerator-check cuda-host-check router-model-check]
+                       accelerator-check cuda-host-check]
      :lateon-enabled? lateon-enabled?
      :executable executable
      :onnx-path onnx-path
-     :model-ok? model-ok?
-     :router-enabled? router-enabled?
-     :reranker-enabled? reranker-enabled?
-     :advisory-enabled? advisory-enabled?
-     :router-model-ok? router-model-ok?}))
+     :model-ok? model-ok?}))
 
 (defn- check-global
   "Return structured runtime checks for global multi-worktree daemon mode."

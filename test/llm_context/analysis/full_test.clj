@@ -178,38 +178,6 @@
                                '[:find [?file ...] :where [?file :file/id _]]
                                []))))))
 
-(deftest complete-staging-generation-skips-repeated-analyzer-execution
-  (let [root (Files/createTempDirectory
-              "llm-context-full-staging-resume-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        project (project/context (str root))
-        settings (-> (config/defaults)
-                     (assoc-in [:store :minimum-free-space-bytes] 0)
-                     (assoc-in [:analysis :resumable-staging] true))
-        source {:relative-path "src/app.clj" :content "(ns app)"
-                :size 8 :modified-at 1 :language :language/clojure}
-        output {:file {:entity/type :entity.type/file
-                       :file/id "file:app" :file/path "src/app.clj"
-                       :file/content-hash (ids/content-hash (:content source))
-                       :file/size 8 :file/modified-at 1
-                       :file/language :language/clojure}
-                :entities [] :diagnostics []}
-        calls (atom 0)]
-    (with-redefs [analysis-files/discover
-                  (fn [& _] {:files [source] :diagnostics []})
-                  project-analyzer/analyze
-                  (fn [& _]
-                    (swap! calls inc)
-                    {:outputs [output]
-                     :analyzers {:fixture "1"}
-                     :analysis-metrics {:fixture true}
-                     :diagnostics []})]
-      (is (nil? (:staging (full/prepare project settings))))
-      (let [resumed (full/prepare project settings)]
-        (is (true? (get-in resumed [:analysis-metrics :staging-resumed])))
-        (is (true? (get-in resumed [:staging :resumed?]))))
-      (is (= 1 @calls)))))
-
 (deftest complete-analysis-persists-janet-graph
   (let [root (Files/createTempDirectory "llm-context-full-janet-"
                                         (make-array java.nio.file.attribute.FileAttribute 0))

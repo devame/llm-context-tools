@@ -1,11 +1,9 @@
 (ns llm-context.global.semantic-pool
-  "Single shared GPU/CPU LateOn semantic worker and query-router pool owned
-  by the global daemon across all loaded repositories."
+  "Single shared GPU/CPU LateOn semantic worker pool owned by the global daemon
+  across all loaded repositories."
   (:require [clojure.string :as str]
             [llm-context.config :as config]
             [llm-context.global.paths :as paths]
-            [llm-context.intent.reranker :as candidate-reranker]
-            [llm-context.intent.router :as intent-router]
             [llm-context.semantic.next-plaid :as next-plaid]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.runtime :as semantic-runtime]
@@ -103,10 +101,7 @@
   (-> (or base-settings (config/defaults))
       (assoc-in [:semantic :lateon-code :index-path]
                 (str (paths/shared-semantic-index-dir data-dir)))
-      (assoc-in [:semantic :lateon-code :log-filename] "lateon-sidecar.log")
-      (assoc-in [:context :query-router :index-path]
-                (str (paths/shared-router-index-dir data-dir)))
-      (assoc-in [:context :query-router :log-filename] "query-router.log")))
+      (assoc-in [:semantic :lateon-code :log-filename] "lateon-sidecar.log")))
 
 (defn client-for-base
   "Return a SemanticIndex client targeting base-handle's isolated index name on
@@ -141,12 +136,6 @@
       (next-plaid/encode-texts (:client state) texts opts)
 
       :else nil)))
-
-(defn query-router [pool]
-  (:query-router @(:state pool)))
-
-(defn candidate-reranker [pool]
-  (:candidate-reranker @(:state pool)))
 
 (defn- active-bases [registry]
   (mapcat (fn [[_ repo-entry]]
@@ -282,44 +271,6 @@
                     (sleep-while-running! running 2000)
                     (recur (inc attempt) false)))))))))))
 
-(defn- run-router-loop!
-  [pool project settings router-factory running]
-  (let [state (:state pool)
-        router-enabled? (get-in settings [:context :query-router :enabled])
-        reranker-enabled? (get-in settings [:context :candidate-reranker :enabled])]
-    (loop [attempt 0]
-      (when @running
-        (let [outcome (try {:runtime (router-factory project settings)}
-                           (catch Throwable error {:error error}))
-              rt (:runtime outcome)
-              error (:error outcome)]
-          (if (and rt (= :ready (:status rt)))
-            (do
-              (swap! state assoc
-                     :query-router-status (if router-enabled? :ready :disabled)
-                     :query-router-detail nil
-                     :query-router (:client rt)
-                     :candidate-reranker-status (if reranker-enabled? :ready :disabled)
-                     :candidate-reranker-detail nil
-                     :candidate-reranker (:reranker rt)
-                     :query-router-pid (:pid rt)
-                     :query-router-runtime rt)
-              (while (and @running
-                          (or (nil? (:process rt))
-                              (.isAlive ^Process (:process rt))))
-                (Thread/sleep 1000))
-              (intent-router/stop! rt)
-              (when @running (recur (inc attempt))))
-            (do
-              (swap! state assoc
-                     :query-router-status (if router-enabled? :recovering :disabled)
-                     :query-router-detail (or (some-> error .getMessage) (:detail rt))
-                     :candidate-reranker-status (if reranker-enabled? :recovering :disabled)
-                     :query-router (intent-router/unavailable :startup-failed (some-> error .getMessage))
-                     :candidate-reranker (candidate-reranker/unavailable :startup-failed (some-> error .getMessage)))
-              (sleep-while-running! running (min 30000 (* 1000 (bit-shift-left 1 (min 5 attempt)))))
-              (when @running (recur (inc attempt))))))))))
-
 (defn query-gpu-vram []
   (try
     (let [proc (-> (ProcessBuilder.
@@ -345,29 +296,20 @@
              :endpoint (:endpoint s)
              :log-path (some-> (:log-path s) str)
              :inference (:inference s)
-             :query-router-status (:query-router-status s)
-             :query-router-pid (:query-router-pid s)
-             :candidate-reranker-status (:candidate-reranker-status s)
              :detail (:detail s)}
       (:vram s) (assoc :vram (:vram s)))))
 
 (defn start!
-  "Start the single shared LateOn semantic pool and query-router pool."
-  [registry {:keys [runtime-dir data-dir settings runtime-factory router-factory encode-fn]
-             :or {runtime-factory semantic-runtime/start!
-                  router-factory intent-router/start!}}]
+  "Start the single shared LateOn semantic pool."
+  [registry {:keys [runtime-dir data-dir settings runtime-factory encode-fn]
+             :or {runtime-factory semantic-runtime/start!}}]
   (let [cfg (pool-config data-dir settings)
         proj (pool-project runtime-dir data-dir)
         semantic-enabled? (semantic-reconcile/enabled? cfg)
-        router-enabled? (or (get-in cfg [:context :query-router :enabled])
-                            (get-in cfg [:context :candidate-reranker :enabled]))
         running (atom true)
         prepared-bases (atom #{})
         state (atom {:status (if semantic-enabled? :starting :disabled)
                      :worker-status (if semantic-enabled? :starting :disabled)
-                     :query-router-status (if router-enabled? :starting :disabled)
-                     :candidate-reranker-status (if (get-in cfg [:context :candidate-reranker :enabled])
-                                                  :starting :disabled)
                      :encode-fn encode-fn})
         _ (when semantic-enabled?
             (future
@@ -394,12 +336,8 @@
                :project proj}
         sem-future (when semantic-enabled?
                      (future (run-semantic-loop! pool registry proj cfg runtime-factory
-                                                 running prepared-bases)))
-        router-future (when router-enabled?
-                        (future (run-router-loop! pool proj cfg router-factory running)))]
-    (assoc pool
-           :semantic-future sem-future
-           :router-future router-future)))
+                                                 running prepared-bases)))]
+    (assoc pool :semantic-future sem-future)))
 
 (defn- signal-stop-workers! [workers]
   (when workers
@@ -414,13 +352,8 @@
     (when-let [^ExecutorService exec (:overlay-encoder pool)]
       (.shutdownNow exec))
     (let [s @(:state pool)]
-      (when-let [rt (:query-router-runtime s)]
-        (try (intent-router/stop! rt) (catch Throwable _)))
       (try (semantic-runtime/stop! s) (catch Throwable _)))
     (when-let [f (:semantic-future pool)]
-      (when (= :timeout (deref f 5000 :timeout))
-        (future-cancel f)))
-    (when-let [f (:router-future pool)]
       (when (= :timeout (deref f 5000 :timeout))
         (future-cancel f)))
     (stop-all-workers! (:workers pool))))

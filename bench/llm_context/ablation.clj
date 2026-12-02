@@ -7,7 +7,6 @@
             [llm-context.analysis.full :as full]
             [llm-context.config :as config]
             [llm-context.graph.read :as graph-read]
-            [llm-context.ltr :as ltr]
             [llm-context.project :as project]
             [llm-context.query :as query]
             [llm-context.semantic.evaluation :as evaluation]
@@ -26,13 +25,21 @@
    [:intent-shape {:shape-weight 0.0}]
    [:ppr {:ppr-weight 0.0}]
    [:hub {:hub-weight 0.0}]
-   [:prf {:prf-weight 0.0}]
-   [:set-bonus {:set-bonus-weight 0.0}]
    [:caller-centrality {:centrality-scale 0.0}]
    [:private-damping {:private-mult 1.0}]
    [:container-damping {:container-damp-prose 1.0 :container-damp-short 1.0}]
    [:alias-damping {:alias-damp 1.0}]
    [:contrastive-damping {:contrastive-damp 1.0}]])
+
+(declare aggregate-metrics)
+
+(defn- evaluate-weights [dataset weights]
+  (aggregate-metrics
+   (mapv (fn [entry]
+           (let [ranked (->> (:candidates entry)
+                             (sort-by (comp - #(hybrid/score-tier2-features weights (:features %)))))]
+             (evaluation/ranked-metrics ranked entry)))
+         dataset)))
 
 (defn ablate-dataset
   "Run leave-one-out ablation across `ablation-groups` on `dataset` of
@@ -43,12 +50,12 @@
    (ablate-dataset dataset hybrid/default-ranking-weights))
   ([dataset base-weights]
    (let [base-w (merge hybrid/default-ranking-weights base-weights)
-         baseline (ltr/evaluate-weights dataset base-w)
+         baseline (evaluate-weights dataset base-w)
          ablations
          (->> ablation-groups
               (map (fn [[group overrides]]
                      (let [ablated-w (merge base-w overrides)
-                           metrics (ltr/evaluate-weights dataset ablated-w)
+                           metrics (evaluate-weights dataset ablated-w)
                            delta-ndcg (- (:ndcg metrics) (:ndcg baseline))
                            delta-mrr (- (:reciprocal-rank metrics)
                                         (:reciprocal-rank baseline))]

@@ -95,14 +95,11 @@
   (swap! (:known-workspaces repo-entry) conj (str (paths/canonical-path workspace-root))))
 
 (defn base-config
-  "Build a config pointing store, staging, and semantic index to global paths."
+  "Build a config pointing store and semantic index to global paths."
   [data-dir repo-id base-sha settings]
   (let [doc-ver (get-in settings [:semantic :lateon-code :document-version] 5)]
     (-> settings
         (assoc-in [:store :path] (str (paths/base-db-dir data-dir repo-id base-sha)))
-        (assoc-in [:analysis :staging-directory]
-                  (str (.resolve (paths/base-state-dir data-dir repo-id base-sha)
-                                 "analysis-staging")))
         (assoc-in [:semantic :lateon-code :index-path]
                   (str (paths/shared-semantic-index-dir data-dir)))
         (assoc-in [:semantic :lateon-code :index-name]
@@ -298,9 +295,7 @@
                   cfg (base-config data-dir repo-id target-sha settings)]
               (try
                 (when force-rebuild?
-                  (delete-tree! (paths/base-db-dir data-dir repo-id target-sha))
-                  (delete-tree! (.resolve (paths/base-state-dir data-dir repo-id target-sha)
-                                          "analysis-staging")))
+                  (delete-tree! (paths/base-db-dir data-dir repo-id target-sha)))
                 (paths/ensure-dir-0700! (paths/base-dir data-dir repo-id target-sha))
                 (paths/ensure-dir-0700! (paths/base-semantic-dir data-dir repo-id target-sha))
                 (let [result (full/analyze! proj cfg progress-fn)]

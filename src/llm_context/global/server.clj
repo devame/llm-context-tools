@@ -15,8 +15,6 @@
             [llm-context.global.repo :as repo]
             [llm-context.global.semantic-pool :as semantic-pool]
             [llm-context.global.transport :as transport]
-            [llm-context.intent.reranker :as learned-reranker]
-            [llm-context.intent.router :as intent-router]
             [llm-context.lexical :as lexical]
             [llm-context.project :as project]
             [llm-context.query :as query]
@@ -111,14 +109,6 @@
           (update :symbols #(mapv add-path %)))
       :else value)))
 
-(defn- advisory-attempt [router term]
-  (if router
-    (try
-      (intent-router/classify router term)
-      (catch Throwable error
-        {:provider :mixedbread-32m :status :failed :detail (.getMessage error)}))
-    {:provider :mixedbread-32m :status :unavailable :reason :router-not-ready}))
-
 (defn- merged-query-search
   [base-handle overlay semantic-client pool settings args]
   (let [{:keys [term mode source-preference intent-rerank? semantic-timeout-ms explain?]}
@@ -142,25 +132,6 @@
                                 :timeout-ms semantic-timeout-ms})
                               (catch Throwable _
                                 {:candidates [] :overlay-semantic-freshness :unavailable})))))
-        router (semantic-pool/query-router pool)
-        adv-future (when (or intent-rerank?
-                             (and (= :hybrid mode) (pipeline/prose-search-query? term)))
-                     (future (advisory-attempt router term)))
-        reranker (semantic-pool/candidate-reranker pool)
-        need-rerank-q? (and (= :hybrid mode)
-                            (learned-reranker/available? reranker)
-                            (get-in settings [:context :candidate-reranker :enabled])
-                            (or intent-rerank?
-                                (and (get-in settings [:context :candidate-reranker :search-enabled] true)
-                                     (pipeline/prose-search-query? term))))
-        rerank-timeout-ms (if intent-rerank?
-                            (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
-                            (get-in settings [:context :candidate-reranker :search-timeout-ms] 250))
-        rerank-q-future (when (and need-rerank-q?
-                                   (not (and adv-future (intent-router/available? router))))
-                          (future
-                            (learned-reranker/encode-query
-                             reranker term rerank-timeout-ms)))
         lex-attempt (when (not= :lateon-only mode)
                       (let [gen @(:generation base-handle)]
                         {:gen gen
@@ -170,14 +141,7 @@
                                      % overlay term (:candidate-count plan)
                                      intent-rerank?))}))
         semantic-attempt @sem-future
-        overlay-candidates (if ov-sem-future @ov-sem-future [])
-        advisory (when adv-future @adv-future)
-        rerank-q-emb (or (:query-embedding advisory)
-                         (when rerank-q-future @rerank-q-future)
-                         (when (and need-rerank-q? (not rerank-q-future))
-                           (learned-reranker/encode-query
-                            reranker term rerank-timeout-ms)))
-        advisory (when advisory (dissoc advisory :query-embedding))]
+        overlay-candidates (if ov-sem-future @ov-sem-future [])]
     (read-consistently
      base-handle true
      (fn [g]
@@ -186,9 +150,6 @@
         {:mode mode
          :source-preference source-preference
          :intent-rerank? intent-rerank?
-         :intent-advisory advisory
-         :candidate-reranker reranker
-         :precomputed-rerank-query rerank-q-emb
          :seed-mode (when intent-rerank? (get-in settings [:context :intent-seed-mode]))
          :precomputed-lexical-results
          (when (and lex-attempt (= (:gen lex-attempt) @(:generation base-handle)))
@@ -416,19 +377,6 @@
                                                   :timeout-ms (:semantic-timeout-ms options)})
                                                 (catch Throwable _
                                                   {:candidates [] :overlay-semantic-freshness :unavailable})))))
-                          router (semantic-pool/query-router pool)
-                          adv-future (when (:intent-rerank? options)
-                                       (future (advisory-attempt router term)))
-                          reranker (semantic-pool/candidate-reranker pool)
-                          need-rerank-q? (and (:intent-rerank? options)
-                                              (learned-reranker/available? reranker)
-                                              (get-in settings [:context :candidate-reranker :enabled]))
-                          rerank-timeout-ms (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
-                          rerank-q-future (when (and need-rerank-q?
-                                                     (not (and adv-future (intent-router/available? router))))
-                                            (future
-                                              (learned-reranker/encode-query
-                                               reranker term rerank-timeout-ms)))
                           lexical-future (future
                                            (let [gen @(:generation base-handle)]
                                              {:gen gen
@@ -439,13 +387,6 @@
                                                           (:intent-rerank? options)))}))
                           semantic-attempt @sem-future
                           ov-candidates (if ov-sem-future @ov-sem-future [])
-                          advisory (when adv-future @adv-future)
-                          rerank-q-emb (or (:query-embedding advisory)
-                                           (when rerank-q-future @rerank-q-future)
-                                           (when (and need-rerank-q? (not rerank-q-future))
-                                             (learned-reranker/encode-query
-                                              reranker term rerank-timeout-ms)))
-                          advisory (when advisory (dissoc advisory :query-embedding))
                           lex-attempt @lexical-future]
                       (read-consistently
                        base-handle true
@@ -454,9 +395,6 @@
                                        g ov settings term semantic-attempt ov-candidates
                                        {:source-preference (:source-preference options)
                                         :intent-rerank? (:intent-rerank? options)
-                                        :intent-advisory advisory
-                                        :candidate-reranker reranker
-                                        :precomputed-rerank-query rerank-q-emb
                                         :seed-mode (:seed-mode options)
                                         :max-seeds (:max-seeds options)
                                         :precomputed-lexical-results
@@ -662,7 +600,7 @@
 (defn start!
   "Start the resident user-level global multi-worktree daemon."
   ([] (start! {}))
-  ([{:keys [systemd-socket? runtime-factory router-factory encode-fn settings
+  ([{:keys [systemd-socket? runtime-factory encode-fn settings
             disable-sidecars?] :as opts}]
    (let [runtime-dir (paths/runtime-dir opts)
          data-dir (paths/data-dir opts)
@@ -671,9 +609,7 @@
          settings (cond-> (or settings (config/defaults))
                     sidecars-disabled?
                     (-> (assoc-in [:semantic :providers] [])
-                        (assoc-in [:semantic :lateon-code :enabled] false)
-                        (assoc-in [:context :query-router :enabled] false)
-                        (assoc-in [:context :candidate-reranker :enabled] false)))
+                        (assoc-in [:semantic :lateon-code :enabled] false)))
          _ (paths/ensure-dir-0700! runtime-dir)
          _ (paths/ensure-dir-0700! data-dir)
          probe (global-client/probe (assoc opts :runtime-dir (str runtime-dir)))
@@ -697,7 +633,6 @@
                             :data-dir data-dir
                             :settings settings}
                      runtime-factory (assoc :runtime-factory runtime-factory)
-                     router-factory (assoc :router-factory router-factory)
                      encode-fn (assoc :encode-fn encode-fn)))
              listener (transport/open-listener runtime-dir {:systemd-socket? systemd-socket?})
              descriptor (merge (transport/endpoint-descriptor listener)

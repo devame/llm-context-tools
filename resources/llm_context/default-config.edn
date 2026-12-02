@@ -2,10 +2,7 @@
  {:include ["."]
  :exclude [".git" ".llm-context" "node_modules" "target" ".cpcache"
             "dist" "build" "out" ".shadow-cljs" ".cljs_node_repl" ".lsp"]
-  :max-file-bytes 1048576
-  :resumable-staging false
-  :staging-directory ".llm-context/analysis-staging"
-  :maximum-staging-generation-bytes 2147483648}
+  :max-file-bytes 1048576}
 
  :store
  {:path ".llm-context/db"
@@ -59,13 +56,6 @@
    :update-batch-size 32
    :update-concurrency 4
    :cuda-update-concurrency 1
-   :cold-ingestion
-   {:enabled false
-    :backlog-threshold 2048
-    :exit-threshold 1024
-    :update-batch-size 512
-    :update-concurrency 2
-    :max-inflight-provider-documents 1024}
    :backpressure-cooldown-ms 2000
    :backpressure-recovery-successes 3
    :startup-timeout-ms 120000
@@ -93,37 +83,4 @@
   :intent-max-seeds 4
   :intent-rerank true
   :intent-candidate-count 100
-  :candidate-reranker
-  {:enabled false
-   :blend-weight 0.22
-   :candidate-count 30
-   :query-timeout-ms 5000
-   :search-enabled false
-   :search-candidate-count 15
-   :search-timeout-ms 250
-   :document-cache-size 2048}
-  :query-router
-  {:enabled false
-   :next-plaid-version "1.7.0"
-   :next-plaid-command ["next-plaid-api"]
-   :model "mixedbread-ai/mxbai-edge-colbert-v0-32m"
-   :model-revision "bb13a29ec9b1e7edd4ba8f7a0776c48b55cbad66"
-   :model-path nil
-   :accelerator :cpu
-   :quantization :int8
-   :cuda-library-paths []
-   :index-path ".llm-context/query-router/next-plaid"
-   :index-name "llm-context-query-shapes-v1"
-   :nbits 4
-   :start-from-scratch 0
-   :pool-factor 1
-   :encoding-sessions 1
-   :encoding-batch-size 1
-   :cuda-encoding-sessions 1
-   :cuda-encoding-batch-size 8
-   :startup-timeout-ms 120000
-   :health-timeout-ms 2000
-   :update-timeout-ms 30000
-   :query-timeout-ms 250
-   :minimum-margin 0.02}
   :source-role-overrides []}}
