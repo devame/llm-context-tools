@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [llm-context.config :as config]
             [llm-context.context :as context]
+            [llm-context.daemon.common :as daemon-common]
             [llm-context.global.client :as global-client]
             [llm-context.global.git :as git]
             [llm-context.global.lifecycle :as lifecycle]
@@ -29,8 +30,7 @@
            [java.net SocketException]
            [java.nio.file Paths]
            [java.util UUID]
-           [java.util.concurrent ArrayBlockingQueue RejectedExecutionException
-            ThreadFactory ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit]))
+           [java.util.concurrent RejectedExecutionException TimeUnit]))
 
 (defn- read-consistently [base-handle validate? f]
   (let [graph (:graph base-handle)
@@ -143,22 +143,25 @@
                                 :timeout-ms semantic-timeout-ms})
                               (catch Throwable _
                                 {:candidates [] :overlay-semantic-freshness :unavailable})))))
+        router (semantic-pool/query-router pool)
         adv-future (when (or intent-rerank?
                              (and (= :hybrid mode) (pipeline/prose-search-query? term)))
-                     (future (advisory-attempt (semantic-pool/query-router pool) term)))
+                     (future (advisory-attempt router term)))
         reranker (semantic-pool/candidate-reranker pool)
-        rerank-q-future (when (and (= :hybrid mode)
-                                   (learned-reranker/available? reranker)
-                                   (get-in settings [:context :candidate-reranker :enabled])
-                                   (or intent-rerank?
-                                       (and (get-in settings [:context :candidate-reranker :search-enabled] true)
-                                            (pipeline/prose-search-query? term))))
+        need-rerank-q? (and (= :hybrid mode)
+                            (learned-reranker/available? reranker)
+                            (get-in settings [:context :candidate-reranker :enabled])
+                            (or intent-rerank?
+                                (and (get-in settings [:context :candidate-reranker :search-enabled] true)
+                                     (pipeline/prose-search-query? term))))
+        rerank-timeout-ms (if intent-rerank?
+                            (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
+                            (get-in settings [:context :candidate-reranker :search-timeout-ms] 250))
+        rerank-q-future (when (and need-rerank-q?
+                                   (not (and adv-future (intent-router/available? router))))
                           (future
                             (learned-reranker/encode-query
-                             reranker term
-                             (if intent-rerank?
-                               (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
-                               (get-in settings [:context :candidate-reranker :search-timeout-ms] 250)))))
+                             reranker term rerank-timeout-ms)))
         lex-attempt (when (not= :lateon-only mode)
                       (let [gen @(:generation base-handle)]
                         {:gen gen
@@ -170,7 +173,12 @@
         semantic-attempt @sem-future
         overlay-candidates (if ov-sem-future @ov-sem-future [])
         advisory (when adv-future @adv-future)
-        rerank-q-emb (when rerank-q-future @rerank-q-future)]
+        rerank-q-emb (or (:query-embedding advisory)
+                         (when rerank-q-future @rerank-q-future)
+                         (when (and need-rerank-q? (not rerank-q-future))
+                           (learned-reranker/encode-query
+                            reranker term rerank-timeout-ms)))
+        advisory (when advisory (dissoc advisory :query-embedding))]
     (read-consistently
      base-handle true
      (fn [g]
@@ -419,16 +427,19 @@
                                                   :timeout-ms (:semantic-timeout-ms options)})
                                                 (catch Throwable _
                                                   {:candidates [] :overlay-semantic-freshness :unavailable})))))
+                          router (semantic-pool/query-router pool)
                           adv-future (when (:intent-rerank? options)
-                                       (future (advisory-attempt (semantic-pool/query-router pool) term)))
+                                       (future (advisory-attempt router term)))
                           reranker (semantic-pool/candidate-reranker pool)
-                          rerank-q-future (when (and (:intent-rerank? options)
-                                                     (learned-reranker/available? reranker)
-                                                     (get-in settings [:context :candidate-reranker :enabled]))
+                          need-rerank-q? (and (:intent-rerank? options)
+                                              (learned-reranker/available? reranker)
+                                              (get-in settings [:context :candidate-reranker :enabled]))
+                          rerank-timeout-ms (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
+                          rerank-q-future (when (and need-rerank-q?
+                                                     (not (and adv-future (intent-router/available? router))))
                                             (future
                                               (learned-reranker/encode-query
-                                               reranker term
-                                               (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000))))
+                                               reranker term rerank-timeout-ms)))
                           lexical-future (future
                                            (let [gen @(:generation base-handle)]
                                              {:gen gen
@@ -440,7 +451,12 @@
                           semantic-attempt @sem-future
                           ov-candidates (if ov-sem-future @ov-sem-future [])
                           advisory (when adv-future @adv-future)
-                          rerank-q-emb (when rerank-q-future @rerank-q-future)
+                          rerank-q-emb (or (:query-embedding advisory)
+                                           (when rerank-q-future @rerank-q-future)
+                                           (when (and need-rerank-q? (not rerank-q-future))
+                                             (learned-reranker/encode-query
+                                              reranker term rerank-timeout-ms)))
+                          advisory (when advisory (dissoc advisory :query-embedding))
                           lex-attempt @lexical-future]
                       (read-consistently
                        base-handle true
@@ -661,26 +677,16 @@
           (and (:ok response) (= :stop (:op request))))))))
 
 (defn- reject-busy! [connection]
-  (with-open [conn connection
-              writer (PrintWriter. (transport/output-stream conn) true)]
-    (.println writer
-              (pr-str {:ok false
-                       :error "Global daemon is busy; retry shortly"
-                       :exit-code 1
-                       :type :service/busy}))))
+  (with-open [conn connection]
+    (daemon-common/reject-busy!
+     (transport/output-stream conn)
+     "Global daemon is busy; retry shortly")))
 
 (defn- request-executor [settings]
-  (let [n (atom 0)
-        threads (int (get-in settings [:service :request-threads] 4))
-        capacity (int (get-in settings [:service :request-queue-capacity] 32))
-        factory (reify ThreadFactory
-                  (newThread [_ r]
-                    (doto (Thread. r (str "llm-context-global-req-" (swap! n inc)))
-                      (.setDaemon true))))]
-    (ThreadPoolExecutor. threads threads 0 TimeUnit/MILLISECONDS
-                         (ArrayBlockingQueue. capacity)
-                         factory
-                         (ThreadPoolExecutor$AbortPolicy.))))
+  (daemon-common/bounded-executor
+   "llm-context-global-req-"
+   (get-in settings [:service :request-threads] 4)
+   (get-in settings [:service :request-queue-capacity] 32)))
 
 (defn start!
   "Start the resident user-level global multi-worktree daemon."

@@ -1,17 +1,5 @@
 (ns llm-context.cli
-  (:require [clojure.pprint :as pprint]
-            [clojure.string :as str]
-            [llm-context.accelerator :as accelerator]
-            [llm-context.config :as config]
-            [llm-context.global.client :as global-client]
-            [llm-context.health :as health]
-            [llm-context.lexical :as lexical]
-            [llm-context.model-packages :as model-packages]
-            [llm-context.project :as project]
-            [llm-context.runtime.setup :as runtime-setup]
-            [llm-context.semantic.runtime :as semantic-runtime]
-            [llm-context.service.client :as service-client]
-            [llm-context.service.progress :as analysis-progress]
+  (:require [clojure.string :as str]
             [llm-context.version :as version])
   (:import [java.io StringWriter]
            [java.nio.file Paths]))
@@ -29,6 +17,27 @@
 
 (defn- resolve-fn [symbol]
   (requiring-resolve symbol))
+
+(defn- pprint! [value]
+  ((resolve-fn 'clojure.pprint/pprint) value))
+
+(defn- load-config [context]
+  ((resolve-fn 'llm-context.config/load-config) context))
+
+(defn- default-config []
+  ((resolve-fn 'llm-context.config/defaults)))
+
+(defn- global-request! [cli-context request options]
+  ((resolve-fn 'llm-context.global.client/request!) cli-context request options))
+
+(defn- service-request
+  ([context request]
+   ((resolve-fn 'llm-context.service.client/request) context request))
+  ([context request options]
+   ((resolve-fn 'llm-context.service.client/request) context request options)))
+
+(defn- collapse-platforms [items]
+  ((resolve-fn 'llm-context.lexical/collapse-platforms) items))
 
 (defn- with-graph [context settings f]
   (let [graph ((resolve-fn 'llm-context.store/open) context settings)]
@@ -55,9 +64,9 @@
 
 (defn- remote-value
   ([context request]
-   (response-value (service-client/request context request)))
+   (response-value (service-request context request)))
   ([context request options]
-   (response-value (service-client/request context request options))))
+   (response-value (service-request context request options))))
 
 (defn effective-mode
   "Determine :global or :local mode from CLI flags, LLM_CONTEXT_MODE, and config."
@@ -90,325 +99,31 @@
    (let [opts (global-request-opts cli-context extra-opts)]
      (if-let [req-fn *in-process-global-request*]
        (req-fn cli-context request opts)
-       (global-client/request! cli-context request opts)))))
+       (global-request! cli-context request opts)))))
 
 (defn- global-value
   ([cli-context request] (response-value (global-response cli-context request)))
   ([cli-context request extra-opts]
    (response-value (global-response cli-context request extra-opts))))
 
+(def ^:private help-data
+  (delay
+    (let [resource-fn (resolve-fn 'clojure.java.io/resource)
+          read-str (resolve-fn 'clojure.edn/read-string)
+          {:keys [usage-body topic-subcommands topic-help-template
+                  outline-help query-subcommand-help command-help-specs]}
+          (read-str (slurp (resource-fn "llm_context/cli-help.edn")))
+          query-subs (into (assoc query-subcommand-help
+                                  "outline" outline-help
+                                  "file-symbols" outline-help)
+                           (map (fn [sub] [sub (format topic-help-template sub)]))
+                           topic-subcommands)]
+      {:usage-body usage-body
+       :command-help-specs
+       (assoc-in command-help-specs ["query" :subcommands] query-subs)})))
+
 (defn usage []
-  (str "llm-context " version/value "\n\n"
-       "Usage: llm-context [global-options] <command> [command-options]\n\n"
-       "Global options:\n"
-       "  -C, --project PATH   Project root (default: current directory)\n"
-       "  --local              Bypass global daemon and use local .llm-context/\n"
-       "  --no-autostart       Fail immediately if global daemon is not running\n"
-       "  --repo-id ID         Override canonical repository ID\n"
-       "  -q, --quiet          Suppress informational output\n"
-       "  -h, --help           Show this help\n\n"
-       "Commands:\n"
-       "  init [--yes]         Confirm the project root and write llm-context.edn\n"
-       "  analyze              Update the semantic graph\n"
-       "    --promote-base     Build or advance the shared base snapshot\n"
-       "    --overlay-only     Refresh only the calling workspace's delta overlay\n"
-       "    --full             Rebuild the active base snapshot from scratch\n"
-       "    --check            Validate a source snapshot without writing data\n"
-       "    --no-service       Run analysis in-process without starting a daemon\n"
-       "  query                Query the semantic graph\n"
-       "  semantic             Inspect or synchronize LateOn indexing\n"
-       "  maintenance          Inspect storage, GC global overlays, or import local DB\n"
-       "  models               Install or inspect verified model packages\n"
-       "  context              Build a symbol or natural-language context packet\n"
-       "  export               Export graph data\n"
-       "  summary              Export a Markdown graph summary\n"
-       "  integrate            Install agent guidance\n"
-       "  service              Manage the global or local resident service\n"
-       "  stats                Show graph statistics\n"
-       "  entry-points         Show inferred entry points\n"
-       "  side-effects         Show classified side effects\n"
-        "  doctor               Check runtime capabilities\n"
-        "  setup                Check GPU/CUDA prerequisites and offer safe fixes\n"
-        "  version              Print the application version\n\n"
-        "Run 'llm-context <command> --help' or 'llm-context help <command> [subcommand]' for command options.\n"))
-
-(def ^:private query-subcommand-help
-  (let [topic-help
-        (fn [subcommand]
-          (str "Usage: llm-context query " subcommand " <topic-id-or-key> [--limit N] [--format edn|compact]\n\n"
-               "Inspect exact graph relationships for a typed event, subscription, or state topic.\n\n"
-               "Options:\n"
-               "  --limit N         Maximum relationships to display\n"
-               "  --format FORMAT   Output format: edn (default) or compact\n"))
-        outline-help
-        (str "Usage: llm-context query outline <file-or-suffix> [options]\n"
-             "Alias: llm-context query file-symbols <file-or-suffix> [options]\n\n"
-             "List all indexed symbols in a single file ordered by source line range.\n"
-             "Accepts an exact repository-relative path or an unambiguous suffix (e.g. evaluator.janet).\n\n"
-             "Options:\n"
-             "  --kind KIND       Filter by symbol kind (e.g. function, variable, macro, module)\n"
-             "  --limit N         Maximum symbols to display\n"
-             "  --format FORMAT   Output format: edn (default) or compact\n")]
-    {"stats"
-     (str "Usage: llm-context query stats [--format edn|compact]\n\n"
-          "Show repository graph entity, language, symbol-kind, edge, and reference counts.\n\n"
-          "Options:\n"
-          "  --format FORMAT   Output format: edn (default) or compact\n")
-     "outline" outline-help
-     "file-symbols" outline-help
-     "files"
-     (str "Usage: llm-context query files [pattern] [--limit N] [--format edn|compact]\n\n"
-          "List indexed repository files, optionally filtered by case-insensitive substring.\n\n"
-          "Options:\n"
-          "  --limit N         Maximum files to display\n"
-          "  --format FORMAT   Output format: edn (default) or compact\n")
-     "find-symbol"
-     (str "Usage: llm-context query find-symbol <term> [--limit N] [--format edn|compact]\n\n"
-          "Find symbols by exact name, substring, or full-text relevance.\n"
-          "Returns edit-distance suggestions when no direct match exists.\n\n"
-          "Options:\n"
-          "  --limit N         Maximum matches (or suggestions) to display\n"
-          "  --format FORMAT   Output format: edn (default) or compact\n")
-     "search"
-     (str "Usage: llm-context query search <query> [options]\n\n"
-          "Search symbols using hybrid (LateOn semantic + Datalevin FTS), FTS-only,\n"
-          "or LateOn-only retrieval.\n\n"
-          "Options:\n"
-          "  --mode MODE                    hybrid (default), fts-only, or lateon-only\n"
-          "  --source-preference PREF       auto (default), production, test, or none\n"
-          "  --intent-rerank                Enable learned reranking and structural qualification\n"
-          "  --semantic-timeout-ms N        Override semantic query timeout in milliseconds\n"
-          "  --limit N                      Maximum results to display\n"
-          "  --format FORMAT                Output format: edn (default) or compact\n"
-          "  --explain                      Include retrieval telemetry and query plan\n\n"
-          "Examples:\n"
-          "  llm-context query search \"backward GOTO loop\" --source-preference production --format compact --limit 5\n"
-          "  llm-context query search \"authentication\" --mode fts-only --explain\n")
-     "callers"
-     (str "Usage: llm-context query callers <symbol-id> [--limit N] [--format edn|compact]\n\n"
-          "List exact callers of a symbol.\n\n"
-          "Options:\n"
-          "  --limit N         Maximum callers to display\n"
-          "  --format FORMAT   Output format: edn (default) or compact\n")
-     "callees"
-     (str "Usage: llm-context query callees <symbol-id> [--include-external] [--limit N] [--format edn|compact]\n\n"
-          "List exact callees (and optionally external references) of a symbol.\n\n"
-          "Options:\n"
-          "  --include-external  Include unresolved external library targets\n"
-          "  --limit N           Maximum callees to display\n"
-          "  --format FORMAT     Output format: edn (default) or compact\n")
-     "trace"
-     (str "Usage: llm-context query trace <symbol-id> [--depth N] [--limit N] [--format edn|compact]\n\n"
-          "Breadth-first trace over exact call edges starting from <symbol-id>.\n\n"
-          "Options:\n"
-          "  --depth N         Maximum call depth (default: configured trace-depth, usually 4)\n"
-          "  --limit N         Maximum reached symbols (default: configured trace-limit, usually 200)\n"
-          "  --format FORMAT   Output format: edn (default) or compact\n")
-     "entry-points"
-     (str "Usage: llm-context query entry-points [--limit N] [--format edn|compact]\n\n"
-          "Show inferred entry-point functions and methods (zero incoming call edges).\n\n"
-          "Options:\n"
-          "  --limit N         Maximum entry points to display\n"
-          "  --format FORMAT   Output format: edn (default) or compact\n")
-     "effects"
-     (str "Usage: llm-context query effects [--limit N] [--format edn|compact]\n\n"
-          "Show statically classified side effects across analyzed symbols.\n\n"
-          "Options:\n"
-          "  --limit N         Maximum side effects to display\n"
-          "  --format FORMAT   Output format: edn (default) or compact\n")
-     "unresolved"
-     (str "Usage: llm-context query unresolved [options]\n\n"
-          "Inspect external, dynamic, ambiguous, and unresolved references.\n\n"
-          "Options:\n"
-          "  --file PATH              Filter by repository-relative file path\n"
-          "  --platform LANG          Filter by platform (clj, cljs, janet)\n"
-          "  --kind KIND              Filter by reference edge kind\n"
-          "  --classification CLASS   Filter by unresolved, ambiguous, dynamic, or external\n"
-          "  --limit N                Maximum references to display\n"
-          "  --format FORMAT          Output format: edn (default) or compact\n")
-     "topics" (topic-help "topics")
-     "registrations" (topic-help "registrations")
-     "dispatchers" (topic-help "dispatchers")
-     "subscribers" (topic-help "subscribers")
-     "state-readers" (topic-help "state-readers")
-     "state-writers" (topic-help "state-writers")}))
-
-(def ^:private command-help-specs
-  {"query"
-   {:text
-    (str "Usage: llm-context query <subcommand> [arguments] [--limit N] [--format edn|compact]\n\n"
-         "Query the semantic code graph.\n\n"
-         "Subcommands:\n"
-         "  stats                         Show graph entity and language counts (default)\n"
-         "  outline <file>                List all indexed symbols in a file (alias: file-symbols)\n"
-         "  files [pattern]               List indexed files matching optional substring\n"
-         "  find-symbol <term>            Find symbols by exact name, substring, or FTS\n"
-         "  search <query>                Hybrid (LateOn + FTS) or single-channel search\n"
-         "  callers <symbol-id>           List exact callers of a symbol\n"
-         "  callees <symbol-id>           List exact callees (optional --include-external)\n"
-         "  trace <symbol-id>             Breadth-first transitive call trace\n"
-         "  entry-points                  List functions/methods with no incoming calls\n"
-         "  effects                       List statically classified side effects\n"
-         "  unresolved                    List external, dynamic, ambiguous, unresolved refs\n"
-         "  topics <id-or-key>            List all relationships for a topic\n"
-         "  registrations|dispatchers|subscribers|state-readers|state-writers <topic>\n\n"
-         "Display options (all query subcommands):\n"
-         "  --limit N                     Maximum results to display\n"
-         "  --format FORMAT               Output format: edn (default) or compact\n\n"
-         "Run 'llm-context query <subcommand> --help' for subcommand options.\n")
-    :subcommands query-subcommand-help}
-
-   "context"
-   {:text
-    (str "Usage:\n"
-         "  llm-context context <symbol-or-id> [options]\n"
-         "  llm-context context --intent \"<natural-language query>\" [options]\n\n"
-         "Build a token-bounded context packet using exact call, macro, protocol,\n"
-         "and event/state topic graph traversal.\n\n"
-         "Options:\n"
-         "  --intent                    Resolve seeds from natural-language intent retrieval\n"
-         "  --max-tokens N              Token budget (default: configured default-max-tokens, usually 8000)\n"
-         "  --depth N                   Max graph traversal depth (default: configured trace-depth, usually 4)\n"
-         "  --format FORMAT             markdown (default) or edn\n"
-         "  --source-preference PREF    auto (default for intent), production, test, or none\n"
-         "  --seed-mode MODE            auto (default), single, or multi\n"
-         "  --max-seeds N               Max seed symbols for multi-root plans (default: 4)\n"
-         "  --semantic-timeout-ms N     Override semantic query timeout in milliseconds\n"
-         "  --direction DIR             outgoing, incoming, or both (default: both)\n"
-         "  --edge-kind KIND            Restrict traversal to given edge kinds (repeatable)\n\n"
-         "Examples:\n"
-         "  llm-context context authenticate --depth 3 --max-tokens 4000\n"
-         "  llm-context context --intent \"where are jump limits enforced?\" --source-preference production --max-tokens 1200\n")}
-
-   "analyze"
-   {:text
-    (str "Usage: llm-context analyze [options]\n\n"
-         "Discover, analyze, and persist canonical project graph facts and queue\n"
-         "semantic indexing work.\n\n"
-         "Options:\n"
-         "  --promote-base   Build or advance the shared global base snapshot for HEAD\n"
-         "  --overlay-only   Refresh only the calling workspace's delta overlay\n"
-         "  --full           Rebuild the active snapshot from scratch\n"
-         "  --check          Validate sources without opening or modifying any graph DB\n"
-         "  --no-service     Run local analysis one-shot without starting a daemon\n")}
-
-   "semantic"
-   {:text
-    (str "Usage: llm-context semantic <subcommand> [options]\n\n"
-         "Inspect or synchronize LateOn semantic indexing.\n\n"
-         "Subcommands:\n"
-         "  status [--watch] [--interval-ms N] [--verbose]  Show indexing status (default)\n"
-         "  sync [--wait] [--timeout-ms N]                  Trigger or wait for sync\n"
-         "  failures                                        List failed indexing jobs\n"
-         "  dirty                                           List dirty pending files\n"
-         "  retry --failed [--wait]                         Requeue failed indexing jobs\n")
-    :subcommands
-    {"status" "Usage: llm-context semantic status [--watch] [--interval-ms N] [--verbose]\n\nShow LateOn semantic indexing status, coverage, and accelerator health.\n"
-     "sync" "Usage: llm-context semantic sync [--wait] [--timeout-ms N]\n\nMark indexing work ready and optionally block until pending/dirty counts hit 0.\n"
-     "failures" "Usage: llm-context semantic failures\n\nList terminal failed LateOn semantic indexing jobs.\n"
-     "dirty" "Usage: llm-context semantic dirty\n\nList dirty files awaiting semantic reconciliation.\n"
-     "retry" "Usage: llm-context semantic retry --failed [--wait]\n\nRequeue failed LateOn semantic indexing jobs.\n"}}
-
-   "maintenance"
-   {:text
-    (str "Usage: llm-context maintenance <subcommand> [options]\n\n"
-         "Inspect local or global storage, run GC, create compact copies, or import local graphs.\n\n"
-         "Subcommands:\n"
-         "  status                                     Inspect local/project storage usage (default)\n"
-         "  compact-copy [--output PATH]               Create a verified compact local DB copy\n"
-         "  cleanup --older-than-days N [--apply]      Plan or apply local artifact cleanup\n"
-         "  repos                                      List registered global repository stores\n"
-         "  gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]  Garbage-collect global overlays/bases\n"
-         "  import-local [PATH]                        Import local .llm-context/ DB & indexes into global store\n")
-    :subcommands
-    {"status" "Usage: llm-context maintenance status\n\nInventory project-owned graph, semantic index, staging, recovery, and log storage.\n"
-     "compact-copy" "Usage: llm-context maintenance compact-copy [--output PATH]\n\nCreate a provider-native compact graph copy without modifying the live DB.\n"
-     "cleanup" "Usage: llm-context maintenance cleanup --older-than-days N [--apply]\n\nDry-run by default; pass --apply to delete eligible old recovery/staging archives.\n"
-     "repos" "Usage: llm-context maintenance repos\n\nList repositories, base snapshots, and overlays in the global store.\n"
-     "gc" "Usage: llm-context maintenance gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]\n\nPrune stale global workspace overlays and old base snapshots.\n"
-     "import-local" "Usage: llm-context maintenance import-local [PATH]\n\nLosslessly import a workspace's local .llm-context/ graph and semantic indexes into the global store.\n"}}
-
-   "service"
-   {:text
-    (str "Usage: llm-context service <subcommand> [options]\n\n"
-         "Manage the global multi-worktree daemon or local project service.\n\n"
-         "Subcommands:\n"
-         "  start                          Start the daemon (default mode: global unless --local)\n"
-         "  stop                           Stop the daemon\n"
-         "  restart                        Restart the daemon\n"
-         "  status [--all]                 Show service and sidecar status (--all shows all global repos)\n"
-         "  foreground [--systemd-socket]  Run the daemon in the foreground\n"
-         "  supervisor --format <type>     Generate systemd|launchd|windows service definition\n"
-         "  install-systemd [--enable] [--executable PATH]  Install user systemd socket + service units\n"
-         "  uninstall-systemd              Remove installed user systemd units\n")
-    :subcommands
-    {"start" "Usage: llm-context service start\n\nStart the global daemon (or local service with --local).\n"
-     "stop" "Usage: llm-context service stop\n\nStop the running global daemon (or local service with --local).\n"
-     "restart" "Usage: llm-context service restart\n\nStop and restart the running daemon.\n"
-     "status" "Usage: llm-context service status [--all]\n\nInspect daemon PID, socket, sidecar readiness, and loaded repositories.\n"
-     "foreground" "Usage: llm-context service foreground [--systemd-socket]\n\nRun the daemon in the foreground (supports systemd socket activation).\n"
-     "supervisor" "Usage: llm-context service supervisor --format systemd|launchd|windows [--executable PATH] [--output PATH]\n\nRender a host supervisor unit file.\n"
-     "install-systemd" "Usage: llm-context service install-systemd [--enable] [--executable PATH]\n\nInstall ~/.config/systemd/user/llm-context.{socket,service}.\n"
-     "uninstall-systemd" "Usage: llm-context service uninstall-systemd\n\nDisable and remove user systemd units for llm-context.\n"}}
-
-   "models"
-   {:text
-    (str "Usage: llm-context models install|status [options]\n\n"
-         "Install or inspect verified retrieval and routing model packages.\n\n"
-         "Subcommands:\n"
-         "  install [--cache PATH] [--manifest PATH] [--manifest-sha256 HASH] [--roles ROLES] [--source-root ROLE=PATH]\n"
-         "  status [--registry PATH]\n")}
-
-   "export"
-   {:text
-    (str "Usage: llm-context export [--format edn|json|jsonl|markdown] [--output PATH|-]\n\n"
-         "Export canonical graph entities or a Markdown summary.\n")}
-
-   "summary"
-   {:text
-    (str "Usage: llm-context summary [--output PATH|-]\n\n"
-         "Export a human-readable Markdown summary of the repository graph.\n")}
-
-   "init"
-   {:text
-    (str "Usage: llm-context init [--yes]\n\n"
-         "Confirm the canonical project root and write llm-context.edn.\n")}
-
-   "integrate"
-   {:text
-    (str "Usage: llm-context integrate <claude|codex|generic> [--force]\n\n"
-         "Install agent guidance templates into the repository.\n")}
-
-   "doctor"
-   {:text
-    (str "Usage: llm-context doctor [--verify-checksums]\n\n"
-         "Check JVM, native parser, GPU/CUDA, and model package runtime health.\n")}
-
-   "setup"
-   {:text
-    (str "Usage: llm-context setup [--install-cudnn] [--yes]\n\n"
-         "Check GPU/CUDA prerequisites and offer safe fixes.\n")}
-
-   "stats"
-   {:text
-    (str "Usage: llm-context stats [--format edn|compact]\n\n"
-         "Alias for 'llm-context query stats'.\n")}
-
-   "entry-points"
-   {:text
-    (str "Usage: llm-context entry-points [--limit N] [--format edn|compact]\n\n"
-         "Alias for 'llm-context query entry-points'.\n")}
-
-   "side-effects"
-   {:text
-    (str "Usage: llm-context side-effects [--limit N] [--format edn|compact]\n\n"
-         "Alias for 'llm-context query effects'.\n")}
-
-   "version"
-   {:text "Usage: llm-context version\n\nPrint the llm-context version.\n"}
-
-   "help"
-   {:text "Usage: llm-context help [<command> [subcommand]]\n\nShow top-level or command-specific help.\n"}})
+  (str "llm-context " version/value "\n\n" (:usage-body @help-data)))
 
 (defn command-usage
   "Return top-level or per-command/subcommand help text."
@@ -416,7 +131,7 @@
   (let [cmd (first (remove #(str/starts-with? % "-") args))]
     (if-not cmd
       (usage)
-      (let [spec (get command-help-specs cmd)]
+      (let [spec (get-in @help-data [:command-help-specs cmd])]
         (when-not spec
           (throw (ex-info (str "Unknown command: " cmd)
                           {:exit-code 2 :command cmd})))
@@ -486,25 +201,52 @@
   (println version/value)
   0)
 
-(defn- parse-model-options [args]
-  (loop [remaining args
-         result {:source-roots {}}]
+(defn- parse-options [args defaults spec unknown-msg]
+  (loop [remaining (seq args)
+         acc defaults]
     (if-let [arg (first remaining)]
-      (case arg
-        "--manifest" (recur (nnext remaining) (assoc result :manifest (second remaining)))
-        "--manifest-sha256" (recur (nnext remaining) (assoc result :manifest-sha256 (second remaining)))
-        "--cache" (recur (nnext remaining) (assoc result :cache (second remaining)))
-        "--registry" (recur (nnext remaining) (assoc result :registry (second remaining)))
-        "--roles" (recur (nnext remaining)
-                           (assoc result :selected-roles
-                                  (mapv keyword (str/split (or (second remaining) "") #","))))
-        "--source-root"
-        (let [[role path] (str/split (or (second remaining) "") #"=" 2)]
-          (when (or (str/blank? role) (str/blank? path))
-            (throw (ex-info "--source-root requires ROLE=PATH" {:exit-code 2})))
-          (recur (nnext remaining) (assoc-in result [:source-roots (keyword role)] path)))
-        (throw (ex-info (str "Unknown models option: " arg) {:exit-code 2})))
-      result)))
+      (if-let [{:keys [type key missing invalid parse]} (get spec arg)]
+        (case type
+          :bool
+          (recur (next remaining) (assoc acc key true))
+          :fn
+          (recur (nnext remaining) (parse acc (second remaining)))
+          (let [raw (second remaining)]
+            (when (and missing (nil? raw))
+              (throw (ex-info missing {:exit-code 2})))
+            (let [parsed-val
+                  (case type
+                    :string raw
+                    :keyword (some-> raw keyword)
+                    :pos-int (let [n (some-> raw parse-long)]
+                               (when-not (pos-int? n)
+                                 (throw (ex-info (or invalid missing)
+                                                 {:exit-code 2})))
+                               n))]
+              (recur (nnext remaining) (assoc acc key parsed-val)))))
+        (throw (ex-info (unknown-msg arg) {:exit-code 2})))
+      acc)))
+
+(defn- parse-model-options [args]
+  (parse-options
+   args
+   {:source-roots {}}
+   {"--manifest" {:type :string :key :manifest}
+    "--manifest-sha256" {:type :string :key :manifest-sha256}
+    "--cache" {:type :string :key :cache}
+    "--registry" {:type :string :key :registry}
+    "--roles" {:type :fn
+               :parse (fn [acc value]
+                        (assoc acc :selected-roles
+                               (mapv keyword (str/split (or value "") #","))))}
+    "--source-root" {:type :fn
+                     :parse (fn [acc value]
+                              (let [[role path] (str/split (or value "") #"=" 2)]
+                                (when (or (str/blank? role) (str/blank? path))
+                                  (throw (ex-info "--source-root requires ROLE=PATH"
+                                                  {:exit-code 2})))
+                                (assoc-in acc [:source-roots (keyword role)] path)))}}
+   #(str "Unknown models option: " %)))
 
 (defmethod execute "models" [_ _ args]
   (let [[subcommand & options] args]
@@ -515,7 +257,8 @@
         (when (str/blank? cache)
           (throw (ex-info "models install requires --cache or LLM_CONTEXT_MODEL_CACHE"
                           {:exit-code 2})))
-        (let [result (model-packages/install! (assoc parsed :cache cache))]
+        (let [result ((resolve-fn 'llm-context.model-packages/install!)
+                      (assoc parsed :cache cache))]
           (doseq [[role package] (:roles result)]
             (println (format "%s: %s@%s -> %s"
                              (name role) (:model package) (:revision package)
@@ -526,9 +269,10 @@
       (let [parsed (parse-model-options options)
             registry (or (:registry parsed)
                          (System/getenv "LLM_CONTEXT_MODEL_REGISTRY"))
-            installed (model-packages/read-registry registry)]
+            installed ((resolve-fn 'llm-context.model-packages/read-registry)
+                       registry)]
         (if installed
-          (pprint/pprint installed)
+          (pprint! installed)
           (println "No installed model registry is configured."))
         0)
 
@@ -550,7 +294,7 @@
   (when-let [unknown (first (remove #{"--yes"} args))]
     (throw (ex-info (str "Unknown init option: " unknown) {:exit-code 2})))
   (if (or (some #{"--yes"} args) (confirm-project-root? context))
-    (println "Created" (str (config/init! context)))
+    (println "Created" (str ((resolve-fn 'llm-context.config/init!) context)))
     (println "Initialization cancelled; no files were written."))
   0)
 
@@ -580,7 +324,7 @@
     (throw (ex-info (str "Unknown doctor option: " unknown) {:exit-code 2})))
   (let [verify-checksums? (boolean (some #{"--verify-checksums"} args))
         checks ((resolve-fn 'llm-context.runtime.doctor/check)
-                context (config/load-config context)
+                context (load-config context)
                 {:verify-checksums? verify-checksums?})]
     ((resolve-fn 'llm-context.runtime.doctor/print-report) checks)
     (if ((resolve-fn 'llm-context.runtime.doctor/healthy?) checks) 0 1)))
@@ -589,7 +333,7 @@
   (let [unknown (first (remove #{"--install-cudnn" "--yes"} args))]
     (when unknown
       (throw (ex-info (str "Unknown setup option: " unknown) {:exit-code 2})))
-    (runtime-setup/run!
+    ((resolve-fn 'llm-context.runtime.setup/run!)
      {:install-cudnn? (boolean (some #{"--install-cudnn"} args))
       :yes? (boolean (some #{"--yes"} args))})))
 
@@ -658,12 +402,13 @@
   durable progress contract used by service-owned analysis."
   [context settings full? progress-state progress-printer]
   (let [operation (if full? :full-analysis :incremental-analysis)
+        record! (resolve-fn 'llm-context.service.progress/record!)
         progress-fn
         (fn [event]
-          (analysis-progress/record! progress-state event)
+          (record! progress-state event)
           (when progress-printer
             (progress-printer event)))]
-    (analysis-progress/begin! progress-state operation)
+    ((resolve-fn 'llm-context.service.progress/begin!) progress-state operation)
     (try
       (let [result
             (if full?
@@ -671,10 +416,10 @@
                context settings progress-fn)
               ((resolve-fn 'llm-context.analysis.incremental/analyze!)
                context settings))]
-        (analysis-progress/complete! progress-state result)
+        ((resolve-fn 'llm-context.service.progress/complete!) progress-state result)
         result)
       (catch Throwable error
-        (analysis-progress/fail! progress-state error)
+        ((resolve-fn 'llm-context.service.progress/fail!) progress-state error)
         (throw error)))))
 
 (defn- maybe-start-semantic-service!
@@ -698,19 +443,20 @@
                       (contains? (set (get-in settings [:semantic :providers]))
                                  :lateon-code))
         executable (when enabled?
-                     (semantic-runtime/find-executable
+                     ((resolve-fn 'llm-context.semantic.runtime/find-executable)
                       (first (:next-plaid-command lateon-settings))))
         model-path (when (and enabled? executable)
-                     (semantic-runtime/model-path context lateon-settings))]
+                     ((resolve-fn 'llm-context.semantic.runtime/model-path)
+                      context lateon-settings))]
     (when (and enabled? executable model-path)
       (try
-        (let [selection (accelerator/resolve-runtime
+        (let [selection ((resolve-fn 'llm-context.accelerator/resolve-runtime)
                          lateon-settings executable model-path)]
           (when-let [reasons (seq (:fallback-reasons selection))]
             (format
              "Warning: semantic inference is using %s. GPU acceleration was not selected; %s. Run 'llm-context doctor' for details."
-             (accelerator/describe selection)
-             (accelerator/fallback-actions reasons))))
+             ((resolve-fn 'llm-context.accelerator/describe) selection)
+             ((resolve-fn 'llm-context.accelerator/fallback-actions) reasons))))
         (catch clojure.lang.ExceptionInfo error
           (format
            "Warning: semantic GPU acceleration is unavailable: %s. Run 'llm-context doctor' for details."
@@ -725,7 +471,7 @@
 
 (defn- semantic-service-warning [context]
   (try
-    (let [response (service-client/request
+    (let [response (service-request
                     context {:op :semantic-status}
                     {:request-timeout 1000})
           runtime (get-in response [:value :runtime])
@@ -769,7 +515,7 @@
     (when (and promote-base? overlay-only?)
       (throw (ex-info "analyze --promote-base and --overlay-only cannot be combined"
                       {:exit-code 2})))
-    (let [settings (config/load-config context)
+    (let [settings (load-config context)
           mode (effective-mode context settings)
           global-path? (and (= :global mode) (not check?) (not no-service?))]
       (if global-path?
@@ -815,7 +561,8 @@
                                      {:op :analyze :full? (boolean force-full?)}
                                      {:request-timeout 86400000}))
               local-progress-state (when (and (not check?) (= unavailable remote))
-                                     (analysis-progress/create context))
+                                     ((resolve-fn 'llm-context.service.progress/create)
+                                      context))
               full? (if (and (not check?) (= unavailable remote))
                       (or force-full?
                           (let [graph-state (with-graph
@@ -954,7 +701,7 @@
   [subcommand value limit]
   (cond
     (= "search" subcommand)
-    (let [results (lexical/collapse-platforms (vec (:results value)))
+    (let [results (collapse-platforms (vec (:results value)))
           value (assoc value :results results)
           total (count results)]
       {:value (if limit (assoc value :results (vec (take limit results))) value)
@@ -981,7 +728,7 @@
 
     (sequential? value)
     (let [items (cond-> (vec value)
-                  (= "find-symbol" subcommand) lexical/collapse-platforms)
+                  (= "find-symbol" subcommand) collapse-platforms)
           total (count items)]
       {:value (if limit (vec (take limit items)) items)
        :total-count total})
@@ -1180,7 +927,7 @@
   (let [subcommand (or (first args) "stats")
         {:keys [args format limit]} (extract-query-display-options
                                      subcommand (vec (next args)))
-        settings (config/load-config context)
+        settings (load-config context)
         mode (effective-mode context settings)
         [value global-meta]
         (if (= :global mode)
@@ -1211,21 +958,21 @@
         (if (= :compact format)
           (print-compact-query! subcommand value
                                 {:explain? explain? :total-count total-count})
-          (pprint/pprint (if explain?
-                           (cond-> value
-                             global-meta (assoc :global global-meta))
-                           (:results value)))))
+          (pprint! (if explain?
+                     (cond-> value
+                       global-meta (assoc :global global-meta))
+                     (:results value)))))
       (let [out (if (and (= "stats" subcommand) (map? value) global-meta)
                   (assoc value :global global-meta)
                   value)]
         (if (= :compact format)
           (print-compact-query! subcommand out
                                 {:explain? false :total-count total-count})
-          (pprint/pprint out))))
+          (pprint! out))))
     0))
 
 (defn- local-semantic-status [context settings]
-  (let [progress (analysis-progress/read-state context)]
+  (let [progress ((resolve-fn 'llm-context.service.progress/read-state) context)]
     (try
       (assoc
        (with-graph
@@ -1273,7 +1020,7 @@
           status (if (:health status)
                    status
                    (assoc status :health
-                          (health/semantic-health
+                          ((resolve-fn 'llm-context.health/semantic-health)
                            status (System/currentTimeMillis))))
           diagnostics (get-in status [:analysis-progress :result :diagnostics])
           skipped-diagnostics
@@ -1294,44 +1041,28 @@
        (= :complete (:completeness status))))
 
 (defn- parse-semantic-sync-options [arguments]
-  (loop [remaining (seq arguments)
-         parsed {:wait? false :timeout-ms nil}]
-    (if-let [argument (first remaining)]
-      (case argument
-        "--wait" (recur (next remaining) (assoc parsed :wait? true))
-        "--timeout-ms"
-        (let [timeout-ms (some-> (second remaining) parse-long)]
-          (when-not (pos-int? timeout-ms)
-            (throw
-             (ex-info "semantic sync --timeout-ms requires a positive integer"
-                      {:exit-code 2})))
-          (recur (nnext remaining) (assoc parsed :timeout-ms timeout-ms)))
-        (throw (ex-info (str "Unknown semantic sync option: " argument)
-                        {:exit-code 2})))
-      parsed)))
+  (parse-options
+   arguments
+   {:wait? false :timeout-ms nil}
+   {"--wait" {:type :bool :key :wait?}
+    "--timeout-ms" {:type :pos-int :key :timeout-ms
+                    :missing "semantic sync --timeout-ms requires a positive integer"}}
+   #(str "Unknown semantic sync option: " %)))
 
 (defn- parse-semantic-status-options [arguments]
-  (loop [remaining (seq arguments)
-         parsed {:watch? false :verbose? false :interval-ms 2000}]
-    (if-let [argument (first remaining)]
-      (case argument
-        "--watch" (recur (next remaining) (assoc parsed :watch? true))
-        "--verbose" (recur (next remaining) (assoc parsed :verbose? true))
-        "--interval-ms"
-        (let [interval-ms (some-> (second remaining) parse-long)]
-          (when-not (pos-int? interval-ms)
-            (throw
-             (ex-info "semantic status --interval-ms requires a positive integer"
-                      {:exit-code 2})))
-          (recur (nnext remaining) (assoc parsed :interval-ms interval-ms)))
-        (throw (ex-info (str "Unknown semantic status option: " argument)
-                        {:exit-code 2})))
-      parsed)))
+  (parse-options
+   arguments
+   {:watch? false :verbose? false :interval-ms 2000}
+   {"--watch" {:type :bool :key :watch?}
+    "--verbose" {:type :bool :key :verbose?}
+    "--interval-ms" {:type :pos-int :key :interval-ms
+                     :missing "semantic status --interval-ms requires a positive integer"}}
+   #(str "Unknown semantic status option: " %)))
 
 (defn- print-verbose-semantic-status! [status]
   (println (str "\n# semantic status observed at "
                 (java.time.Instant/now)))
-  (pprint/pprint status)
+  (pprint! status)
   (flush))
 
 (defn- pending-document-count [status]
@@ -1422,14 +1153,14 @@
                                                :fallback-reasons])))
        (println
         (str "Warning: semantic inference is using "
-             (accelerator/describe inference)
+             ((resolve-fn 'llm-context.accelerator/describe) inference)
              ". Run 'llm-context doctor' for details."))))
    (flush)))
 
 (defmethod execute "semantic" [context _ args]
   (let [subcommand (or (first args) "status")
         options (set (next args))
-        settings (config/load-config context)]
+        settings (load-config context)]
     (case subcommand
       "status"
       (let [{:keys [watch? verbose? interval-ms]}
@@ -1437,7 +1168,7 @@
         (if-not watch?
           (let [status (semantic-status context settings)]
             (if verbose?
-              (pprint/pprint status)
+              (pprint! status)
               (print-semantic-summary! status)))
           (loop [previous-status nil
                  previous-observed-at nil]
@@ -1470,7 +1201,7 @@
              (ex-info "Semantic synchronization requires a running project service"
                       {:exit-code 2})))
           (if-not wait?
-            (pprint/pprint initial)
+            (pprint! initial)
             (let [timeout-ms (or timeout-ms
                                  (+ (get-in settings
                                             [:semantic :lateon-code
@@ -1516,7 +1247,7 @@
                       {:exit-code 1 :status status}))
 
                     (semantic-synchronized? status)
-                    (pprint/pprint status)
+                    (pprint! status)
 
                     (>= (System/currentTimeMillis) deadline)
                     (throw
@@ -1540,7 +1271,7 @@
             (throw (ex-info
                     "Semantic failure inspection requires a running project service"
                     {:exit-code 2})))
-          (pprint/pprint value)))
+          (pprint! value)))
 
       "dirty"
       (do
@@ -1554,7 +1285,7 @@
             (throw (ex-info
                     "Semantic dirty inspection requires a running project service"
                     {:exit-code 2})))
-          (pprint/pprint value)))
+          (pprint! value)))
 
       "retry"
       (do
@@ -1573,7 +1304,7 @@
                     {:exit-code 2})))
           (if (contains? options "--wait")
             (execute context "semantic" ["sync" "--wait"])
-            (pprint/pprint value))))
+            (pprint! value))))
 
       (throw (ex-info (str "Unknown semantic command: " subcommand)
                       {:exit-code 2})))
@@ -1662,7 +1393,7 @@
       result)))
 
 (defmethod execute "context" [cli-context _ args]
-  (let [settings (config/load-config cli-context)
+  (let [settings (load-config cli-context)
         options (parse-context-args
                  args {:max-tokens (get-in settings [:context :default-max-tokens])
                        :depth (get-in settings [:context :trace-depth])
@@ -1689,7 +1420,7 @@
                    (remote-value cli-context
                                  {:op :context :options (assoc options :format format)}))]
       (if-not (= unavailable remote)
-        (if (= :edn format) (pprint/pprint remote) (print remote))
+        (if (= :edn format) (pprint! remote) (print remote))
         (with-compatible-graph cli-context settings
           (fn [graph]
             (let [packet
@@ -1720,29 +1451,25 @@
                        graph options resolution))
                     ((resolve-fn 'llm-context.context/build) graph options))]
               (case format
-                :edn (pprint/pprint packet)
+                :edn (pprint! packet)
                 :markdown (print ((resolve-fn 'llm-context.context/markdown) packet))
                 (throw (ex-info (str "Unsupported context format: " (:format options))
                                 {:exit-code 2})))))))
     0)))
 
 (defn- parse-export-args [args]
-  (loop [remaining (seq args) result {:format :edn :output nil}]
-    (if-let [arg (first remaining)]
-      (case arg
-        "--format" (if-let [value (second remaining)]
-                     (recur (nnext remaining) (assoc result :format (keyword value)))
-                     (throw (ex-info "--format requires edn, json, jsonl, or markdown"
-                                     {:exit-code 2})))
-        "--output" (if-let [value (second remaining)]
-                     (recur (nnext remaining) (assoc result :output value))
-                     (throw (ex-info "--output requires a path or -" {:exit-code 2})))
-        (throw (ex-info (str "Unexpected export argument: " arg) {:exit-code 2})))
-      result)))
+  (parse-options
+   args
+   {:format :edn :output nil}
+   {"--format" {:type :keyword :key :format
+                :missing "--format requires edn, json, jsonl, or markdown"}
+    "--output" {:type :string :key :output
+                :missing "--output requires a path or -"}}
+   #(str "Unexpected export argument: " %)))
 
 (defmethod execute "export" [cli-context _ args]
   (let [{:keys [format output]} (parse-export-args args)
-        settings (config/load-config cli-context)
+        settings (load-config cli-context)
         remote (if (= :global (effective-mode cli-context settings))
                  (global-value cli-context {:op :export :format format})
                  (remote-value cli-context {:op :export :format format}))]
@@ -1779,111 +1506,78 @@
     0))
 
 (defn- compact-copy-destination [cli-context args]
-  (loop [remaining (seq args) output nil]
-    (if-let [argument (first remaining)]
-      (case argument
-        "--output"
-        (if-let [value (second remaining)]
-          (recur (nnext remaining) value)
-          (throw (ex-info "maintenance compact-copy --output requires a path"
-                          {:exit-code 2})))
-        (throw (ex-info (str "Unknown maintenance compact-copy option: " argument)
-                        {:exit-code 2})))
-      (let [relative (or output
-                         (str ".llm-context/maintenance/graph-copy-"
-                              (System/currentTimeMillis)))]
-        (.normalize
-         (let [path (java.nio.file.Paths/get relative (make-array String 0))]
-           (if (.isAbsolute path)
-             path
-             (.resolve ^java.nio.file.Path (:root cli-context) path))))))))
+  (let [{:keys [output]}
+        (parse-options
+         args
+         {:output nil}
+         {"--output" {:type :string :key :output
+                      :missing "maintenance compact-copy --output requires a path"}}
+         #(str "Unknown maintenance compact-copy option: " %))
+        relative (or output
+                     (str ".llm-context/maintenance/graph-copy-"
+                          (System/currentTimeMillis)))]
+    (.normalize
+     (let [path (java.nio.file.Paths/get relative (make-array String 0))]
+       (if (.isAbsolute path)
+         path
+         (.resolve ^java.nio.file.Path (:root cli-context) path))))))
 
 (defn- parse-cleanup-options [args]
-  (loop [remaining (seq args) options {:apply? false}]
-    (if-let [argument (first remaining)]
-      (case argument
-        "--older-than-days"
-        (if-let [value (second remaining)]
-          (let [days (parse-long value)]
-            (when-not (and days (pos? days))
-              (throw (ex-info "--older-than-days requires a positive integer"
-                              {:exit-code 2})))
-            (recur (nnext remaining) (assoc options :older-than-days days)))
-          (throw (ex-info "maintenance cleanup --older-than-days requires a value"
-                          {:exit-code 2})))
-        "--apply" (recur (next remaining) (assoc options :apply? true))
-        (throw (ex-info (str "Unknown maintenance cleanup option: " argument)
-                        {:exit-code 2})))
-      (do
-        (when-not (:older-than-days options)
-          (throw (ex-info "maintenance cleanup requires --older-than-days DAYS"
-                          {:exit-code 2})))
-        options))))
+  (let [options
+        (parse-options
+         args
+         {:apply? false}
+         {"--older-than-days"
+          {:type :pos-int :key :older-than-days
+           :missing "maintenance cleanup --older-than-days requires a value"
+           :invalid "--older-than-days requires a positive integer"}
+          "--apply" {:type :bool :key :apply?}}
+         #(str "Unknown maintenance cleanup option: " %))]
+    (when-not (:older-than-days options)
+      (throw (ex-info "maintenance cleanup requires --older-than-days DAYS"
+                      {:exit-code 2})))
+    options))
 
 (defn- parse-supervisor-options [args]
-  (loop [remaining (seq args) options {}]
-    (if-let [argument (first remaining)]
-      (case argument
-        "--format" (if-let [value (second remaining)]
-                     (recur (nnext remaining) (assoc options :format (keyword value)))
-                     (throw (ex-info "service supervisor --format requires a value"
-                                     {:exit-code 2})))
-        "--executable" (if-let [value (second remaining)]
-                         (recur (nnext remaining) (assoc options :executable value))
-                         (throw (ex-info "service supervisor --executable requires a path"
-                                         {:exit-code 2})))
-        "--output" (if-let [value (second remaining)]
-                     (recur (nnext remaining) (assoc options :output value))
-                     (throw (ex-info "service supervisor --output requires a path"
-                                     {:exit-code 2})))
-        (throw (ex-info (str "Unknown service supervisor option: " argument)
-                        {:exit-code 2})))
-      (do
-        (when-not (:format options)
-          (throw (ex-info "service supervisor requires --format systemd|launchd|windows"
-                          {:exit-code 2})))
-        options))))
+  (let [options
+        (parse-options
+         args
+         {}
+         {"--format" {:type :keyword :key :format
+                      :missing "service supervisor --format requires a value"}
+          "--executable" {:type :string :key :executable
+                          :missing "service supervisor --executable requires a path"}
+          "--output" {:type :string :key :output
+                      :missing "service supervisor --output requires a path"}}
+         #(str "Unknown service supervisor option: " %))]
+    (when-not (:format options)
+      (throw (ex-info "service supervisor requires --format systemd|launchd|windows"
+                      {:exit-code 2})))
+    options))
 
 (defn- parse-gc-options [args defaults]
-  (loop [remaining (seq args) options defaults]
-    (if-let [argument (first remaining)]
-      (case argument
-        "--dry-run" (recur (next remaining) (assoc options :dry-run? true))
-        "--overlay-ttl-days"
-        (if-let [value (second remaining)]
-          (let [days (parse-long value)]
-            (when-not (and days (pos? days))
-              (throw (ex-info "--overlay-ttl-days requires a positive integer"
-                              {:exit-code 2})))
-            (recur (nnext remaining) (assoc options :overlay-ttl-days days)))
-          (throw (ex-info "maintenance gc --overlay-ttl-days requires a value"
-                          {:exit-code 2})))
-        "--keep-bases"
-        (if-let [value (second remaining)]
-          (let [keep (parse-long value)]
-            (when-not (and keep (pos? keep))
-              (throw (ex-info "--keep-bases requires a positive integer"
-                              {:exit-code 2})))
-            (recur (nnext remaining) (assoc options :keep-bases keep)))
-          (throw (ex-info "maintenance gc --keep-bases requires a value"
-                          {:exit-code 2})))
-        (throw (ex-info (str "Unknown maintenance gc option: " argument)
-                        {:exit-code 2})))
-      options)))
+  (parse-options
+   args
+   defaults
+   {"--dry-run" {:type :bool :key :dry-run?}
+    "--overlay-ttl-days"
+    {:type :pos-int :key :overlay-ttl-days
+     :missing "maintenance gc --overlay-ttl-days requires a value"
+     :invalid "--overlay-ttl-days requires a positive integer"}
+    "--keep-bases"
+    {:type :pos-int :key :keep-bases
+     :missing "maintenance gc --keep-bases requires a value"
+     :invalid "--keep-bases requires a positive integer"}}
+   #(str "Unknown maintenance gc option: " %)))
 
 (defn- parse-install-systemd-options [args]
-  (loop [remaining (seq args) options {:enable? false}]
-    (if-let [argument (first remaining)]
-      (case argument
-        "--enable" (recur (next remaining) (assoc options :enable? true))
-        "--executable"
-        (if-let [value (second remaining)]
-          (recur (nnext remaining) (assoc options :executable value))
-          (throw (ex-info "service install-systemd --executable requires a path"
-                          {:exit-code 2})))
-        (throw (ex-info (str "Unknown service install-systemd option: " argument)
-                        {:exit-code 2})))
-      options)))
+  (parse-options
+   args
+   {:enable? false}
+   {"--enable" {:type :bool :key :enable?}
+    "--executable" {:type :string :key :executable
+                    :missing "service install-systemd --executable requires a path"}}
+   #(str "Unknown service install-systemd option: " %)))
 
 (defmethod execute "maintenance" [cli-context _ args]
   (case (or (first args) "status")
@@ -1892,13 +1586,13 @@
       (when-let [unknown (second args)]
         (throw (ex-info (str "Unknown maintenance status option: " unknown)
                         {:exit-code 2})))
-      (pprint/pprint
+      (pprint!
        ((resolve-fn 'llm-context.storage/inventory)
-        cli-context (config/load-config cli-context)))
+        cli-context (load-config cli-context)))
       0)
     "compact-copy"
     (let [destination (compact-copy-destination cli-context (next args))
-          settings (config/load-config cli-context)
+          settings (load-config cli-context)
           remote (remote-value
                   cli-context
                   {:op :maintenance-compact-copy
@@ -1910,15 +1604,15 @@
             (with-compatible-graph
               cli-context settings
               #((resolve-fn 'llm-context.store/compact-copy!) % destination)))]
-      (pprint/pprint result)
+      (pprint! result)
       0)
     "cleanup"
     (let [{:keys [apply? older-than-days]} (parse-cleanup-options (next args))
           operation (if apply?
                       'llm-context.storage/apply-cleanup!
                       'llm-context.storage/cleanup-plan)]
-      (pprint/pprint
-       ((resolve-fn operation) cli-context (config/load-config cli-context)
+      (pprint!
+       ((resolve-fn operation) cli-context (load-config cli-context)
         older-than-days))
       0)
     "repos"
@@ -1926,23 +1620,23 @@
       (when-let [unknown (second args)]
         (throw (ex-info (str "Unknown maintenance repos option: " unknown)
                         {:exit-code 2})))
-      (let [resp (global-client/request! nil {:op :maintenance-repos}
-                                         {:ensure-running? false})
+      (let [resp (global-request! nil {:op :maintenance-repos}
+                                  {:ensure-running? false})
             result (if (some? resp)
                      (response-value resp)
                      ((resolve-fn 'llm-context.global.maintenance/list-repos)
                       ((resolve-fn 'llm-context.global.paths/data-dir))))]
-        (pprint/pprint result)
+        (pprint! result)
         0))
     "gc"
-    (let [settings (config/load-config cli-context)
+    (let [settings (load-config cli-context)
           opts (parse-gc-options
                 (next args)
                 {:dry-run? false
                  :overlay-ttl-days (get-in settings [:global :overlay-ttl-days] 7)
                  :keep-bases (get-in settings [:global :keep-bases] 2)})
-          resp (global-client/request! nil {:op :maintenance-gc :options opts}
-                                       {:ensure-running? false})
+          resp (global-request! nil {:op :maintenance-gc :options opts}
+                                {:ensure-running? false})
           result (if (some? resp)
                    (response-value resp)
                    (let [data-dir ((resolve-fn 'llm-context.global.paths/data-dir))]
@@ -1951,7 +1645,7 @@
                         data-dir opts)
                        ((resolve-fn 'llm-context.global.maintenance/apply-gc!)
                         data-dir opts))))]
-      (pprint/pprint result)
+      (pprint! result)
       0)
     "import-local"
     (let [extra (next args)]
@@ -1963,10 +1657,10 @@
           (throw (ex-info (str "Unknown maintenance import-local option: " arg)
                           {:exit-code 2}))))
       (let [target-ctx (if-let [p (first extra)]
-                         (project/context p)
+                         ((resolve-fn 'llm-context.project/context) p)
                          cli-context)
-            settings (config/load-config target-ctx)
-            resp (global-client/request!
+            settings (load-config target-ctx)
+            resp (global-request!
                   target-ctx {:op :maintenance-import-local}
                   (global-request-opts cli-context
                                        {:ensure-running? false
@@ -1978,7 +1672,7 @@
                       (:root-str target-ctx)
                       settings
                       (get-in cli-context [:options :repo-id])))]
-        (pprint/pprint result)
+        (pprint! result)
         0))
     (throw (ex-info (str "Unknown maintenance command: " (first args))
                     {:exit-code 2}))))
@@ -2009,7 +1703,7 @@
         0)
       "install-systemd"
       (let [options (parse-install-systemd-options (next args))]
-        (pprint/pprint
+        (pprint!
          ((resolve-fn 'llm-context.global.systemd/install!) options))
         0)
       "uninstall-systemd"
@@ -2017,7 +1711,7 @@
         (when-let [unknown (second args)]
           (throw (ex-info (str "Unknown service uninstall-systemd option: " unknown)
                           {:exit-code 2})))
-        (pprint/pprint
+        (pprint!
          ((resolve-fn 'llm-context.global.systemd/uninstall!) {}))
         0)
       "foreground"
@@ -2031,11 +1725,11 @@
            {:systemd-socket? systemd-socket?})
           ((resolve-fn 'llm-context.service.server/start!) cli-context)))
       "start"
-      (let [mode (effective-mode cli-context (config/load-config cli-context))]
+      (let [mode (effective-mode cli-context (load-config cli-context))]
         (if (= :global mode)
           (do
             (print-global-start!
-             (global-client/ensure-running!
+             ((resolve-fn 'llm-context.global.client/ensure-running!)
               (global-request-opts cli-context {:no-autostart? false})))
             0)
           (let [result ((resolve-fn 'llm-context.service.daemon/start!)
@@ -2045,12 +1739,12 @@
                              (:log-path result)))
             0)))
       "restart"
-      (let [mode (effective-mode cli-context (config/load-config cli-context))]
+      (let [mode (effective-mode cli-context (load-config cli-context))]
         (if (= :global mode)
           (do
-            (global-client/stop!)
+            ((resolve-fn 'llm-context.global.client/stop!))
             (print-global-start!
-             (global-client/ensure-running!
+             ((resolve-fn 'llm-context.global.client/ensure-running!)
               (global-request-opts cli-context {:no-autostart? false})))
             0)
           (do
@@ -2062,7 +1756,7 @@
                                (:log-path result)))
               0))))
       "status"
-      (let [mode (effective-mode cli-context (config/load-config cli-context))]
+      (let [mode (effective-mode cli-context (load-config cli-context))]
         (if (= :global mode)
           (let [unknown (first (remove #{"--all"} (next args)))
                 _ (when unknown
@@ -2072,31 +1766,31 @@
                 response (if-let [req-fn *in-process-global-request*]
                            (req-fn nil {:op :service-status :all? all?}
                                    {:ensure-running? false})
-                           (global-client/request!
+                           (global-request!
                             nil {:op :service-status :all? all?}
                             {:ensure-running? false}))]
             (cond
               (nil? response) (do (println "not running") 0)
-              (:ok response) (do (pprint/pprint (:value response)) 0)
+              (:ok response) (do (pprint! (:value response)) 0)
               :else (do
                       (binding [*out* *err*]
                         (println (str (name (or (:type response) :service/error))
                                       ": " (:error response))))
                       1)))
-          (let [response (service-client/request cli-context
-                                                 {:op :semantic-status})]
+          (let [response (service-request cli-context
+                                          {:op :semantic-status})]
             (cond
               (nil? response) (do (println "not running") 0)
-              (:ok response) (do (pprint/pprint (:value response)) 0)
+              (:ok response) (do (pprint! (:value response)) 0)
               :else (do
                       (binding [*out* *err*]
                         (println (str (name (or (:type response) :service/error))
                                       ": " (:error response))))
                       1)))))
       "stop"
-      (let [mode (effective-mode cli-context (config/load-config cli-context))
+      (let [mode (effective-mode cli-context (load-config cli-context))
             response (if (= :global mode)
-                       (global-client/stop!)
+                       ((resolve-fn 'llm-context.global.client/stop!))
                        ((resolve-fn 'llm-context.service.daemon/stop!)
                         cli-context))]
         (cond
@@ -2132,9 +1826,9 @@
              (not (get-in context [:options :quiet?]))
              (not (contains? #{"analyze" "doctor" "semantic" "service"}
                              command))
-             (= :local (effective-mode context (try (config/load-config context)
-                                                    (catch Throwable _ (config/defaults))))))
-    (when-let [snapshot (health/read-snapshot context)]
+             (= :local (effective-mode context (try (load-config context)
+                                                    (catch Throwable _ (default-config))))))
+    (when-let [snapshot ((resolve-fn 'llm-context.health/read-snapshot) context)]
       (when-let [alerts (seq (:alerts snapshot))]
         (let [{:keys [detail action]} (first alerts)]
           (binding [*out* *err*]
@@ -2146,7 +1840,9 @@
   (try
     (let [{:keys [project command args] :as options} (parse-args args)
           needs-project? (not (#{"help" "version" "models"} command))
-          context (when needs-project? (project/context (resolve-project-path project)))
+          context (when needs-project?
+                    ((resolve-fn 'llm-context.project/context)
+                     (resolve-project-path project)))
           context (assoc context :options options)]
       (print-durable-health-banner! context command)
       (execute context command args))

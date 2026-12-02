@@ -2,45 +2,26 @@
   "Global repository registry, single-flight base snapshot management, local DB
   import, and asynchronous base promotion."
   (:require [clojure.edn :as edn]
-            [clojure.string :as str]
             [datalevin.core :as d]
             [llm-context.analysis.full :as full]
-            [llm-context.analysis.incremental :as incremental]
             [llm-context.config :as config]
             [llm-context.global.git :as git]
             [llm-context.global.paths :as paths]
-            [llm-context.model.schema :as schema]
             [llm-context.project :as project]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.state :as semantic-state]
             [llm-context.service.lifecycle :as local-lifecycle]
-            [llm-context.store :as store])
+            [llm-context.store :as store]
+            [llm-context.util.fs :as fs])
   (:import [java.io Closeable]
-           [java.nio.file AtomicMoveNotSupportedException CopyOption FileVisitOption
+           [java.nio.file CopyOption FileVisitOption
             Files LinkOption Path Paths StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute]
            [java.util.concurrent Executors ThreadFactory]))
 
-(def ^:private no-follow-links
-  (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-
-(defn- delete-tree! [^Path path]
-  (when (Files/exists path (make-array LinkOption 0))
-    (with-open [entries (Files/walk path (make-array java.nio.file.FileVisitOption 0))]
-      (doseq [^Path entry (sort-by #(.getNameCount ^Path %) >
-                                   (iterator-seq (.iterator entries)))]
-        (Files/deleteIfExists entry)))))
-
-(defn- move-replacing! [^Path source ^Path target]
-  (try
-    (Files/move source target
-                (into-array java.nio.file.CopyOption
-                            [StandardCopyOption/ATOMIC_MOVE
-                             StandardCopyOption/REPLACE_EXISTING]))
-    (catch AtomicMoveNotSupportedException _
-      (Files/move source target
-                  (into-array java.nio.file.CopyOption
-                              [StandardCopyOption/REPLACE_EXISTING])))))
+(def ^:private no-follow-links fs/no-follow)
+(def ^:private delete-tree! fs/delete-tree!)
+(def ^:private move-replacing! fs/move-replacing!)
 
 (defn- resolve-configured-path ^Path [^Path root path-str]
   (let [candidate (Paths/get (str path-str) (make-array String 0))]

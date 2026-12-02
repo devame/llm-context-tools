@@ -93,6 +93,11 @@ test/install-unix.sh
 echo "==> Checking npm package contents"
 npm pack --dry-run
 
+if command -v gcc >/dev/null 2>&1; then
+  echo "==> Building C fast-path CLI launcher"
+  gcc -O2 -Wall -Wextra -o "$DIST_DIR/llm-context-fast" src-c/llm_context_fast.c
+fi
+
 # npm's prepack hook rebuilds dist/, so checksums must be written after the
 # package check rather than before it.
 echo "==> Writing release checksums"

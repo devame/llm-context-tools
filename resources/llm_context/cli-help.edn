@@ -1,0 +1,117 @@
+{:usage-body
+ "Usage: llm-context [global-options] <command> [command-options]\n\nGlobal options:\n  -C, --project PATH   Project root (default: current directory)\n  --local              Bypass global daemon and use local .llm-context/\n  --no-autostart       Fail immediately if global daemon is not running\n  --repo-id ID         Override canonical repository ID\n  -q, --quiet          Suppress informational output\n  -h, --help           Show this help\n\nCommands:\n  init [--yes]         Confirm the project root and write llm-context.edn\n  analyze              Update the semantic graph\n    --promote-base     Build or advance the shared base snapshot\n    --overlay-only     Refresh only the calling workspace's delta overlay\n    --full             Rebuild the active base snapshot from scratch\n    --check            Validate a source snapshot without writing data\n    --no-service       Run analysis in-process without starting a daemon\n  query                Query the semantic graph\n  semantic             Inspect or synchronize LateOn indexing\n  maintenance          Inspect storage, GC global overlays, or import local DB\n  models               Install or inspect verified model packages\n  context              Build a symbol or natural-language context packet\n  export               Export graph data\n  summary              Export a Markdown graph summary\n  integrate            Install agent guidance\n  service              Manage the global or local resident service\n  stats                Show graph statistics\n  entry-points         Show inferred entry points\n  side-effects         Show classified side effects\n  doctor               Check runtime capabilities\n  setup                Check GPU/CUDA prerequisites and offer safe fixes\n  version              Print the application version\n\nRun 'llm-context <command> --help' or 'llm-context help <command> [subcommand]' for command options.\n"
+
+ :topic-subcommands
+ ["topics" "registrations" "dispatchers" "subscribers" "state-readers" "state-writers"]
+
+ :topic-help-template
+ "Usage: llm-context query %s <topic-id-or-key> [--limit N] [--format edn|compact]\n\nInspect exact graph relationships for a typed event, subscription, or state topic.\n\nOptions:\n  --limit N         Maximum relationships to display\n  --format FORMAT   Output format: edn (default) or compact\n"
+
+ :outline-help
+ "Usage: llm-context query outline <file-or-suffix> [options]\nAlias: llm-context query file-symbols <file-or-suffix> [options]\n\nList all indexed symbols in a single file ordered by source line range.\nAccepts an exact repository-relative path or an unambiguous suffix (e.g. evaluator.janet).\n\nOptions:\n  --kind KIND       Filter by symbol kind (e.g. function, variable, macro, module)\n  --limit N         Maximum symbols to display\n  --format FORMAT   Output format: edn (default) or compact\n"
+
+ :query-subcommand-help
+ {"stats"
+  "Usage: llm-context query stats [--format edn|compact]\n\nShow repository graph entity, language, symbol-kind, edge, and reference counts.\n\nOptions:\n  --format FORMAT   Output format: edn (default) or compact\n"
+  "files"
+  "Usage: llm-context query files [pattern] [--limit N] [--format edn|compact]\n\nList indexed repository files, optionally filtered by case-insensitive substring.\n\nOptions:\n  --limit N         Maximum files to display\n  --format FORMAT   Output format: edn (default) or compact\n"
+  "find-symbol"
+  "Usage: llm-context query find-symbol <term> [--limit N] [--format edn|compact]\n\nFind symbols by exact name, substring, or full-text relevance.\nReturns edit-distance suggestions when no direct match exists.\n\nOptions:\n  --limit N         Maximum matches (or suggestions) to display\n  --format FORMAT   Output format: edn (default) or compact\n"
+  "search"
+  "Usage: llm-context query search <query> [options]\n\nSearch symbols using hybrid (LateOn semantic + Datalevin FTS), FTS-only,\nor LateOn-only retrieval.\n\nOptions:\n  --mode MODE                    hybrid (default), fts-only, or lateon-only\n  --source-preference PREF       auto (default), production, test, or none\n  --intent-rerank                Enable learned reranking and structural qualification\n  --semantic-timeout-ms N        Override semantic query timeout in milliseconds\n  --limit N                      Maximum results to display\n  --format FORMAT                Output format: edn (default) or compact\n  --explain                      Include retrieval telemetry and query plan\n\nExamples:\n  llm-context query search \"backward GOTO loop\" --source-preference production --format compact --limit 5\n  llm-context query search \"authentication\" --mode fts-only --explain\n"
+  "callers"
+  "Usage: llm-context query callers <symbol-id> [--limit N] [--format edn|compact]\n\nList exact callers of a symbol.\n\nOptions:\n  --limit N         Maximum callers to display\n  --format FORMAT   Output format: edn (default) or compact\n"
+  "callees"
+  "Usage: llm-context query callees <symbol-id> [--include-external] [--limit N] [--format edn|compact]\n\nList exact callees (and optionally external references) of a symbol.\n\nOptions:\n  --include-external  Include unresolved external library targets\n  --limit N           Maximum callees to display\n  --format FORMAT     Output format: edn (default) or compact\n"
+  "trace"
+  "Usage: llm-context query trace <symbol-id> [--depth N] [--limit N] [--format edn|compact]\n\nBreadth-first trace over exact call edges starting from <symbol-id>.\n\nOptions:\n  --depth N         Maximum call depth (default: configured trace-depth, usually 4)\n  --limit N         Maximum reached symbols (default: configured trace-limit, usually 200)\n  --format FORMAT   Output format: edn (default) or compact\n"
+  "entry-points"
+  "Usage: llm-context query entry-points [--limit N] [--format edn|compact]\n\nShow inferred entry-point functions and methods (zero incoming call edges).\n\nOptions:\n  --limit N         Maximum entry points to display\n  --format FORMAT   Output format: edn (default) or compact\n"
+  "effects"
+  "Usage: llm-context query effects [--limit N] [--format edn|compact]\n\nShow statically classified side effects across analyzed symbols.\n\nOptions:\n  --limit N         Maximum side effects to display\n  --format FORMAT   Output format: edn (default) or compact\n"
+  "unresolved"
+  "Usage: llm-context query unresolved [options]\n\nInspect external, dynamic, ambiguous, and unresolved references.\n\nOptions:\n  --file PATH              Filter by repository-relative file path\n  --platform LANG          Filter by platform (clj, cljs, janet)\n  --kind KIND              Filter by reference edge kind\n  --classification CLASS   Filter by unresolved, ambiguous, dynamic, or external\n  --limit N                Maximum references to display\n  --format FORMAT          Output format: edn (default) or compact\n"}
+
+ :command-help-specs
+ {"query"
+  {:text
+   "Usage: llm-context query <subcommand> [arguments] [--limit N] [--format edn|compact]\n\nQuery the semantic code graph.\n\nSubcommands:\n  stats                         Show graph entity and language counts (default)\n  outline <file>                List all indexed symbols in a file (alias: file-symbols)\n  files [pattern]               List indexed files matching optional substring\n  find-symbol <term>            Find symbols by exact name, substring, or FTS\n  search <query>                Hybrid (LateOn + FTS) or single-channel search\n  callers <symbol-id>           List exact callers of a symbol\n  callees <symbol-id>           List exact callees (optional --include-external)\n  trace <symbol-id>             Breadth-first transitive call trace\n  entry-points                  List functions/methods with no incoming calls\n  effects                       List statically classified side effects\n  unresolved                    List external, dynamic, ambiguous, unresolved refs\n  topics <id-or-key>            List all relationships for a topic\n  registrations|dispatchers|subscribers|state-readers|state-writers <topic>\n\nDisplay options (all query subcommands):\n  --limit N                     Maximum results to display\n  --format FORMAT               Output format: edn (default) or compact\n\nRun 'llm-context query <subcommand> --help' for subcommand options.\n"}
+
+  "context"
+  {:text
+   "Usage:\n  llm-context context <symbol-or-id> [options]\n  llm-context context --intent \"<natural-language query>\" [options]\n\nBuild a token-bounded context packet using exact call, macro, protocol,\nand event/state topic graph traversal.\n\nOptions:\n  --intent                    Resolve seeds from natural-language intent retrieval\n  --max-tokens N              Token budget (default: configured default-max-tokens, usually 8000)\n  --depth N                   Max graph traversal depth (default: configured trace-depth, usually 4)\n  --format FORMAT             markdown (default) or edn\n  --source-preference PREF    auto (default for intent), production, test, or none\n  --seed-mode MODE            auto (default), single, or multi\n  --max-seeds N               Max seed symbols for multi-root plans (default: 4)\n  --semantic-timeout-ms N     Override semantic query timeout in milliseconds\n  --direction DIR             outgoing, incoming, or both (default: both)\n  --edge-kind KIND            Restrict traversal to given edge kinds (repeatable)\n\nExamples:\n  llm-context context authenticate --depth 3 --max-tokens 4000\n  llm-context context --intent \"where are jump limits enforced?\" --source-preference production --max-tokens 1200\n"}
+
+  "analyze"
+  {:text
+   "Usage: llm-context analyze [options]\n\nDiscover, analyze, and persist canonical project graph facts and queue\nsemantic indexing work.\n\nOptions:\n  --promote-base   Build or advance the shared global base snapshot for HEAD\n  --overlay-only   Refresh only the calling workspace's delta overlay\n  --full           Rebuild the active snapshot from scratch\n  --check          Validate sources without opening or modifying any graph DB\n  --no-service     Run local analysis one-shot without starting a daemon\n"}
+
+  "semantic"
+  {:text
+   "Usage: llm-context semantic <subcommand> [options]\n\nInspect or synchronize LateOn semantic indexing.\n\nSubcommands:\n  status [--watch] [--interval-ms N] [--verbose]  Show indexing status (default)\n  sync [--wait] [--timeout-ms N]                  Trigger or wait for sync\n  failures                                        List failed indexing jobs\n  dirty                                           List dirty pending files\n  retry --failed [--wait]                         Requeue failed indexing jobs\n"
+   :subcommands
+   {"status" "Usage: llm-context semantic status [--watch] [--interval-ms N] [--verbose]\n\nShow LateOn semantic indexing status, coverage, and accelerator health.\n"
+    "sync" "Usage: llm-context semantic sync [--wait] [--timeout-ms N]\n\nMark indexing work ready and optionally block until pending/dirty counts hit 0.\n"
+    "failures" "Usage: llm-context semantic failures\n\nList terminal failed LateOn semantic indexing jobs.\n"
+    "dirty" "Usage: llm-context semantic dirty\n\nList dirty files awaiting semantic reconciliation.\n"
+    "retry" "Usage: llm-context semantic retry --failed [--wait]\n\nRequeue failed LateOn semantic indexing jobs.\n"}}
+
+  "maintenance"
+  {:text
+   "Usage: llm-context maintenance <subcommand> [options]\n\nInspect local or global storage, run GC, create compact copies, or import local graphs.\n\nSubcommands:\n  status                                     Inspect local/project storage usage (default)\n  compact-copy [--output PATH]               Create a verified compact local DB copy\n  cleanup --older-than-days N [--apply]      Plan or apply local artifact cleanup\n  repos                                      List registered global repository stores\n  gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]  Garbage-collect global overlays/bases\n  import-local [PATH]                        Import local .llm-context/ DB & indexes into global store\n"
+   :subcommands
+   {"status" "Usage: llm-context maintenance status\n\nInventory project-owned graph, semantic index, staging, recovery, and log storage.\n"
+    "compact-copy" "Usage: llm-context maintenance compact-copy [--output PATH]\n\nCreate a provider-native compact graph copy without modifying the live DB.\n"
+    "cleanup" "Usage: llm-context maintenance cleanup --older-than-days N [--apply]\n\nDry-run by default; pass --apply to delete eligible old recovery/staging archives.\n"
+    "repos" "Usage: llm-context maintenance repos\n\nList repositories, base snapshots, and overlays in the global store.\n"
+    "gc" "Usage: llm-context maintenance gc [--dry-run] [--overlay-ttl-days N] [--keep-bases N]\n\nPrune stale global workspace overlays and old base snapshots.\n"
+    "import-local" "Usage: llm-context maintenance import-local [PATH]\n\nLosslessly import a workspace's local .llm-context/ graph and semantic indexes into the global store.\n"}}
+
+  "service"
+  {:text
+   "Usage: llm-context service <subcommand> [options]\n\nManage the global multi-worktree daemon or local project service.\n\nSubcommands:\n  start                          Start the daemon (default mode: global unless --local)\n  stop                           Stop the daemon\n  restart                        Restart the daemon\n  status [--all]                 Show service and sidecar status (--all shows all global repos)\n  foreground [--systemd-socket]  Run the daemon in the foreground\n  supervisor --format <type>     Generate systemd|launchd|windows service definition\n  install-systemd [--enable] [--executable PATH]  Install user systemd socket + service units\n  uninstall-systemd              Remove installed user systemd units\n"
+   :subcommands
+   {"start" "Usage: llm-context service start\n\nStart the global daemon (or local service with --local).\n"
+    "stop" "Usage: llm-context service stop\n\nStop the running global daemon (or local service with --local).\n"
+    "restart" "Usage: llm-context service restart\n\nStop and restart the running daemon.\n"
+    "status" "Usage: llm-context service status [--all]\n\nInspect daemon PID, socket, sidecar readiness, and loaded repositories.\n"
+    "foreground" "Usage: llm-context service foreground [--systemd-socket]\n\nRun the daemon in the foreground (supports systemd socket activation).\n"
+    "supervisor" "Usage: llm-context service supervisor --format systemd|launchd|windows [--executable PATH] [--output PATH]\n\nRender a host supervisor unit file.\n"
+    "install-systemd" "Usage: llm-context service install-systemd [--enable] [--executable PATH]\n\nInstall ~/.config/systemd/user/llm-context.{socket,service}.\n"
+    "uninstall-systemd" "Usage: llm-context service uninstall-systemd\n\nDisable and remove user systemd units for llm-context.\n"}}
+
+  "models"
+  {:text
+   "Usage: llm-context models install|status [options]\n\nInstall or inspect verified retrieval and routing model packages.\n\nSubcommands:\n  install [--cache PATH] [--manifest PATH] [--manifest-sha256 HASH] [--roles ROLES] [--source-root ROLE=PATH]\n  status [--registry PATH]\n"}
+
+  "export"
+  {:text "Usage: llm-context export [--format edn|json|jsonl|markdown] [--output PATH|-]\n\nExport canonical graph entities or a Markdown summary.\n"}
+
+  "summary"
+  {:text "Usage: llm-context summary [--output PATH|-]\n\nExport a human-readable Markdown summary of the repository graph.\n"}
+
+  "init"
+  {:text "Usage: llm-context init [--yes]\n\nConfirm the canonical project root and write llm-context.edn.\n"}
+
+  "integrate"
+  {:text "Usage: llm-context integrate <claude|codex|generic> [--force]\n\nInstall agent guidance templates into the repository.\n"}
+
+  "doctor"
+  {:text "Usage: llm-context doctor [--verify-checksums]\n\nCheck JVM, native parser, GPU/CUDA, and model package runtime health.\n"}
+
+  "setup"
+  {:text "Usage: llm-context setup [--install-cudnn] [--yes]\n\nCheck GPU/CUDA prerequisites and offer safe fixes.\n"}
+
+  "stats"
+  {:text "Usage: llm-context stats [--format edn|compact]\n\nAlias for 'llm-context query stats'.\n"}
+
+  "entry-points"
+  {:text "Usage: llm-context entry-points [--limit N] [--format edn|compact]\n\nAlias for 'llm-context query entry-points'.\n"}
+
+  "side-effects"
+  {:text "Usage: llm-context side-effects [--limit N] [--format edn|compact]\n\nAlias for 'llm-context query effects'.\n"}
+
+  "version"
+  {:text "Usage: llm-context version\n\nPrint the llm-context version.\n"}
+
+  "help"
+  {:text "Usage: llm-context help [<command> [subcommand]]\n\nShow top-level or command-specific help.\n"}}}

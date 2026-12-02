@@ -1,9 +1,8 @@
 (ns llm-context.health
   "Project-health reduction and durable command-boundary alert snapshot."
-  (:require [clojure.edn :as edn])
-  (:import [java.nio.file Files LinkOption OpenOption Path StandardCopyOption
-            StandardOpenOption]
-           [java.util UUID]))
+  (:require [clojure.edn :as edn]
+            [llm-context.util.fs :as fs])
+  (:import [java.nio.file Files LinkOption Path]))
 
 (defn snapshot-path [project]
   (.resolve ^Path (:state-dir project) "health.edn"))
@@ -11,9 +10,6 @@
 (declare read-snapshot)
 
 (defn persist! [project snapshot]
-  (Files/createDirectories
-   (:state-dir project)
-   (make-array java.nio.file.attribute.FileAttribute 0))
   (let [previous (read-snapshot project)
         previous-alerts (into {} (map (juxt :id identity)) (:alerts previous))
         snapshot
@@ -25,27 +21,12 @@
                                    (if (= (:severity prior) (:severity alert))
                                      (or (:since prior) (:observed-at snapshot))
                                      (:observed-at snapshot)))))
-                        alerts)))
-        target (snapshot-path project)
-        temporary (.resolve ^Path (:state-dir project)
-                            (str ".health." (UUID/randomUUID) ".tmp"))]
-    (try
-      (Files/writeString temporary (pr-str snapshot)
-                         (into-array OpenOption
-                                     [StandardOpenOption/CREATE_NEW
-                                      StandardOpenOption/WRITE]))
-      (try
-        (Files/move temporary target
-                    (into-array StandardCopyOption
-                                [StandardCopyOption/ATOMIC_MOVE
-                                 StandardCopyOption/REPLACE_EXISTING]))
-        (catch java.nio.file.AtomicMoveNotSupportedException _
-          (Files/move temporary target
-                      (into-array StandardCopyOption
-                                  [StandardCopyOption/REPLACE_EXISTING]))))
-      snapshot
-      (finally
-        (Files/deleteIfExists temporary)))))
+                        alerts)))]
+    (fs/atomic-write-string!
+     (snapshot-path project)
+     (pr-str snapshot)
+     {:prefix ".health." :suffix ".tmp" :create-dirs? true})
+    snapshot))
 
 (defn read-snapshot [project]
   (let [path (snapshot-path project)]

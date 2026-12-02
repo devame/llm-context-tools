@@ -7,12 +7,12 @@
             [llm-context.global.repo :as repo]
             [llm-context.project :as project]
             [llm-context.service.lifecycle :as local-lifecycle]
-            [llm-context.store :as store])
+            [llm-context.store :as store]
+            [llm-context.util.fs :as fs])
   (:import [java.io Closeable]
-           [java.nio.file Files LinkOption Path Paths]))
+           [java.nio.file Files Path Paths]))
 
-(def ^:private no-follow
-  (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(def ^:private no-follow fs/no-follow)
 
 (defn- direct-dirs [^Path parent]
   (if-not (Files/isDirectory parent no-follow)
@@ -38,12 +38,7 @@
               {:files 0 :bytes 0 :modified-at 0}
               (iterator-seq (.iterator stream))))))
 
-(defn- delete-tree! [^Path dir]
-  (when (Files/exists dir no-follow)
-    (with-open [stream (Files/walk dir (make-array java.nio.file.FileVisitOption 0))]
-      (doseq [^Path p (sort-by #(.getNameCount ^Path %) >
-                               (iterator-seq (.iterator stream)))]
-        (Files/deleteIfExists p)))))
+(def ^:private delete-tree! fs/delete-tree!)
 
 (defn list-repos
   "List registered global repository stores, base snapshots, overlays, and disk usage."

@@ -6,6 +6,10 @@ PACKAGE_DIR=$(dirname -- "$SCRIPT_DIR")
 JAR_PATH="$PACKAGE_DIR/dist/llm-context.jar"
 
 if [ -f "$JAR_PATH" ]; then
+  FAST_BIN="$PACKAGE_DIR/dist/llm-context-fast"
+  if [ "${LLM_CONTEXT_NO_FAST_PATH:-0}" != "1" ] && [ "${LLM_CONTEXT_MODE:-}" != "local" ] && [ -x "$FAST_BIN" ]; then
+    exec "$FAST_BIN" "$JAR_PATH" "$@"
+  fi
   if [ "${LLM_CONTEXT_NO_FAST_PATH:-0}" != "1" ] && [ "${LLM_CONTEXT_MODE:-}" != "local" ] && command -v python3 >/dev/null 2>&1; then
     exec python3 -c '
 import json, os, re, socket, sys
@@ -85,6 +89,7 @@ try:
         fallback()
     m_pv = re.search(r":protocol-version\s+(\d+)", text)
     m_sa = re.search(r":started-at\s+(\d+)", text)
+    m_jm = re.search(r":jar-mtime\s+(\d+)", text)
     m_pid = re.search(r":pid\s+(\d+)", text)
     m_tok = re.search(r":token\s+\"([^\"\\]*(?:\\.[^\"\\]*)*)\"", text)
     m_sock = re.search(r"(?::socket-path|:socket)\s+\"([^\"\\]*(?:\\.[^\"\\]*)*)\"", text)
@@ -92,7 +97,10 @@ try:
         fallback()
     if int(m_pv.group(1)) != 2:
         fallback()
-    if int(os.path.getmtime(jar_path) * 1000) > int(m_sa.group(1)):
+    jar_mtime_ms = os.stat(jar_path).st_mtime_ns // 1_000_000
+    if m_jm and jar_mtime_ms != int(m_jm.group(1)):
+        fallback()
+    if jar_mtime_ms > int(m_sa.group(1)):
         fallback()
     data_env = (os.environ.get("LLM_CONTEXT_DATA_DIR") or "").strip()
     if data_env:

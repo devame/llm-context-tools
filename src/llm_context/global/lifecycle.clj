@@ -1,54 +1,21 @@
 (ns llm-context.global.lifecycle
   "Process-level ownership, startup flock serialization, and descriptor management
   for the global llm-context daemon."
-  (:require [clojure.edn :as edn]
+  (:require [llm-context.daemon.common :as daemon-common]
             [llm-context.global.paths :as paths])
-  (:import [java.io Closeable]
-           [java.lang ProcessHandle]
-           [java.nio.channels FileChannel FileLock OverlappingFileLockException]
-           [java.nio.file AtomicMoveNotSupportedException Files LinkOption Path
-            StandardCopyOption StandardOpenOption]))
+  (:import [java.nio.channels FileChannel FileLock OverlappingFileLockException]
+           [java.nio.file Files Path StandardOpenOption]))
 
 (defn pid-alive? [pid]
-  (when (integer? pid)
-    (try
-      (let [handle (ProcessHandle/of (long pid))]
-        (and (.isPresent handle) (.isAlive ^ProcessHandle (.get handle))))
-      (catch Throwable _ false))))
+  (daemon-common/pid-alive? pid))
 
 (defn current-pid []
-  (.pid (ProcessHandle/current)))
-
-(defrecord DaemonLease [^FileChannel channel ^FileLock lock]
-  Closeable
-  (close [_]
-    (try
-      (when (and lock (.isValid lock))
-        (.release lock))
-      (finally
-        (when (and channel (.isOpen channel))
-          (.close channel))))))
+  (daemon-common/current-pid))
 
 (defn try-acquire-daemon-lock! [^Path runtime-dir]
-  (paths/ensure-dir-0700! runtime-dir)
-  (let [lock-file (paths/daemon-lock-path runtime-dir)
-        channel (FileChannel/open
-                 lock-file
-                 (into-array java.nio.file.OpenOption
-                             [StandardOpenOption/CREATE StandardOpenOption/WRITE]))
-        lock (try
-               (.tryLock channel)
-               (catch OverlappingFileLockException _ nil)
-               (catch Throwable error
-                 (.close channel)
-                 (throw error)))]
-    (if lock
-      (do
-        (paths/secure-perms! lock-file "rw-------")
-        (->DaemonLease channel lock))
-      (do
-        (.close channel)
-        nil))))
+  (daemon-common/try-acquire-lock!
+   (paths/daemon-lock-path runtime-dir)
+   {:perms "rw-------" :dir-0700? true}))
 
 (defn acquire-daemon-lock! [^Path runtime-dir]
   (or (try-acquire-daemon-lock! runtime-dir)
@@ -100,63 +67,22 @@
                 (.release lock)))))))))
 
 (defn descriptor-snapshot [^Path runtime-dir]
-  (let [path (paths/descriptor-path runtime-dir)]
-    (if-not (Files/exists path (make-array LinkOption 0))
-      {:path path :exists? false}
-      (try
-        (let [content (Files/readString path)]
-          (try
-            (let [value (edn/read-string content)]
-              {:path path :exists? true :content content :value value
-               :valid? (map? value)})
-            (catch Throwable error
-              {:path path :exists? true :content content :valid? false
-               :error error})))
-        (catch java.nio.file.NoSuchFileException _
-          {:path path :exists? false})
-        (catch Throwable error
-          {:path path :exists? true :valid? false :error error})))))
-
-(defn- move-replacing! [^Path source ^Path target]
-  (try
-    (Files/move source target
-                (into-array java.nio.file.CopyOption
-                            [StandardCopyOption/ATOMIC_MOVE
-                             StandardCopyOption/REPLACE_EXISTING]))
-    (catch AtomicMoveNotSupportedException _
-      (Files/move source target
-                  (into-array java.nio.file.CopyOption
-                              [StandardCopyOption/REPLACE_EXISTING])))))
+  (daemon-common/descriptor-snapshot (paths/descriptor-path runtime-dir)))
 
 (defn write-descriptor! [^Path runtime-dir descriptor]
   (paths/ensure-dir-0700! runtime-dir)
-  (let [target (paths/descriptor-path runtime-dir)
-        temporary (Files/createTempFile
-                   runtime-dir ".service-" ".edn.tmp"
-                   (make-array java.nio.file.attribute.FileAttribute 0))]
-    (try
-      (Files/writeString
-       temporary (pr-str descriptor)
-       (into-array java.nio.file.OpenOption
-                   [StandardOpenOption/TRUNCATE_EXISTING
-                    StandardOpenOption/WRITE]))
-      (paths/secure-perms! temporary "rw-------")
-      (move-replacing! temporary target)
-      (paths/secure-perms! target "rw-------")
-      target
-      (finally
-        (Files/deleteIfExists temporary)))))
+  (daemon-common/write-descriptor! (paths/descriptor-path runtime-dir) descriptor))
 
 (defn delete-owned! [^Path runtime-dir instance-id]
-  (let [{:keys [exists? value]} (descriptor-snapshot runtime-dir)]
-    (when (and exists? (= instance-id (:instance-id value)))
-      (Files/deleteIfExists (paths/descriptor-path runtime-dir))
-      (when (and (= :unix (:transport value))
-                 (not (:systemd-socket? value)))
-        (let [sock (paths/socket-path runtime-dir)]
-          (when (= (str sock) (or (:socket value) (:socket-path value)))
-            (Files/deleteIfExists sock))))
-      true)))
+  (daemon-common/delete-owned!
+   (paths/descriptor-path runtime-dir)
+   instance-id
+   (fn [value]
+     (when (and (= :unix (:transport value))
+                (not (:systemd-socket? value)))
+       (let [sock (paths/socket-path runtime-dir)]
+         (when (= (str sock) (or (:socket value) (:socket-path value)))
+           sock))))))
 
 (defn cleanup-stale-if-dead!
   "Remove stale service.edn and service.sock only when no daemon holds service.lock

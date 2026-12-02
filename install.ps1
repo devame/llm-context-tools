@@ -133,6 +133,36 @@ try {
         }
 
         if (-not $env:LLM_CONTEXT_MODEL_MANIFEST) {
+        function Ensure-PinnedModel {
+            param(
+                [string]$Label,
+                [string]$CacheDir,
+                [string]$TempRoot,
+                [string]$Subdir,
+                [string]$UrlBase,
+                [string]$DownloadMessage,
+                [string]$ErrorPrefix,
+                $Hashes
+            )
+            foreach ($ModelFile in $Hashes.Keys) {
+                if (-not (Test-FileHash (Join-Path $CacheDir $ModelFile) $Hashes[$ModelFile])) {
+                    $DownloadDir = Join-Path $TempRoot $Subdir
+                    New-Item -ItemType Directory -Path $DownloadDir | Out-Null
+                    Write-Host $DownloadMessage
+                    foreach ($FileName in $Hashes.Keys) {
+                        $Destination = Join-Path $DownloadDir $FileName
+                        Receive-File "$UrlBase/$FileName`?download=true" $Destination
+                        if (-not (Test-FileHash $Destination $Hashes[$FileName])) {
+                            throw "$ErrorPrefix for $FileName"
+                        }
+                    }
+                    return $false
+                }
+            }
+            Write-Host "Using verified $Label at $CacheDir"
+            return $true
+        }
+
         $ModelHashes = [ordered]@{
             "model.onnx" = "75f8f308994224ac88d580d5a37b68e94bd78be4887b7beb8578ed8b30bad242"
             "model_int8.onnx" = "a62a88b4e3ebb76e8bc5f0263d17b773c667d27bc73c5120e3131048dd1554ef"
@@ -141,32 +171,20 @@ try {
             "config.json" = "424fa6fedd42b6a78257145a6068c17cc7e67ac5d7cc3c011ed9d8141c9159d4"
             "onnx_config.json" = "eedf90bb3b71b7500a973e140b72a736c4c5ca4b6746c1f69fcc64b29924a8d5"
         }
-        $ModelReady = $true
-        foreach ($ModelFile in $ModelHashes.Keys) {
-            if (-not (Test-FileHash (Join-Path $ModelDir $ModelFile) $ModelHashes[$ModelFile])) {
-                $ModelReady = $false
-                break
-            }
-        }
-        if ($ModelReady) {
-            Write-Host "Using verified LateOn-Code model snapshot at $ModelDir"
+        $ModelUrlBase = if ($env:LLM_CONTEXT_MODEL_URL) {
+            $env:LLM_CONTEXT_MODEL_URL.TrimEnd("/")
         } else {
-            $ModelDownload = Join-Path $TempDir "model"
-            New-Item -ItemType Directory -Path $ModelDownload | Out-Null
-            $ModelUrlBase = if ($env:LLM_CONTEXT_MODEL_URL) {
-                $env:LLM_CONTEXT_MODEL_URL.TrimEnd("/")
-            } else {
-                "https://huggingface.co/$ModelId/resolve/$ModelRevision"
-            }
-            Write-Host "Downloading pinned LateOn-Code FP32 and INT8 models (about 747 MB)..."
-            foreach ($ModelFile in $ModelHashes.Keys) {
-                $Destination = Join-Path $ModelDownload $ModelFile
-                Receive-File "$ModelUrlBase/$ModelFile`?download=true" $Destination
-                if (-not (Test-FileHash $Destination $ModelHashes[$ModelFile])) {
-                    throw "LateOn-Code model checksum verification failed for $ModelFile"
-                }
-            }
+            "https://huggingface.co/$ModelId/resolve/$ModelRevision"
         }
+        $ModelReady = Ensure-PinnedModel `
+            -Label "LateOn-Code model snapshot" `
+            -CacheDir $ModelDir `
+            -TempRoot $TempDir `
+            -Subdir "model" `
+            -UrlBase $ModelUrlBase `
+            -DownloadMessage "Downloading pinned LateOn-Code FP32 and INT8 models (about 747 MB)..." `
+            -ErrorPrefix "LateOn-Code model checksum verification failed" `
+            -Hashes $ModelHashes
 
         $RouterModelHashes = [ordered]@{
             "model.onnx" = "886e3a1638af8222613a8b3baf73520d5ab8c8275fc5ea16e3166982d01df24e"
@@ -176,32 +194,20 @@ try {
             "config.json" = "a60a035a715a686dca530cf41da553a571e26ea45288d04d750b9da1a27c268d"
             "onnx_config.json" = "e10f017e4a8355f6b15f5be5f67295c90d5b25e487568bf0b0d9ee3259dc0eb7"
         }
-        $RouterModelReady = $true
-        foreach ($ModelFile in $RouterModelHashes.Keys) {
-            if (-not (Test-FileHash (Join-Path $RouterModelDir $ModelFile) $RouterModelHashes[$ModelFile])) {
-                $RouterModelReady = $false
-                break
-            }
-        }
-        if ($RouterModelReady) {
-            Write-Host "Using verified Mixedbread query router at $RouterModelDir"
+        $RouterModelUrlBase = if ($env:LLM_CONTEXT_QUERY_ROUTER_MODEL_URL) {
+            $env:LLM_CONTEXT_QUERY_ROUTER_MODEL_URL.TrimEnd("/")
         } else {
-            $RouterModelDownload = Join-Path $TempDir "router-model"
-            New-Item -ItemType Directory -Path $RouterModelDownload | Out-Null
-            $RouterModelUrlBase = if ($env:LLM_CONTEXT_QUERY_ROUTER_MODEL_URL) {
-                $env:LLM_CONTEXT_QUERY_ROUTER_MODEL_URL.TrimEnd("/")
-            } else {
-                "https://huggingface.co/$RouterModelId/resolve/$RouterModelRevision"
-            }
-            Write-Host "Downloading pinned Mixedbread FP32 and INT8 query router (about 165 MB)..."
-            foreach ($ModelFile in $RouterModelHashes.Keys) {
-                $Destination = Join-Path $RouterModelDownload $ModelFile
-                Receive-File "$RouterModelUrlBase/$ModelFile`?download=true" $Destination
-                if (-not (Test-FileHash $Destination $RouterModelHashes[$ModelFile])) {
-                    throw "Mixedbread query-router model checksum verification failed for $ModelFile"
-                }
-            }
+            "https://huggingface.co/$RouterModelId/resolve/$RouterModelRevision"
         }
+        $RouterModelReady = Ensure-PinnedModel `
+            -Label "Mixedbread query router" `
+            -CacheDir $RouterModelDir `
+            -TempRoot $TempDir `
+            -Subdir "router-model" `
+            -UrlBase $RouterModelUrlBase `
+            -DownloadMessage "Downloading pinned Mixedbread FP32 and INT8 query router (about 165 MB)..." `
+            -ErrorPrefix "Mixedbread query-router model checksum verification failed" `
+            -Hashes $RouterModelHashes
         } else {
             $ModelReady = $true
             $RouterModelReady = $true

@@ -25,29 +25,26 @@
   (classify [router query] "Return an advisory query-shape result.")
   (close-router! [router]))
 
-(defn- route-id [shape]
-  (str "query-shape/" (name shape)))
-
-(defrecord NextPlaidRouter [client process settings]
-  QueryShapeRouter
-  (classify [_ query]
-    (let [started (System/nanoTime)
-          results (index/search-text client query
-                                     {:top-k 3
-                                      :timeout-ms (:query-timeout-ms settings)})
-          scores (into {}
-                       (keep (fn [{:keys [score metadata]}]
-                               (when-let [id (:llm_symbol_id metadata)]
-                                 (let [shape (keyword (last (str/split id #"/")))]
-                                   (when (contains? #{:lookup :set :flow} shape)
-                                     [shape (double score)])))))
-                       results)
-          ranked (sort-by (comp - val) scores)
-          suggestion (some-> ranked first key)
-          margin (when (>= (count ranked) 2)
-                   (- (double (val (first ranked)))
-                      (double (val (second ranked)))))]
-      (if suggestion
+(defn- classify-in-memory [client settings prototypes query]
+  (let [started (System/nanoTime)
+        query-embedding
+        (first (next-plaid/encode-texts
+                client [query]
+                {:input-type :query
+                 :timeout-ms (:query-timeout-ms settings)}))]
+    (if-not query-embedding
+      {:provider :mixedbread-32m :status :invalid-response
+       :detail "NextPlaid returned no query embedding"}
+      (let [scores (into {}
+                         (map (fn [[shape proto]]
+                                [shape (candidate-reranker/max-sim
+                                        query-embedding proto)]))
+                         prototypes)
+            ranked (sort-by (comp - val) scores)
+            suggestion (some-> ranked first key)
+            margin (when (>= (count ranked) 2)
+                     (- (double (val (first ranked)))
+                        (double (val (second ranked)))))]
         {:provider :mixedbread-32m
          :model (:model settings)
          :model-revision (:model-revision settings)
@@ -55,15 +52,52 @@
          :suggested-shape suggestion
          :scores scores
          :margin margin
-         :latency-ms (long (/ (- (System/nanoTime) started) 1000000))}
-        {:provider :mixedbread-32m :status :invalid-response
-         :detail "NextPlaid returned no recognized route documents"})))
+         :query-embedding query-embedding
+         :latency-ms (long (/ (- (System/nanoTime) started) 1000000))}))))
+
+(defrecord NextPlaidRouter [client process settings]
+  QueryShapeRouter
+  (classify [this query]
+    (if-let [prototypes (:prototype-embeddings this)]
+      (classify-in-memory client settings prototypes query)
+      (let [started (System/nanoTime)
+            results (index/search-text client query
+                                       {:top-k 3
+                                        :timeout-ms (:query-timeout-ms settings)})
+            scores (into {}
+                         (keep (fn [{:keys [score metadata]}]
+                                 (when-let [id (:llm_symbol_id metadata)]
+                                   (let [shape (keyword (last (str/split id #"/")))]
+                                     (when (contains? #{:lookup :set :flow} shape)
+                                       [shape (double score)])))))
+                         results)
+            ranked (sort-by (comp - val) scores)
+            suggestion (some-> ranked first key)
+            margin (when (>= (count ranked) 2)
+                     (- (double (val (first ranked)))
+                        (double (val (second ranked)))))]
+        (if suggestion
+          {:provider :mixedbread-32m
+           :model (:model settings)
+           :model-revision (:model-revision settings)
+           :status :available
+           :suggested-shape suggestion
+           :scores scores
+           :margin margin
+           :latency-ms (long (/ (- (System/nanoTime) started) 1000000))}
+          {:provider :mixedbread-32m :status :invalid-response
+           :detail "NextPlaid returned no recognized route documents"}))))
   (close-router! [_]
     (index/close-index! client)
-    (.destroy ^Process process)
-    (when-not (.waitFor ^Process process 5 TimeUnit/SECONDS)
-      (.destroyForcibly ^Process process))
+    (when process
+      (.destroy ^Process process)
+      (when-not (.waitFor ^Process process 5 TimeUnit/SECONDS)
+        (.destroyForcibly ^Process process)))
     nil))
+
+(defn available? [router]
+  (boolean (and (instance? NextPlaidRouter router)
+                (some? (:prototype-embeddings router)))))
 
 (defn unavailable
   ([reason] (unavailable reason nil))
@@ -115,57 +149,18 @@
                            (ex-info "Query router is not ready"
                                     {:health (:health attempt)}))))))))))
 
-(defn- visible-route-ids [client ids]
-  (try
-    (set (map :symbol-id (index/indexed-documents client ids)))
-    (catch clojure.lang.ExceptionInfo error
-      ;; A newly declared NextPlaid index has no metadata columns until its
-      ;; first asynchronous update commits.
-      (if (and (= :next-plaid/api-error (:type (ex-data error)))
-               (str/includes? (.getMessage error) "Unknown column"))
-        #{}
-        (throw error)))))
-
-(defn- ensure-route-documents! [client settings]
-  (index/ensure-index! client)
-  (let [ids (mapv (comp route-id :shape) route-documents)
-        existing (visible-route-ids client ids)
-        missing (remove #(contains? existing (route-id (:shape %)))
-                        route-documents)]
-    (when (seq missing)
-      (index/add-documents!
-       client
-       (mapv (fn [{:keys [shape text]}]
-               (let [id (route-id shape)]
-                 {:id id :symbol-id id :file-id "query-shape/routes"
-                  :document-hash (str "query-shape-v1/" (name shape))
-                  :model-revision (:model-revision settings)
-                  :document-version 1 :chunk-index 0 :chunk-count 1
-                  :text text}))
-             missing)))
-    ;; Encoding updates are asynchronous. Do not publish a ready router until
-    ;; all three immutable route documents are query-visible.
-    (let [deadline (+ (System/currentTimeMillis) (:update-timeout-ms settings))]
-      (loop []
-        (let [visible (visible-route-ids client ids)]
-          (cond
-            (= (set ids) visible) true
-            (>= (System/currentTimeMillis) deadline)
-            (throw (ex-info "Timed out waiting for query-router documents"
-                            {:type :query-router/document-timeout
-                             :expected ids :visible visible}))
-            :else (do (Thread/sleep 50) (recur))))))))
-
-(defn- warm-router! [client settings]
-  ;; Health and metadata visibility do not force NextPlaid to load every
-  ;; search page. Pay that one-time cost before publishing :ready.
-  (let [results (index/search-text
-                 client "Find one principal code location."
-                 {:top-k 3 :timeout-ms (:startup-timeout-ms settings)})]
-    (when-not (= 3 (count results))
-      (throw (ex-info "Query-router warm-up returned incomplete results"
+(defn- encode-route-prototypes [client settings]
+  (let [texts (mapv :text route-documents)
+        embeddings (next-plaid/encode-texts
+                    client texts
+                    {:input-type :document
+                     :timeout-ms (:startup-timeout-ms settings)})]
+    (when-not (= (count texts) (count embeddings))
+      (throw (ex-info "Query-router prototype encoding returned incomplete results"
                       {:type :query-router/warmup-failed
-                       :result-count (count results)})))))
+                       :expected (count texts)
+                       :returned (count embeddings)})))
+    (zipmap (map :shape route-documents) embeddings)))
 
 (defn- start-once!
   "Start one small ONNX runtime shared by query-shape routing and learned
@@ -248,29 +243,30 @@
                            :requested-accelerator
                            (:requested-accelerator selection)
                            :retriable? false})))]
-                (when router-enabled?
-                  (ensure-route-documents! client settings)
-                  (warm-router! client settings))
-                (when (and reranker-enabled? (not router-enabled?))
-                  (next-plaid/encode-texts
-                   client ["Find the relevant code definition."]
-                   {:input-type :query
-                    :timeout-ms (:startup-timeout-ms settings)}))
-                (let [owner (->NextPlaidRouter client process settings)]
-                  {:status :ready :health health
-                   :client (if router-enabled? owner (unavailable :disabled))
-                   :reranker
-                   (if reranker-enabled?
-                     (candidate-reranker/create
-                      client settings reranker-settings)
-                     (candidate-reranker/unavailable :disabled))
-                   :owner owner
-                   :process process
-                   :pid (.pid process)
-                   :endpoint endpoint :log-path log-path
-                   :inference selection
-                   :model (:model settings)
-                   :model-revision (:model-revision settings)}))
+                (let [prototype-embeddings (when router-enabled?
+                                             (encode-route-prototypes client settings))]
+                  (when (or router-enabled? reranker-enabled?)
+                    (next-plaid/encode-texts
+                     client ["Find the relevant code definition."]
+                     {:input-type :query
+                      :timeout-ms (:startup-timeout-ms settings)}))
+                  (let [owner (cond-> (->NextPlaidRouter client process settings)
+                                prototype-embeddings
+                                (assoc :prototype-embeddings prototype-embeddings))]
+                    {:status :ready :health health
+                     :client (if router-enabled? owner (unavailable :disabled))
+                     :reranker
+                     (if reranker-enabled?
+                       (candidate-reranker/create
+                        client settings reranker-settings)
+                       (candidate-reranker/unavailable :disabled))
+                     :owner owner
+                     :process process
+                     :pid (.pid process)
+                     :endpoint endpoint :log-path log-path
+                     :inference selection
+                     :model (:model settings)
+                     :model-revision (:model-revision settings)})))
               (catch Throwable error
                 (.destroy process)
                 (when-not (.waitFor process 5 TimeUnit/SECONDS)

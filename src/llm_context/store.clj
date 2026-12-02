@@ -112,16 +112,6 @@
           (subvec v (- (count v) max-canonical-tx-history))
           v)))))
 
-(defn bump-canonical-version!
-  "Record the latest canonical transaction for `target`. Operational
-  `:semantic.*` queue writes do not call this, preserving read caches."
-  [target]
-  (when-let [db (current-db target)]
-    (when-let [store-obj (db-store-obj db)]
-      (when-let [tracker (.get canonical-versions store-obj)]
-        (let [tx (long (or (:max-tx db) 0))]
-          (swap! tracker update :txs push-canonical-tx tx))))))
-
 (defn with-canonical-write!
   "Bracket a canonical write on `target` so concurrent readers never share a
   canonical cache key while a canonical mutation is in flight, and record the

@@ -624,97 +624,72 @@ if [ "$INSTALL_SEMANTIC" -eq 1 ]; then
     fail "NextPlaid runtime archive did not contain ONNX Runtime"
 
   if [ -z "${LLM_CONTEXT_MODEL_MANIFEST:-}" ]; then
-  if verify_hash "$MODEL_DIR/model.onnx" \
-       "75f8f308994224ac88d580d5a37b68e94bd78be4887b7beb8578ed8b30bad242" &&
-     verify_hash "$MODEL_DIR/model_int8.onnx" \
-       "a62a88b4e3ebb76e8bc5f0263d17b773c667d27bc73c5120e3131048dd1554ef" &&
-     verify_hash "$MODEL_DIR/tokenizer.json" \
-       "a388b94942e98e5c661c6c23f919842285738bfd123a0d148dea0c56287505d0" &&
-     verify_hash "$MODEL_DIR/config_sentence_transformers.json" \
-       "34942289dec20e285b07132aa1d09980ed776a0bc34e531dd7b49c4701876871" &&
-     verify_hash "$MODEL_DIR/config.json" \
-       "424fa6fedd42b6a78257145a6068c17cc7e67ac5d7cc3c011ed9d8141c9159d4" &&
-     verify_hash "$MODEL_DIR/onnx_config.json" \
-       "eedf90bb3b71b7500a973e140b72a736c4c5ca4b6746c1f69fcc64b29924a8d5"; then
-    MODEL_READY=1
-    printf 'Using verified LateOn-Code model snapshot at %s\n' "$MODEL_DIR"
-  else
-    MODEL_READY=0
-    MODEL_URL_BASE=${LLM_CONTEXT_MODEL_URL:-"https://huggingface.co/${MODEL_ID}/resolve/${MODEL_REVISION}"}
-    mkdir -p "$TEMP_DIR/model"
-    printf 'Downloading pinned LateOn-Code FP32 and INT8 models (about 747 MB)...\n'
-    download "$MODEL_URL_BASE/model.onnx?download=true" \
-      "$TEMP_DIR/model/model.onnx"
-    download "$MODEL_URL_BASE/model_int8.onnx?download=true" \
-      "$TEMP_DIR/model/model_int8.onnx"
-    download "$MODEL_URL_BASE/tokenizer.json?download=true" \
-      "$TEMP_DIR/model/tokenizer.json"
-    download "$MODEL_URL_BASE/config_sentence_transformers.json?download=true" \
-      "$TEMP_DIR/model/config_sentence_transformers.json"
-    download "$MODEL_URL_BASE/config.json?download=true" \
-      "$TEMP_DIR/model/config.json"
-    download "$MODEL_URL_BASE/onnx_config.json?download=true" \
-      "$TEMP_DIR/model/onnx_config.json"
-    verify_hash "$TEMP_DIR/model/model.onnx" \
-      "75f8f308994224ac88d580d5a37b68e94bd78be4887b7beb8578ed8b30bad242" &&
-    verify_hash "$TEMP_DIR/model/model_int8.onnx" \
-      "a62a88b4e3ebb76e8bc5f0263d17b773c667d27bc73c5120e3131048dd1554ef" &&
-    verify_hash "$TEMP_DIR/model/tokenizer.json" \
-      "a388b94942e98e5c661c6c23f919842285738bfd123a0d148dea0c56287505d0" &&
-    verify_hash "$TEMP_DIR/model/config_sentence_transformers.json" \
-      "34942289dec20e285b07132aa1d09980ed776a0bc34e531dd7b49c4701876871" &&
-    verify_hash "$TEMP_DIR/model/config.json" \
-      "424fa6fedd42b6a78257145a6068c17cc7e67ac5d7cc3c011ed9d8141c9159d4" &&
-    verify_hash "$TEMP_DIR/model/onnx_config.json" \
-      "eedf90bb3b71b7500a973e140b72a736c4c5ca4b6746c1f69fcc64b29924a8d5" ||
-      fail "LateOn-Code model checksum verification failed"
-  fi
+  ensure_pinned_model() {
+    epm_label=$1
+    epm_dir=$2
+    epm_tmp=$3
+    epm_url_base=$4
+    epm_dl_msg=$5
+    epm_fail_msg=$6
+    epm_spec=$7
 
-  if verify_hash "$ROUTER_MODEL_DIR/model.onnx" \
-       "886e3a1638af8222613a8b3baf73520d5ab8c8275fc5ea16e3166982d01df24e" &&
-     verify_hash "$ROUTER_MODEL_DIR/model_int8.onnx" \
-       "264ba680e960af9fffb4f78c3af1e4ff92520678b8e136c79434d88fb2549e1b" &&
-     verify_hash "$ROUTER_MODEL_DIR/tokenizer.json" \
-       "594291000b476c98ed600cbb1914ff128c79642a9433aac86213c7a5562d7c1a" &&
-     verify_hash "$ROUTER_MODEL_DIR/config_sentence_transformers.json" \
-       "0c4eb4090ff55ddee69380ad5ea88a3a89500651996a56953af72bafdb7965b6" &&
-     verify_hash "$ROUTER_MODEL_DIR/config.json" \
-       "a60a035a715a686dca530cf41da553a571e26ea45288d04d750b9da1a27c268d" &&
-     verify_hash "$ROUTER_MODEL_DIR/onnx_config.json" \
-       "e10f017e4a8355f6b15f5be5f67295c90d5b25e487568bf0b0d9ee3259dc0eb7"; then
-    ROUTER_MODEL_READY=1
-    printf 'Using verified Mixedbread query router at %s\n' "$ROUTER_MODEL_DIR"
-  else
-    ROUTER_MODEL_READY=0
-    ROUTER_MODEL_URL_BASE=${LLM_CONTEXT_QUERY_ROUTER_MODEL_URL:-"https://huggingface.co/${ROUTER_MODEL_ID}/resolve/${ROUTER_MODEL_REVISION}"}
-    mkdir -p "$TEMP_DIR/router-model"
-    printf 'Downloading pinned Mixedbread FP32 and INT8 query router (about 165 MB)...\n'
-    download "$ROUTER_MODEL_URL_BASE/model.onnx?download=true" \
-      "$TEMP_DIR/router-model/model.onnx"
-    download "$ROUTER_MODEL_URL_BASE/model_int8.onnx?download=true" \
-      "$TEMP_DIR/router-model/model_int8.onnx"
-    download "$ROUTER_MODEL_URL_BASE/tokenizer.json?download=true" \
-      "$TEMP_DIR/router-model/tokenizer.json"
-    download "$ROUTER_MODEL_URL_BASE/config_sentence_transformers.json?download=true" \
-      "$TEMP_DIR/router-model/config_sentence_transformers.json"
-    download "$ROUTER_MODEL_URL_BASE/config.json?download=true" \
-      "$TEMP_DIR/router-model/config.json"
-    download "$ROUTER_MODEL_URL_BASE/onnx_config.json?download=true" \
-      "$TEMP_DIR/router-model/onnx_config.json"
-    verify_hash "$TEMP_DIR/router-model/model.onnx" \
-      "886e3a1638af8222613a8b3baf73520d5ab8c8275fc5ea16e3166982d01df24e" &&
-    verify_hash "$TEMP_DIR/router-model/model_int8.onnx" \
-      "264ba680e960af9fffb4f78c3af1e4ff92520678b8e136c79434d88fb2549e1b" &&
-    verify_hash "$TEMP_DIR/router-model/tokenizer.json" \
-      "594291000b476c98ed600cbb1914ff128c79642a9433aac86213c7a5562d7c1a" &&
-    verify_hash "$TEMP_DIR/router-model/config_sentence_transformers.json" \
-      "0c4eb4090ff55ddee69380ad5ea88a3a89500651996a56953af72bafdb7965b6" &&
-    verify_hash "$TEMP_DIR/router-model/config.json" \
-      "a60a035a715a686dca530cf41da553a571e26ea45288d04d750b9da1a27c268d" &&
-    verify_hash "$TEMP_DIR/router-model/onnx_config.json" \
-      "e10f017e4a8355f6b15f5be5f67295c90d5b25e487568bf0b0d9ee3259dc0eb7" ||
-      fail "Mixedbread query-router model checksum verification failed"
-  fi
+    EPM_READY=1
+    while IFS=' ' read -r epm_file epm_hash; do
+      [ -n "$epm_file" ] || continue
+      if ! verify_hash "$epm_dir/$epm_file" "$epm_hash"; then
+        EPM_READY=0
+        break
+      fi
+    done <<EOF
+$epm_spec
+EOF
+
+    if [ "$EPM_READY" -eq 1 ]; then
+      printf 'Using verified %s at %s\n' "$epm_label" "$epm_dir"
+    else
+      mkdir -p "$epm_tmp"
+      printf '%s\n' "$epm_dl_msg"
+      while IFS=' ' read -r epm_file epm_hash; do
+        [ -n "$epm_file" ] || continue
+        download "$epm_url_base/$epm_file?download=true" "$epm_tmp/$epm_file"
+        verify_hash "$epm_tmp/$epm_file" "$epm_hash" || fail "$epm_fail_msg"
+      done <<EOF
+$epm_spec
+EOF
+    fi
+  }
+
+  MODEL_URL_BASE=${LLM_CONTEXT_MODEL_URL:-"https://huggingface.co/${MODEL_ID}/resolve/${MODEL_REVISION}"}
+  ensure_pinned_model \
+    "LateOn-Code model snapshot" \
+    "$MODEL_DIR" \
+    "$TEMP_DIR/model" \
+    "$MODEL_URL_BASE" \
+    "Downloading pinned LateOn-Code FP32 and INT8 models (about 747 MB)..." \
+    "LateOn-Code model checksum verification failed" \
+    "model.onnx 75f8f308994224ac88d580d5a37b68e94bd78be4887b7beb8578ed8b30bad242
+model_int8.onnx a62a88b4e3ebb76e8bc5f0263d17b773c667d27bc73c5120e3131048dd1554ef
+tokenizer.json a388b94942e98e5c661c6c23f919842285738bfd123a0d148dea0c56287505d0
+config_sentence_transformers.json 34942289dec20e285b07132aa1d09980ed776a0bc34e531dd7b49c4701876871
+config.json 424fa6fedd42b6a78257145a6068c17cc7e67ac5d7cc3c011ed9d8141c9159d4
+onnx_config.json eedf90bb3b71b7500a973e140b72a736c4c5ca4b6746c1f69fcc64b29924a8d5"
+  MODEL_READY=$EPM_READY
+
+  ROUTER_MODEL_URL_BASE=${LLM_CONTEXT_QUERY_ROUTER_MODEL_URL:-"https://huggingface.co/${ROUTER_MODEL_ID}/resolve/${ROUTER_MODEL_REVISION}"}
+  ensure_pinned_model \
+    "Mixedbread query router" \
+    "$ROUTER_MODEL_DIR" \
+    "$TEMP_DIR/router-model" \
+    "$ROUTER_MODEL_URL_BASE" \
+    "Downloading pinned Mixedbread FP32 and INT8 query router (about 165 MB)..." \
+    "Mixedbread query-router model checksum verification failed" \
+    "model.onnx 886e3a1638af8222613a8b3baf73520d5ab8c8275fc5ea16e3166982d01df24e
+model_int8.onnx 264ba680e960af9fffb4f78c3af1e4ff92520678b8e136c79434d88fb2549e1b
+tokenizer.json 594291000b476c98ed600cbb1914ff128c79642a9433aac86213c7a5562d7c1a
+config_sentence_transformers.json 0c4eb4090ff55ddee69380ad5ea88a3a89500651996a56953af72bafdb7965b6
+config.json a60a035a715a686dca530cf41da553a571e26ea45288d04d750b9da1a27c268d
+onnx_config.json e10f017e4a8355f6b15f5be5f67295c90d5b25e487568bf0b0d9ee3259dc0eb7"
+  ROUTER_MODEL_READY=$EPM_READY
   else
     MODEL_READY=1
     ROUTER_MODEL_READY=1
@@ -815,6 +790,7 @@ try:
         fallback()
     m_pv = re.search(r":protocol-version\s+(\d+)", text)
     m_sa = re.search(r":started-at\s+(\d+)", text)
+    m_jm = re.search(r":jar-mtime\s+(\d+)", text)
     m_pid = re.search(r":pid\s+(\d+)", text)
     m_tok = re.search(r":token\s+\"([^\"\\]*(?:\\.[^\"\\]*)*)\"", text)
     m_sock = re.search(r"(?::socket-path|:socket)\s+\"([^\"\\]*(?:\\.[^\"\\]*)*)\"", text)
@@ -822,7 +798,10 @@ try:
         fallback()
     if int(m_pv.group(1)) != 2:
         fallback()
-    if int(os.path.getmtime(jar_path) * 1000) > int(m_sa.group(1)):
+    jar_mtime_ms = os.stat(jar_path).st_mtime_ns // 1_000_000
+    if m_jm and jar_mtime_ms != int(m_jm.group(1)):
+        fallback()
+    if jar_mtime_ms > int(m_sa.group(1)):
         fallback()
     data_env = (os.environ.get("LLM_CONTEXT_DATA_DIR") or "").strip()
     if data_env:

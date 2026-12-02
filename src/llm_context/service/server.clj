@@ -4,6 +4,7 @@
             [llm-context.analysis.incremental :as incremental]
             [llm-context.config :as config]
             [llm-context.context :as context]
+            [llm-context.daemon.common :as daemon-common]
             [llm-context.export :as export]
             [llm-context.health :as health]
             [llm-context.intent.reranker :as candidate-reranker]
@@ -26,8 +27,7 @@
            [java.net SocketException]
            [java.nio.file Files]
            [java.util UUID WeakHashMap]
-           [java.util.concurrent ArrayBlockingQueue RejectedExecutionException
-            ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit]))
+           [java.util.concurrent RejectedExecutionException TimeUnit]))
 
 (defn- query-search-options [args]
   (query/parse-search-args args))
@@ -332,24 +332,28 @@
                  (:client runtime) settings term
                  {:mode mode :semantic-timeout-ms semantic-timeout-ms
                   :candidate-count (:candidate-count plan)})))
+            router (:query-router runtime)
             advisory-future
             (when (or intent-rerank?
                       (and (= :hybrid mode) (pipeline/prose-search-query? term)))
-              (future (advisory-attempt (:query-router runtime) term)))
+              (future (advisory-attempt router term)))
             reranker (:candidate-reranker runtime)
+            need-rerank-q?
+            (and (= :hybrid mode)
+                 (candidate-reranker/available? reranker)
+                 (get-in settings [:context :candidate-reranker :enabled])
+                 (or intent-rerank?
+                     (and (get-in settings [:context :candidate-reranker :search-enabled] true)
+                          (pipeline/prose-search-query? term))))
+            rerank-timeout-ms
+            (if intent-rerank?
+              (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
+              (get-in settings [:context :candidate-reranker :search-timeout-ms] 250))
             rerank-q-future
-            (when (and (= :hybrid mode)
-                       (candidate-reranker/available? reranker)
-                       (get-in settings [:context :candidate-reranker :enabled])
-                       (or intent-rerank?
-                           (and (get-in settings [:context :candidate-reranker :search-enabled] true)
-                                (pipeline/prose-search-query? term))))
+            (when (and need-rerank-q?
+                       (not (and advisory-future (intent-router/available? router))))
               (future
-                (candidate-reranker/encode-query
-                 reranker term
-                 (if intent-rerank?
-                   (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
-                   (get-in settings [:context :candidate-reranker :search-timeout-ms] 250)))))
+                (candidate-reranker/encode-query reranker term rerank-timeout-ms)))
             lexical-future
             (when (and (not= :lateon-only mode)
                        (satisfies? store/GraphStore graph))
@@ -362,7 +366,12 @@
                                % term (:candidate-count plan) intent-rerank?))})))
             semantic-attempt @semantic-future
             advisory (when advisory-future @advisory-future)
-            rerank-q-emb (when rerank-q-future @rerank-q-future)
+            rerank-q-emb (or (:query-embedding advisory)
+                             (when rerank-q-future @rerank-q-future)
+                             (when (and need-rerank-q? (not rerank-q-future))
+                               (candidate-reranker/encode-query
+                                reranker term rerank-timeout-ms)))
+            advisory (when advisory (dissoc advisory :query-embedding))
             lex-attempt (when lexical-future @lexical-future)]
         (read-consistently
          graph generation true
@@ -415,19 +424,24 @@
                      {:mode :hybrid
                       :semantic-timeout-ms (:semantic-timeout-ms options)
                       :candidate-count (:candidate-count plan)}))
+                  router (:query-router runtime)
                   advisory-future
                   (when (:intent-rerank? options)
                     (future
-                      (advisory-attempt (:query-router runtime) term)))
+                      (advisory-attempt router term)))
                   reranker (:candidate-reranker runtime)
+                  need-rerank-q?
+                  (and (:intent-rerank? options)
+                       (candidate-reranker/available? reranker)
+                       (get-in settings [:context :candidate-reranker :enabled]))
+                  rerank-timeout-ms
+                  (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000)
                   rerank-q-future
-                  (when (and (:intent-rerank? options)
-                             (candidate-reranker/available? reranker)
-                             (get-in settings [:context :candidate-reranker :enabled]))
+                  (when (and need-rerank-q?
+                             (not (and advisory-future (intent-router/available? router))))
                     (future
                       (candidate-reranker/encode-query
-                       reranker term
-                       (get-in settings [:context :candidate-reranker :query-timeout-ms] 5000))))
+                       reranker term rerank-timeout-ms)))
                   lexical-future
                   (when (satisfies? store/GraphStore graph)
                     (future
@@ -440,7 +454,13 @@
                                      (:intent-rerank? options)))})))
                   semantic-attempt @semantic-future
                   advisory (when advisory-future @advisory-future)
-                  rerank-q-emb (when rerank-q-future @rerank-q-future)
+                  rerank-q-emb
+                  (or (:query-embedding advisory)
+                      (when rerank-q-future @rerank-q-future)
+                      (when (and need-rerank-q? (not rerank-q-future))
+                        (candidate-reranker/encode-query
+                         reranker term rerank-timeout-ms)))
+                  advisory (when advisory (dissoc advisory :query-embedding))
                   lex-attempt (when lexical-future @lexical-future)
                   packet
                   (read-consistently
@@ -532,31 +552,16 @@
       (and (:ok response) (= :stop (:op request))))))
 
 (defn- reject-busy! [socket]
-  (with-open [socket socket
-              writer (java.io.PrintWriter.
-                      (transport/output-stream socket) true)]
-    (.println writer
-              (pr-str {:ok false
-                       :error "Project service is busy; retry shortly"
-                       :exit-code 1
-                       :type :service/busy}))))
+  (with-open [socket socket]
+    (daemon-common/reject-busy!
+     (transport/output-stream socket)
+     "Project service is busy; retry shortly")))
 
 (defn- request-executor [settings]
-  (let [thread-number (atom 0)
-        thread-factory
-        (reify java.util.concurrent.ThreadFactory
-          (newThread [_ runnable]
-            (doto (Thread. runnable
-                           (str "llm-context-request-" (swap! thread-number inc)))
-              (.setDaemon true))))]
-    (ThreadPoolExecutor.
-     (int (get-in settings [:service :request-threads]))
-     (int (get-in settings [:service :request-threads]))
-     0 TimeUnit/MILLISECONDS
-     (ArrayBlockingQueue.
-      (int (get-in settings [:service :request-queue-capacity])))
-     thread-factory
-     (ThreadPoolExecutor$AbortPolicy.))))
+  (daemon-common/bounded-executor
+   "llm-context-request-"
+   (get-in settings [:service :request-threads])
+   (get-in settings [:service :request-queue-capacity])))
 
 (defn- acquire-service-lock [project]
   (lifecycle/acquire! project))

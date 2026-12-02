@@ -1,25 +1,18 @@
 (ns llm-context.global.paths
   "XDG-compliant runtime and persistent repository store paths for the global daemon."
   (:require [clojure.string :as str]
-            [llm-context.model.ids :as ids])
-  (:import [java.nio.file Files LinkOption Path Paths]
-           [java.nio.file.attribute PosixFilePermissions]))
+            [llm-context.model.ids :as ids]
+            [llm-context.util.fs :as fs])
+  (:import [java.nio.file Path]))
 
 (defn windows? []
   (.startsWith (.toLowerCase (System/getProperty "os.name" "")) "windows"))
 
-(defn- non-blank [value]
-  (when (and (some? value) (not (str/blank? (str value))))
-    (str/trim (str value))))
-
-(defn- normalize-path ^Path [value]
-  (.normalize (.toAbsolutePath (Paths/get (str value) (make-array String 0)))))
+(def ^:private non-blank fs/non-blank)
+(def ^:private normalize-path fs/normalize-path)
 
 (defn canonical-path ^Path [value]
-  (let [path (normalize-path value)]
-    (if (Files/exists path (make-array LinkOption 0))
-      (.toRealPath path (make-array LinkOption 0))
-      path)))
+  (fs/canonical-path value))
 
 (defn runtime-dir
   "Resolve the user-level runtime directory for the global socket and lock."
@@ -58,15 +51,10 @@
                        ".local/share/llm-context")))))
 
 (defn secure-perms! ^Path [^Path path perms]
-  (try
-    (Files/setPosixFilePermissions path (PosixFilePermissions/fromString perms))
-    (catch UnsupportedOperationException _)
-    (catch java.io.IOException _))
-  path)
+  (fs/secure-perms! path perms))
 
 (defn ensure-dir-0700! ^Path [^Path dir]
-  (Files/createDirectories dir (make-array java.nio.file.attribute.FileAttribute 0))
-  (secure-perms! dir "rwx------"))
+  (fs/ensure-dir-0700! dir))
 
 (defn socket-path ^Path [runtime]
   (.resolve ^Path runtime "service.sock"))

@@ -4,10 +4,9 @@
   Progress is intentionally separate from the Datalevin graph. The graph is
   unavailable while a replacement is being committed, but operators still
   need a safe status surface from another terminal or after a service restart."
-  (:require [clojure.edn :as edn])
-  (:import [java.nio.charset StandardCharsets]
-           [java.nio.file Files LinkOption OpenOption Path
-            StandardCopyOption StandardOpenOption]
+  (:require [clojure.edn :as edn]
+            [llm-context.util.fs :as fs])
+  (:import [java.nio.file Files LinkOption Path]
            [java.time Instant]
            [java.util UUID]))
 
@@ -38,28 +37,9 @@
                  :last-error (.getMessage error)))))))
 
 (defn- write-atomically! [^Path target value]
-  (let [directory (.getParent target)
-        temporary (.resolve directory
-                            (str "." (.getFileName target) "."
-                                 (UUID/randomUUID) ".tmp"))
-        bytes (.getBytes (pr-str value) StandardCharsets/UTF_8)]
-    (try
-      (Files/write temporary bytes
-                   (into-array OpenOption
-                               [StandardOpenOption/CREATE_NEW
-                                StandardOpenOption/WRITE]))
-      (try
-        (Files/move temporary target
-                    (into-array StandardCopyOption
-                                [StandardCopyOption/ATOMIC_MOVE
-                                 StandardCopyOption/REPLACE_EXISTING]))
-        (catch java.nio.file.AtomicMoveNotSupportedException _
-          (Files/move temporary target
-                      (into-array StandardCopyOption
-                                  [StandardCopyOption/REPLACE_EXISTING]))))
-      (finally
-        (when (Files/exists temporary (make-array LinkOption 0))
-          (Files/deleteIfExists temporary))))))
+  (fs/atomic-write-string!
+   target (pr-str value)
+   {:prefix (str "." (.getFileName target) ".") :suffix ".tmp"}))
 
 (defn create [project]
   (Files/createDirectories (:state-dir project)

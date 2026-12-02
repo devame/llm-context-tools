@@ -85,7 +85,7 @@
                       {:type :candidate-reranker/timed-out})))
     remaining))
 
-(defn- max-sim
+(defn max-sim
   [{query-tokens :tokens query-dimension :dimension query-values :values}
    {document-tokens :tokens document-dimension :dimension
     document-values :values}]

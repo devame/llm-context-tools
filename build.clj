@@ -26,6 +26,10 @@
             :class-dir class-dir
             :basis @basis
             :javac-opts ["--release" "23"]})
+  (b/compile-clj {:basis @basis
+                  :ns-compile ['llm-context.main 'llm-context.global.server]
+                  :class-dir class-dir
+                  :java-opts ["--enable-native-access=ALL-UNNAMED"]})
   (b/uber {:class-dir class-dir
            :uber-file output
            :basis @basis

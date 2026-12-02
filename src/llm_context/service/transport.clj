@@ -4,12 +4,12 @@
   Unix-domain sockets are the default wherever the JVM supports them. They
   remain reachable across network namespaces that share the project state
   directory. Windows retains authenticated loopback TCP."
+  (:require [llm-context.util.fs :as fs])
   (:import [java.io Closeable InputStream OutputStream]
            [java.net InetAddress ServerSocket Socket StandardProtocolFamily
             UnixDomainSocketAddress]
            [java.nio.channels Channels ServerSocketChannel SocketChannel]
-           [java.nio.file Files LinkOption Path]
-           [java.nio.file.attribute PosixFilePermissions]))
+           [java.nio.file Files Path]))
 
 (defn windows? []
   (.startsWith (.toLowerCase (System/getProperty "os.name" "")) "windows"))
@@ -45,12 +45,7 @@
         (cleanup-fn)))))
 
 (defn secure-owner-only! [^Path path]
-  (try
-    (Files/setPosixFilePermissions
-     path (PosixFilePermissions/fromString "rw-------"))
-    (catch UnsupportedOperationException _)
-    (catch java.io.IOException _))
-  path)
+  (fs/secure-perms! path "rw-------"))
 
 (defn open-listener
   "Open the platform service listener. The caller must already own the project

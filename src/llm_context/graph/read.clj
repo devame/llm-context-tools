@@ -42,7 +42,6 @@
   (-entry-points [db])
   (-summary-entry-points [db])
   (-summary-effects [db])
-  (-unresolved-reference-count [db])
   (-semantic-candidate-state [db provider symbol-ids]))
 
 (def ^Map prepared-kinds
@@ -983,12 +982,6 @@
               db)
          (mapv (fn [[kind symbol file line]]
                  {:kind kind :symbol symbol :file file :line line})))))
-
-(defn unresolved-reference-count [db]
-  (if (satisfies? OverlayReadable db)
-    (-unresolved-reference-count db)
-    (+ (long (d/count-datoms db nil :reference/classification :unresolved))
-       (long (d/count-datoms db nil :reference/classification :ambiguous)))))
 
 (defn semantic-candidate-state
   "Return freshness state only for bounded semantic candidate symbol IDs."

@@ -2,7 +2,8 @@
   "Host-aware free-space protection for generated indexes."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
-            [llm-context.analysis.staging :as staging])
+            [llm-context.analysis.staging :as staging]
+            [llm-context.util.fs :as fs])
   (:import [java.nio.file FileVisitOption Files LinkOption Path Paths]
            [java.nio.file.attribute BasicFileAttributes]
            [java.util.stream Stream]))
@@ -334,11 +335,7 @@
      :eligible-count (count (filter :eligible? artifacts))
      :eligible-bytes (reduce + 0 (map :bytes (filter :eligible? artifacts)))}))
 
-(defn- delete-tree! [^Path path]
-  (with-open [^Stream entries (Files/walk path (make-array java.nio.file.FileVisitOption 0))]
-    (doseq [^Path entry (sort-by #(.getNameCount ^Path %) >
-                                 (iterator-seq (.iterator entries)))]
-      (Files/deleteIfExists entry))))
+(def ^:private delete-tree! fs/delete-tree!)
 
 (defn apply-cleanup!
   "Delete only candidates produced by cleanup-plan. Each target was selected

@@ -1,11 +1,8 @@
 (ns llm-context.global.merged-view
   "Merged GraphStore and GraphRead backend combining an immutable Datalevin base
   snapshot with a per-workspace delta overlay."
-  (:require [clojure.set :as set]
-            [clojure.string :as str]
-            [datalevin.core :as d]
+  (:require [clojure.string :as str]
             [llm-context.graph.read :as graph-read]
-            [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.source-role :as source-role]
             [llm-context.store :as store])
   (:import [java.io Closeable]))
@@ -564,11 +561,6 @@
            (sort-by (juxt :symbol :line :kind))
            (take 20)
            vec)))
-
-  (-unresolved-reference-count [this]
-    (let [cls (graph-read/-grouped-counts this :reference/classification)]
-      (+ (long (get cls :unresolved 0))
-         (long (get cls :ambiguous 0)))))
 
   (-semantic-candidate-state [_ provider symbol-ids]
     (let [surviving-ids (remove #(contains? (:tombstone-symbol-ids overlay) %) symbol-ids)

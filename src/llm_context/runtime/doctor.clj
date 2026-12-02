@@ -4,7 +4,6 @@
             [clojure.java.io :as io]
             [llm-context.analysis.clj-kondo :as clj-kondo]
             [llm-context.analysis.janet :as janet]
-            [llm-context.config :as config]
             [llm-context.dependencies :as dependencies]
             [llm-context.global.client :as global-client]
             [llm-context.global.git :as global-git]
@@ -26,7 +25,7 @@
             [llm-context.service.progress :as analysis-progress]
             [llm-context.storage :as storage]
             [llm-context.store :as store])
-  (:import [java.nio.file Files LinkOption Path Paths]))
+  (:import [java.nio.file Files Path]))
 
 (def minimum-java-feature
   (dependencies/value [:toolchain :minimum-java-feature]))
@@ -38,22 +37,6 @@
          major (if (= "1" (first parts)) (second parts) (first parts))]
      (Long/parseLong (re-find #"\d+" major)))))
 
-(defn- path-candidates [executable]
-  (let [path (or (System/getenv "PATH") "")
-        extensions (if (str/starts-with? (str/lower-case (System/getProperty "os.name"))
-                                         "windows")
-                     ["" ".exe" ".cmd" ".bat"]
-                     [""])]
-    (for [directory (str/split path (re-pattern (java.io.File/pathSeparator)))
-          extension extensions]
-      (Paths/get directory (into-array String [(str executable extension)])))))
-
-(defn executable? [executable]
-  (boolean
-   (some #(and (Files/isRegularFile ^Path % (make-array LinkOption 0))
-               (Files/isExecutable ^Path %))
-         (path-candidates executable))))
-
 (defn- effective-mode [project config]
   (let [opts (:options project)
         env (some-> (System/getenv "LLM_CONTEXT_MODE") str/trim str/lower-case)]
@@ -64,9 +47,30 @@
       (= "global" env) :global
       :else (get-in config [:service :mode] :global))))
 
-(defn- check-local
-  "Return structured runtime checks for project-local mode."
-  [project config {:keys [verify-checksums?]}]
+(defn- verify-model-check
+  [check-key enabled? disabled-detail model-path revision verification]
+  (let [ok? (and model-path
+                 (empty? (:missing verification))
+                 (empty? (:mismatched verification)))]
+    {:ok? ok?
+     :check
+     {:check check-key
+      :required? (boolean enabled?)
+      :ok? (or (not enabled?) ok?)
+      :detail
+      (cond
+        (not enabled?) disabled-detail
+        ok? (str model-path " @ " (subs revision 0 12))
+        (seq (:missing verification))
+        (str "missing " (str/join ", " (:missing verification))
+             " below " model-path)
+        :else
+        (str "checksum mismatch: "
+             (str/join ", " (:mismatched verification))))}}))
+
+(defn- common-runtime-checks
+  [project config {:keys [verify-checksums? storage-project storage-config
+                           grammar-project]}]
   (let [java (java-feature)
         java-check {:check :java
                     :required? true
@@ -79,7 +83,7 @@
         storage-check
         (try
           (let [{:keys [safe? usable-bytes minimum-free-space-bytes probe-path]}
-                (storage/status project config)]
+                (storage/status storage-project storage-config)]
             {:check :storage-capacity :required? true :ok? safe?
              :detail
              (format "%.1f GiB usable at %s; %.1f GiB reserve required"
@@ -88,6 +92,136 @@
           (catch Throwable error
             {:check :storage-capacity :required? true :ok? false
              :detail (.getMessage error)}))
+        clj-kondo-check
+        {:check :clj-kondo :required? true :ok? true
+         :detail (str "embedded " clj-kondo/analyzer-version)}
+        janet-catalog-check
+        (let [resource (io/resource janet/catalog-resource)]
+          {:check :janet-catalog :required? true :ok? (some? resource)
+           :detail (if resource
+                     (str "Janet " janet/catalog-version)
+                     (str "missing " janet/catalog-resource))})
+        janet-grammar-check
+        (try
+          (with-open [provider (jtreesitter/open grammar-project)]
+            (parser/parse-source provider :language/janet "(def x 1)"))
+          {:check :janet-grammar :required? true :ok? true
+           :detail "packaged Tree-sitter Janet grammar"}
+          (catch Throwable error
+            {:check :janet-grammar :required? true :ok? false
+             :detail (.getMessage error)}))
+        lateon-enabled? (semantic-reconcile/enabled? config)
+        lateon-settings (get-in config [:semantic :lateon-code])
+        executable (when lateon-enabled?
+                     (semantic-runtime/find-executable
+                      (first (:next-plaid-command lateon-settings))))
+        runtime-check
+        {:check :next-plaid-api
+         :required? lateon-enabled?
+         :ok? (or (not lateon-enabled?) (some? executable))
+         :detail
+         (cond
+           (not lateon-enabled?) "provider disabled"
+           executable
+           (str executable " (requires " artifacts/next-plaid-version ")")
+           :else
+           (str (first (:next-plaid-command lateon-settings)) " not found"))}
+        onnx-path (when executable
+                    (semantic-runtime/onnx-runtime-path executable))
+        onnx-check
+        {:check :onnx-runtime
+         :required? lateon-enabled?
+         :ok? (or (not lateon-enabled?) (some? onnx-path))
+         :detail
+         (cond
+           (not lateon-enabled?) "provider disabled"
+           onnx-path
+           (str onnx-path " (requires " artifacts/onnx-runtime-version ")")
+           :else "library not found beside next-plaid-api")}
+        model-path (when lateon-enabled?
+                     (semantic-runtime/model-path project lateon-settings))
+        model-verification
+        (when model-path
+          (artifacts/verify-model model-path {:verify-checksums? verify-checksums?}))
+        {model-ok? :ok? model-check :check}
+        (verify-model-check
+         :lateon-model lateon-enabled? "provider disabled"
+         model-path artifacts/model-revision model-verification)
+        selection
+        (when (and lateon-enabled? executable model-path)
+          (try
+            (accelerator/resolve-runtime lateon-settings executable model-path)
+            (catch clojure.lang.ExceptionInfo error
+              {:error error})))
+        accelerator-check
+        {:check :semantic-accelerator
+         :required? lateon-enabled?
+         :warning? (and selection (seq (:fallback-reasons selection)))
+         :ok? (or (not lateon-enabled?)
+                  (and selection (nil? (:error selection))))
+         :detail
+         (cond
+           (not lateon-enabled?) "provider disabled"
+           (nil? executable) "NextPlaid executable unavailable"
+           (nil? model-path) "model path unavailable"
+           (:error selection) (.getMessage ^Throwable (:error selection))
+           :else (accelerator/describe selection))}
+        cuda-host-check
+        (let [cuda-requested? (contains? #{:auto :cuda}
+                                         (:accelerator lateon-settings))
+              cached-host (or (get-in selection [:cuda-readiness :host])
+                              (some-> (:error selection) ex-data :readiness :host))
+              host (when (and lateon-enabled? cuda-requested?)
+                     (or cached-host
+                         (accelerator/cuda-host-readiness lateon-settings executable)))]
+          {:check :cuda-host
+           :required? false
+           :warning? (and host (not (:ready? host)))
+           :ok? true
+           :detail
+           (cond
+             (not lateon-enabled?) "provider disabled"
+             (not cuda-requested?) "CUDA not requested; configured for CPU"
+             :else (accelerator/describe-host host))})
+        router-settings (get-in config [:context :query-router])
+        router-enabled? (:enabled router-settings)
+        reranker-enabled? (get-in config [:context :candidate-reranker :enabled])
+        advisory-enabled? (or router-enabled? reranker-enabled?)
+        router-model-path (when advisory-enabled?
+                            (semantic-runtime/model-path project router-settings))
+        router-verification
+        (when router-model-path
+          (artifacts/verify-query-router-model
+           router-model-path {:verify-checksums? verify-checksums?}))
+        {router-model-ok? :ok? router-model-check :check}
+        (verify-model-check
+         :query-router-model advisory-enabled? "router and reranker disabled"
+         router-model-path artifacts/query-router-model-revision router-verification)]
+    {:prefix-checks [java-check writable-check storage-check
+                     clj-kondo-check janet-catalog-check janet-grammar-check]
+     :provider-checks [runtime-check onnx-check model-check
+                       accelerator-check cuda-host-check router-model-check]
+     :lateon-enabled? lateon-enabled?
+     :executable executable
+     :onnx-path onnx-path
+     :model-ok? model-ok?
+     :router-enabled? router-enabled?
+     :reranker-enabled? reranker-enabled?
+     :advisory-enabled? advisory-enabled?
+     :router-model-ok? router-model-ok?}))
+
+(defn- check-local
+  "Return structured runtime checks for project-local mode."
+  [project config {:keys [verify-checksums?]}]
+  (let [{:keys [prefix-checks provider-checks lateon-enabled? executable
+                onnx-path model-ok? router-enabled? reranker-enabled?
+                advisory-enabled? router-model-ok?]}
+        (common-runtime-checks
+         project config
+         {:verify-checksums? verify-checksums?
+          :storage-project project
+          :storage-config config
+          :grammar-project project})
         graph-state (atom nil)
         semantic-summary (atom nil)
         datalevin-check (try
@@ -105,24 +239,6 @@
                           (catch Throwable error
                             {:check :datalevin :required? true :ok? false
                              :detail (.getMessage error)}))
-        clj-kondo-check
-        {:check :clj-kondo :required? true :ok? true
-         :detail (str "embedded " clj-kondo/analyzer-version)}
-        janet-catalog-check
-        (let [resource (io/resource janet/catalog-resource)]
-          {:check :janet-catalog :required? true :ok? (some? resource)
-           :detail (if resource
-                     (str "Janet " janet/catalog-version)
-                     (str "missing " janet/catalog-resource))})
-        janet-grammar-check
-        (try
-          (with-open [provider (jtreesitter/open project)]
-            (parser/parse-source provider :language/janet "(def x 1)"))
-          {:check :janet-grammar :required? true :ok? true
-           :detail "packaged Tree-sitter Janet grammar"}
-          (catch Throwable error
-            {:check :janet-grammar :required? true :ok? false
-             :detail (.getMessage error)}))
         graph-format-check
         {:check :graph-format
          :required? true
@@ -136,132 +252,6 @@
            (str "incompatible; run llm-context analyze --full for format "
                 schema/graph-format-version)
            "unavailable")}
-        lateon-enabled? (semantic-reconcile/enabled? config)
-        lateon-settings (get-in config [:semantic :lateon-code])
-        executable (when lateon-enabled?
-                     (semantic-runtime/find-executable
-                      (first (:next-plaid-command lateon-settings))))
-        runtime-check
-        {:check :next-plaid-api
-         :required? lateon-enabled?
-         :ok? (or (not lateon-enabled?) (some? executable))
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           executable
-           (str executable " (requires "
-                artifacts/next-plaid-version ")")
-           :else
-           (str (first (:next-plaid-command lateon-settings))
-                " not found"))}
-        onnx-path (when executable
-                    (semantic-runtime/onnx-runtime-path executable))
-        onnx-check
-        {:check :onnx-runtime
-         :required? lateon-enabled?
-         :ok? (or (not lateon-enabled?) (some? onnx-path))
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           onnx-path
-           (str onnx-path " (requires "
-                artifacts/onnx-runtime-version ")")
-           :else "library not found beside next-plaid-api")}
-        model-path (when lateon-enabled?
-                     (semantic-runtime/model-path project lateon-settings))
-        model-verification
-        (when model-path
-          (artifacts/verify-model model-path {:verify-checksums? verify-checksums?}))
-        model-ok? (and model-path
-                       (empty? (:missing model-verification))
-                       (empty? (:mismatched model-verification)))
-        model-check
-        {:check :lateon-model
-         :required? lateon-enabled?
-         :ok? (or (not lateon-enabled?) model-ok?)
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           model-ok?
-           (str model-path " @ "
-                (subs artifacts/model-revision 0 12))
-           (seq (:missing model-verification))
-           (str "missing "
-                (str/join ", " (:missing model-verification))
-                " below " model-path)
-           :else
-           (str "checksum mismatch: "
-                (str/join ", " (:mismatched model-verification))))}
-        selection
-        (when (and lateon-enabled? executable model-path)
-          (try
-            (accelerator/resolve-runtime lateon-settings executable
-                                         model-path)
-            (catch clojure.lang.ExceptionInfo error
-              {:error error})))
-        accelerator-check
-        {:check :semantic-accelerator
-         :required? lateon-enabled?
-         :warning? (and selection
-                        (seq (:fallback-reasons selection)))
-         :ok? (or (not lateon-enabled?)
-                  (and selection (nil? (:error selection))))
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           (nil? executable) "NextPlaid executable unavailable"
-           (nil? model-path) "model path unavailable"
-           (:error selection) (.getMessage ^Throwable (:error selection))
-           :else (accelerator/describe selection))}
-        cuda-host-check
-        (let [cuda-requested? (contains? #{:auto :cuda}
-                                         (:accelerator lateon-settings))
-              cached-host (or (get-in selection [:cuda-readiness :host])
-                              (some-> (:error selection) ex-data :readiness :host))
-              host (when (and lateon-enabled? cuda-requested?)
-                     (or cached-host
-                         (accelerator/cuda-host-readiness lateon-settings
-                                                          executable)))]
-          {:check :cuda-host
-           :required? false
-           :warning? (and host (not (:ready? host)))
-           :ok? true
-           :detail
-           (cond
-             (not lateon-enabled?) "provider disabled"
-             (not cuda-requested?) "CUDA not requested; configured for CPU"
-             :else (accelerator/describe-host host))})
-        router-settings (get-in config [:context :query-router])
-        router-enabled? (:enabled router-settings)
-        reranker-enabled? (get-in config [:context :candidate-reranker
-                                          :enabled])
-        advisory-enabled? (or router-enabled? reranker-enabled?)
-        router-model-path (when advisory-enabled?
-                            (semantic-runtime/model-path project router-settings))
-        router-verification
-        (when router-model-path
-          (artifacts/verify-query-router-model
-           router-model-path {:verify-checksums? verify-checksums?}))
-        router-model-ok?
-        (and router-model-path
-             (empty? (:missing router-verification))
-             (empty? (:mismatched router-verification)))
-        router-model-check
-        {:check :query-router-model
-         :required? (boolean advisory-enabled?)
-         :ok? (or (not advisory-enabled?) router-model-ok?)
-         :detail
-         (cond
-           (not advisory-enabled?) "router and reranker disabled"
-           router-model-ok?
-           (str router-model-path " @ "
-                (subs artifacts/query-router-model-revision 0 12))
-           (seq (:missing router-verification))
-           (str "missing " (str/join ", " (:missing router-verification))
-                " below " router-model-path)
-           :else
-           (str "checksum mismatch: "
-                (str/join ", " (:mismatched router-verification))))}
         descriptor (service-client/descriptor project)
         service-present? (or (some? descriptor)
                              (service-client/available? project))
@@ -457,146 +447,15 @@
 (defn- check-global
   "Return structured runtime checks for global multi-worktree daemon mode."
   [project config {:keys [verify-checksums?]}]
-  (let [java (java-feature)
-        java-check {:check :java
-                    :required? true
-                    :ok? (>= java minimum-java-feature)
-                    :detail (str "JDK " java " (requires " minimum-java-feature "+)")}
-        writable-check {:check :project-writable
-                        :required? true
-                        :ok? (Files/isWritable ^Path (:root project))
-                        :detail (:root-str project)}
-        runtime-dir (global-paths/runtime-dir)
+  (let [runtime-dir (global-paths/runtime-dir)
         data-dir (global-paths/data-dir)
-        storage-check
-        (try
-          (let [{:keys [safe? usable-bytes minimum-free-space-bytes probe-path]}
-                (storage/status {:root data-dir}
-                                (assoc-in config [:store :path] (str data-dir)))]
-            {:check :storage-capacity :required? true :ok? safe?
-             :detail
-             (format "%.1f GiB usable at %s; %.1f GiB reserve required"
-                     (storage/gibibytes usable-bytes) probe-path
-                     (storage/gibibytes minimum-free-space-bytes))})
-          (catch Throwable error
-            {:check :storage-capacity :required? true :ok? false
-             :detail (.getMessage error)}))
-        clj-kondo-check
-        {:check :clj-kondo :required? true :ok? true
-         :detail (str "embedded " clj-kondo/analyzer-version)}
-        janet-catalog-check
-        (let [resource (io/resource janet/catalog-resource)]
-          {:check :janet-catalog :required? true :ok? (some? resource)
-           :detail (if resource
-                     (str "Janet " janet/catalog-version)
-                     (str "missing " janet/catalog-resource))})
-        janet-grammar-check
-        (try
-          (with-open [provider (jtreesitter/open (assoc project :state-dir data-dir))]
-            (parser/parse-source provider :language/janet "(def x 1)"))
-          {:check :janet-grammar :required? true :ok? true
-           :detail "packaged Tree-sitter Janet grammar"}
-          (catch Throwable error
-            {:check :janet-grammar :required? true :ok? false
-             :detail (.getMessage error)}))
-        lateon-enabled? (semantic-reconcile/enabled? config)
-        lateon-settings (get-in config [:semantic :lateon-code])
-        executable (when lateon-enabled?
-                     (semantic-runtime/find-executable
-                      (first (:next-plaid-command lateon-settings))))
-        runtime-check
-        {:check :next-plaid-api
-         :required? lateon-enabled?
-         :ok? (or (not lateon-enabled?) (some? executable))
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           executable (str executable " (requires " artifacts/next-plaid-version ")")
-           :else (str (first (:next-plaid-command lateon-settings)) " not found"))}
-        onnx-path (when executable (semantic-runtime/onnx-runtime-path executable))
-        onnx-check
-        {:check :onnx-runtime
-         :required? lateon-enabled?
-         :ok? (or (not lateon-enabled?) (some? onnx-path))
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           onnx-path (str onnx-path " (requires " artifacts/onnx-runtime-version ")")
-           :else "library not found beside next-plaid-api")}
-        model-path (when lateon-enabled? (semantic-runtime/model-path project lateon-settings))
-        model-verification (when model-path
-                             (artifacts/verify-model
-                              model-path {:verify-checksums? verify-checksums?}))
-        model-ok? (and model-path
-                       (empty? (:missing model-verification))
-                       (empty? (:mismatched model-verification)))
-        model-check
-        {:check :lateon-model
-         :required? lateon-enabled?
-         :ok? (or (not lateon-enabled?) model-ok?)
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           model-ok? (str model-path " @ " (subs artifacts/model-revision 0 12))
-           (seq (:missing model-verification))
-           (str "missing " (str/join ", " (:missing model-verification)) " below " model-path)
-           :else (str "checksum mismatch: " (str/join ", " (:mismatched model-verification))))}
-        selection
-        (when (and lateon-enabled? executable model-path)
-          (try
-            (accelerator/resolve-runtime lateon-settings executable model-path)
-            (catch clojure.lang.ExceptionInfo error {:error error})))
-        accelerator-check
-        {:check :semantic-accelerator
-         :required? lateon-enabled?
-         :warning? (and selection (seq (:fallback-reasons selection)))
-         :ok? (or (not lateon-enabled?) (and selection (nil? (:error selection))))
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           (nil? executable) "NextPlaid executable unavailable"
-           (nil? model-path) "model path unavailable"
-           (:error selection) (.getMessage ^Throwable (:error selection))
-           :else (accelerator/describe selection))}
-        cuda-host-check
-        (let [cuda-requested? (contains? #{:auto :cuda} (:accelerator lateon-settings))
-              cached-host (or (get-in selection [:cuda-readiness :host])
-                              (some-> (:error selection) ex-data :readiness :host))
-              host (when (and lateon-enabled? cuda-requested?)
-                     (or cached-host
-                         (accelerator/cuda-host-readiness lateon-settings executable)))]
-          {:check :cuda-host
-           :required? false
-           :warning? (and host (not (:ready? host)))
-           :ok? true
-           :detail
-           (cond
-             (not lateon-enabled?) "provider disabled"
-             (not cuda-requested?) "CUDA not requested; configured for CPU"
-             :else (accelerator/describe-host host))})
-        router-settings (get-in config [:context :query-router])
-        advisory-enabled? (or (:enabled router-settings)
-                              (get-in config [:context :candidate-reranker :enabled]))
-        router-model-path (when advisory-enabled?
-                            (semantic-runtime/model-path project router-settings))
-        router-verification (when router-model-path
-                              (artifacts/verify-query-router-model
-                               router-model-path {:verify-checksums? verify-checksums?}))
-        router-model-ok? (and router-model-path
-                              (empty? (:missing router-verification))
-                              (empty? (:mismatched router-verification)))
-        router-model-check
-        {:check :query-router-model
-         :required? (boolean advisory-enabled?)
-         :ok? (or (not advisory-enabled?) router-model-ok?)
-         :detail
-         (cond
-           (not advisory-enabled?) "router and reranker disabled"
-           router-model-ok?
-           (str router-model-path " @ " (subs artifacts/query-router-model-revision 0 12))
-           (seq (:missing router-verification))
-           (str "missing " (str/join ", " (:missing router-verification)) " below " router-model-path)
-           :else (str "checksum mismatch: " (str/join ", " (:mismatched router-verification))))}
+        {:keys [prefix-checks provider-checks lateon-enabled?]}
+        (common-runtime-checks
+         project config
+         {:verify-checksums? verify-checksums?
+          :storage-project {:root data-dir}
+          :storage-config (assoc-in config [:store :path] (str data-dir))
+          :grammar-project (assoc project :state-dir data-dir)})
         probe (global-client/probe {:runtime-dir (str runtime-dir)})
         socket-str (str (global-paths/socket-path runtime-dir))
         daemon-running? (= :ready (:status probe))
