@@ -37,29 +37,38 @@
   Character offsets follow JVM UTF-16 indexing, matching clj-kondo columns;
   byte offsets address the normalized UTF-8 representation."
   [content]
-  (let [content (or content "")
-        length (count content)
+  (let [^String content (or content "")
+        length (.length content)
         char->byte (int-array (inc length))]
-    (loop [offset 0 byte-offset 0 line-starts [0]]
+    (loop [offset (int 0)
+           byte-offset (int 0)
+           line-starts (transient [0])]
       (aset-int char->byte offset byte-offset)
       (if (= offset length)
         {:content content
-         :bytes (.getBytes ^String content StandardCharsets/UTF_8)
+         :bytes (.getBytes content StandardCharsets/UTF_8)
          :char->byte char->byte
-         :line-starts line-starts}
-        (let [code-point (.codePointAt ^String content offset)
-              width (Character/charCount code-point)
-              next-offset (+ offset width)
-              next-byte (+ byte-offset (utf8-width code-point))
-              line-starts (if (= code-point 10)
-                            (conj line-starts next-offset)
-                            line-starts)]
-          ;; A source coordinate should never split a surrogate pair. Mapping
-          ;; the intermediate UTF-16 unit to the code point start keeps invalid
-          ;; coordinates bounded and deterministic.
-          (when (= width 2)
-            (aset-int char->byte (inc offset) byte-offset))
-          (recur next-offset next-byte line-starts))))))
+         :line-starts (persistent! line-starts)}
+        (let [ch (.charAt content offset)]
+          (if (< (int ch) 128)
+            (let [next-offset (unchecked-inc-int offset)
+                  next-line-starts (if (= (int ch) 10)
+                                     (conj! line-starts next-offset)
+                                     line-starts)]
+              (recur next-offset (unchecked-inc-int byte-offset) next-line-starts))
+            (let [code-point (.codePointAt content offset)
+                  width (Character/charCount code-point)
+                  next-offset (+ offset width)
+                  next-byte (+ byte-offset (int (utf8-width code-point)))
+                  next-line-starts (if (= code-point 10)
+                                     (conj! line-starts next-offset)
+                                     line-starts)]
+              ;; A source coordinate should never split a surrogate pair. Mapping
+              ;; the intermediate UTF-16 unit to the code point start keeps invalid
+              ;; coordinates bounded and deterministic.
+              (when (= width 2)
+                (aset-int char->byte (inc offset) byte-offset))
+              (recur next-offset next-byte next-line-starts))))))))
 
 (defn character-offset
   "Translate a one-based line and UTF-16 column into a String offset."

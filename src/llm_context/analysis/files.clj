@@ -1,5 +1,6 @@
 (ns llm-context.analysis.files
   (:require [clojure.string :as str]
+            [llm-context.model.ids :as ids]
             [llm-context.parser.provider :as parser]
             [llm-context.project :as project]
             [llm-context.source :as source])
@@ -88,18 +89,21 @@
                   (str/starts-with? relative (str prefix "/")))))
           includes)))
 
-(defn- read-source-entry [{:keys [^Path path relative language size]}]
+(defn- read-source-entry [{:keys [^Path path relative language size modified-at]}]
   (let [bytes (Files/readAllBytes path)]
     (if (binary? bytes)
       {:diagnostic {:level :warning :kind :binary-file :file relative}}
       (let [{:keys [content malformed? malformed-offset]}
-            (source/decode-utf8 bytes)]
+            (source/decode-utf8 bytes)
+            mtime (or modified-at (.toMillis (Files/getLastModifiedTime path empty-links)))]
         {:file {:path path
                 :relative-path relative
                 :language language
                 :content content
+                :content-hash (ids/content-hash content)
+                :source-index (delay (source/index content))
                 :size size
-                :modified-at (.toMillis (Files/getLastModifiedTime path empty-links))}
+                :modified-at mtime}
          :diagnostic (when malformed?
                        {:level :warning
                         :kind :invalid-utf8
@@ -108,62 +112,118 @@
                         :message (str "Malformed UTF-8 was replaced with "
                                       "U+FFFD for deterministic analysis")})}))))
 
+(defn hydrate-file
+  "Ensure a stat-matched file map has loaded `:content` and `:source-index`."
+  [{:keys [content] :as file}]
+  (if (string? content)
+    file
+    (let [{hydrated :file diagnostic :diagnostic}
+          (read-source-entry {:path (:path file)
+                              :relative (:relative-path file)
+                              :language (:language file)
+                              :size (:size file)
+                              :modified-at (:modified-at file)})]
+      (cond-> (or hydrated file)
+        diagnostic (assoc :diagnostic diagnostic)))))
+
 (defn discover
   "Discover supported source files without following symlinked directories.
-  Return analyzable file inputs and explicit skip diagnostics."
-  [project config supported-languages]
-  (let [^Path root (:root project)
-        includes (get-in config [:analysis :include])
-        excludes (prepare-excludes (set (get-in config [:analysis :exclude])))
-        max-bytes (get-in config [:analysis :max-file-bytes])
-        include-paths (mapv (fn [include]
-                              [include (.normalize (.resolve root ^String include))])
-                            includes)
-        missing (for [[include ^Path path] include-paths
-                      :when (not (Files/exists path empty-links))]
-                  {:level :warning :kind :missing-include :path include})
-        repository-files (git-files project)
-        candidates (->> (if (some? repository-files)
-                          (filter #(in-includes? project % includes) repository-files)
-                          (->> include-paths
-                               (keep (fn [[_ ^Path path]]
-                                       (when (Files/exists path empty-links)
-                                         path)))
-                               (mapcat #(walk-files project % excludes))))
-                        distinct
-                        (filter #(Files/isRegularFile ^Path % empty-links))
-                        (sort-by str))
-        pre-diags (transient (vec missing))
-        readable (transient [])]
-    (doseq [^Path path candidates
-            :let [relative (project/relative-path project path)]
-            :when (not (excluded? relative excludes))
-            :let [language (parser/language-for-path relative)]
-            :when (some? language)]
-      (let [size (Files/size path)]
-        (cond
-          (not (contains? supported-languages language))
-          (conj! pre-diags {:level :warning :kind :grammar-unavailable
-                            :file relative :language language})
+  Return analyzable file inputs and explicit skip diagnostics. When optional
+  `stat-hints` (`{relative-path {:size .. :modified-at .. :content-hash ..}}`)
+  is supplied, files whose size and mtime match avoid reading and hashing bytes."
+  ([project config supported-languages]
+   (discover project config supported-languages nil))
+  ([project config supported-languages stat-hints]
+   (let [^Path root (:root project)
+         includes (get-in config [:analysis :include])
+         excludes (prepare-excludes (set (get-in config [:analysis :exclude])))
+         max-bytes (get-in config [:analysis :max-file-bytes])
+         include-paths (mapv (fn [include]
+                               [include (.normalize (.resolve root ^String include))])
+                             includes)
+         missing (for [[include ^Path path] include-paths
+                       :when (not (Files/exists path empty-links))]
+                   {:level :warning :kind :missing-include :path include})
+         repository-files (git-files project)
+         candidates (->> (if (some? repository-files)
+                           (filter #(in-includes? project % includes) repository-files)
+                           (->> include-paths
+                                (keep (fn [[_ ^Path path]]
+                                        (when (Files/exists path empty-links)
+                                          path)))
+                                (mapcat #(walk-files project % excludes))))
+                         distinct
+                         (filter #(Files/isRegularFile ^Path % empty-links))
+                         (sort-by str))
+         pre-diags (transient (vec missing))
+         readable (transient [])
+         stat-files (transient [])
+         use-hints? (boolean (and (map? stat-hints) (seq stat-hints)))]
+     (doseq [^Path path candidates
+             :let [relative (project/relative-path project path)]
+             :when (not (excluded? relative excludes))
+             :let [language (parser/language-for-path relative)]
+             :when (some? language)]
+       (if use-hints?
+         (let [attrs (Files/readAttributes path BasicFileAttributes empty-links)
+               size (.size attrs)
+               mtime (.toMillis (.lastModifiedTime attrs))
+               hint (get stat-hints relative)]
+           (cond
+             (not (contains? supported-languages language))
+             (conj! pre-diags {:level :warning :kind :grammar-unavailable
+                               :file relative :language language})
 
-          (> size max-bytes)
-          (conj! pre-diags {:level :warning :kind :file-too-large
-                            :file relative :size size})
+             (> size max-bytes)
+             (conj! pre-diags {:level :warning :kind :file-too-large
+                               :file relative :size size})
 
-          :else
-          (conj! readable {:path path :relative relative
-                           :language language :size size}))))
-    (let [to-read (persistent! readable)
-          entries (if (> (count to-read) 32)
-                    (vec (pmap read-source-entry to-read))
-                    (mapv read-source-entry to-read))
-          files-out (transient [])
-          diags-out pre-diags]
-      (doseq [{:keys [file diagnostic]} entries]
-        (when file (conj! files-out file))
-        (when diagnostic (conj! diags-out diagnostic)))
-      {:files (persistent! files-out)
-       :diagnostics (persistent! diags-out)})))
+             (and hint
+                  (= size (:size hint))
+                  (= mtime (:modified-at hint))
+                  (string? (:content-hash hint)))
+             (conj! stat-files {:path path
+                                :relative-path relative
+                                :language language
+                                :size size
+                                :modified-at mtime
+                                :content-hash (:content-hash hint)
+                                :stat-matched? true})
+
+             :else
+             (conj! readable {:path path :relative relative
+                              :language language :size size
+                              :modified-at mtime})))
+         (let [size (Files/size path)]
+           (cond
+             (not (contains? supported-languages language))
+             (conj! pre-diags {:level :warning :kind :grammar-unavailable
+                               :file relative :language language})
+
+             (> size max-bytes)
+             (conj! pre-diags {:level :warning :kind :file-too-large
+                               :file relative :size size})
+
+             :else
+             (conj! readable {:path path :relative relative
+                              :language language :size size})))))
+     (let [to-read (persistent! readable)
+           entries (if (> (count to-read) 32)
+                     (vec (pmap read-source-entry to-read))
+                     (mapv read-source-entry to-read))
+           reused (persistent! stat-files)
+           read-map (into {}
+                          (keep (fn [{:keys [file]}]
+                                  (when file [(:relative-path file) file])))
+                          entries)
+           reused-map (into {} (map (juxt :relative-path identity)) reused)
+           ordered-paths (sort (concat (keys read-map) (keys reused-map)))
+           files-out (mapv #(or (get read-map %) (get reused-map %)) ordered-paths)
+           diags-out pre-diags]
+       (doseq [{:keys [diagnostic]} entries]
+         (when diagnostic (conj! diags-out diagnostic)))
+       {:files files-out
+        :diagnostics (persistent! diags-out)}))))
 
 (defn candidate-inventory-stale?
   "Lightweight staleness check comparing discovered file paths, sizes, and
@@ -228,7 +288,10 @@
                           (if (binary? bytes)
                             true
                             (let [{:keys [content]} (source/decode-utf8 bytes)]
-                              (if (= content (:content exp))
+                              (if (if-let [exp-content (:content exp)]
+                                    (= content exp-content)
+                                    (= (ids/content-hash content)
+                                       (:content-hash exp)))
                                 (recur (next rem) (inc matched))
                                 true)))))
                       (if (contains? known-skipped relative)

@@ -632,14 +632,15 @@
     :complete
     (let [graph (:graph base-handle)
           db (store/database graph)
+          sem-db (store/semantic-database graph)
           provider semantic-reconcile/provider
-          db-rev [(:max-tx db) (:max-eid db)]
+          db-rev [(:max-tx db) (:max-eid db) (:max-tx sem-db) (:max-eid sem-db)]
           cache (:freshness-cache base-handle)
           cached (when cache @cache)]
       (if (and cached (= db-rev (:db-rev cached)))
         (:value cached)
-        (if (or (any-semantic-dirty? db provider)
-                (any-active-semantic-job? db provider))
+        (if (or (any-semantic-dirty? sem-db provider)
+                (any-active-semantic-job? sem-db provider))
           (do
             (when cache
               (reset! cache {:db-rev db-rev :value :syncing}))

@@ -7,7 +7,7 @@
             OpenOption Path StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute]))
 
-(def version 1)
+(def version 2)
 (def ^:private directory-name "analyzer-manifests")
 (def ^:private index-name "index.edn")
 (def ^:private no-follow-links
@@ -40,11 +40,24 @@
 
 (defn- export-record [entity]
   (when (= :entity.type/symbol (:entity/type entity))
-    {:platform (:symbol/platform entity)
-     :kind (:symbol/kind entity)
-     :qualified-name (:symbol/qualified-name entity)
-     :file-id (:symbol/file entity)
-     :symbol-id (:symbol/id entity)}))
+    (cond-> {:platform (:symbol/platform entity)
+             :kind (:symbol/kind entity)
+             :name (:symbol/name entity)
+             :qualified-name (:symbol/qualified-name entity)
+             :file-id (:symbol/file entity)
+             :symbol-id (:symbol/id entity)}
+      (contains? entity :symbol/macro?)
+      (assoc :macro? (:symbol/macro? entity))
+      (contains? entity :symbol/private?)
+      (assoc :private? (:symbol/private? entity))
+      (:symbol/protocol-name entity)
+      (assoc :protocol-name (:symbol/protocol-name entity)))))
+
+(defn- export-signature [export]
+  [(:platform export)
+   (:qualified-name export)
+   (boolean (:macro? export))
+   (boolean (:private? export))])
 
 (defn- dependency-target [entity]
   (when (and (contains? #{:entity.type/edge :entity.type/reference}
@@ -67,21 +80,34 @@
      {:version version
       :path (:file/path file)
       :file-id (:file/id file)
+      :language (:file/language file)
+      :size (:file/size file)
+      :modified-at (:file/modified-at file)
       :content-hash (:file/content-hash file)
       :semantic-hash (:file/semantic-hash file)
-      :output (select-keys output [:file :entities :diagnostics :status :preserve?])
       :exports exports
       :exported-keys (set (map (juxt :platform :qualified-name) exports))
+      :export-signatures (set (map export-signature exports))
       :imported-namespaces (set (keep imported-namespace entities))
       :referenced-targets (set (keep dependency-target entities))}))
   ([_revision output]
    (file-manifest output)))
 
 (defn write!
-  "Write content-addressed shards first and activate their index last."
+  "Write content-addressed v2 manifest shards first and activate their index
+  last. Unchanged shards in `:reused-manifests` are preserved without rebuilding."
   [project candidate graph-revision]
   (let [directory (cache-directory project)
-        manifests (mapv file-manifest (:outputs candidate))
+        reused (:reused-manifests candidate)
+        outputs-by-path (into {}
+                              (map (juxt #(get-in % [:file :file/path]) identity))
+                              (:outputs candidate))
+        all-paths (distinct (concat (keys outputs-by-path) (keys reused)))
+        manifests (mapv (fn [path]
+                          (if-let [output (get outputs-by-path path)]
+                            (file-manifest output)
+                            (get reused path)))
+                        all-paths)
         entries
         (into (sorted-map)
               (map (fn [manifest]
@@ -96,9 +122,12 @@
                            shard-path (.resolve directory shard)]
                        (when-not (Files/exists shard-path no-follow-links)
                          (atomic-write! shard-path manifest))
-                       [path {:shard shard
-                              :content-hash (:content-hash manifest)
-                              :semantic-hash (:semantic-hash manifest)}])))
+                       [path (cond-> {:shard shard
+                                      :content-hash (:content-hash manifest)
+                                      :semantic-hash (:semantic-hash manifest)}
+                               (some? (:size manifest)) (assoc :size (:size manifest))
+                               (some? (:modified-at manifest))
+                               (assoc :modified-at (:modified-at manifest)))])))
               manifests)
         index {:version version
                :graph-revision graph-revision
@@ -115,6 +144,18 @@
                            (not (contains? active-shards name)))]
           (Files/deleteIfExists path))))
     index))
+
+(defn load-stat-hints
+  "Read per-file size, mtime, and content-hash hints from the active v2
+  `index.edn` so unchanged files can skip reading and hashing on discovery."
+  [project]
+  (try
+    (let [index-path (.resolve (cache-directory project) index-name)]
+      (when (Files/exists index-path no-follow-links)
+        (let [index (edn/read-string (Files/readString index-path))]
+          (when (= version (:version index))
+            (:files index)))))
+    (catch Throwable _ nil)))
 
 (defn active-index-valid?
   "Lightweight check verifying index.edn version, graph revision, analyzer
@@ -152,10 +193,7 @@
                                                (:content-hash manifest))
                                             (= semantic-hash
                                                (:semantic-hash manifest))
-                                            (= path
-                                               (get-in manifest
-                                                       [:output :file
-                                                        :file/path])))
+                                            (string? (:file-id manifest)))
                                (throw (ex-info "Stale analyzer manifest shard"
                                                {:path path})))
                              [path manifest])))

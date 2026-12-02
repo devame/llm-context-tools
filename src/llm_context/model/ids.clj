@@ -20,10 +20,33 @@
    (reify java.util.function.Supplier
      (get [_] (MessageDigest/getInstance "SHA-256")))))
 
+(def ^:private ^ThreadLocal ascii-buf-tl
+  (ThreadLocal/withInitial
+   (reify java.util.function.Supplier
+     (get [_] (byte-array 4096)))))
+
+(defn- ascii-bytes-into-digest!
+  ^Boolean [^MessageDigest digest ^String s ^bytes buf]
+  (let [len (.length s)]
+    (when (<= len (alength buf))
+      (loop [i (int 0)]
+        (if (< i len)
+          (let [c (int (.charAt s i))]
+            (when (< c 128)
+              (aset-byte buf i (unchecked-byte c))
+              (recur (unchecked-inc-int i))))
+          (do
+            (.update digest buf 0 len)
+            true))))))
+
 (defn sha256 [value]
-  (let [^MessageDigest digest (.get sha256-digest-tl)]
+  (let [^MessageDigest digest (.get sha256-digest-tl)
+        ^String s (if (string? value) value (str value))
+        ^bytes buf (.get ascii-buf-tl)]
     (.reset digest)
-    (hex-string (.digest digest (.getBytes (str value) StandardCharsets/UTF_8)))))
+    (when-not (ascii-bytes-into-digest! digest s buf)
+      (.update digest (.getBytes s StandardCharsets/UTF_8)))
+    (hex-string (.digest digest))))
 
 (defn content-hash [content]
   (str "sha256:" (sha256 content)))

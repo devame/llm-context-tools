@@ -74,13 +74,23 @@
             :configured-path configured
             :target-path (some-> target-path str)}))))))
 
+(def ^:private file-store-cache
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- cached-file-store ^java.nio.file.FileStore [^Path path]
+  (let [k (str path)]
+    (or (.get file-store-cache k)
+        (let [fs (Files/getFileStore path)]
+          (.putIfAbsent file-store-cache k fs)
+          fs))))
+
 (defn status
   "Return usable bytes and configured reserve for generated writes."
   ([project config]
    (status project config nil))
   ([project config target]
    (let [path (probe-path project config target)
-         store (Files/getFileStore path)
+         store (cached-file-store path)
          usable (.getUsableSpace store)
          minimum (get-in config [:store :minimum-free-space-bytes])]
      {:probe-path (str path)

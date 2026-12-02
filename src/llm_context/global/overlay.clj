@@ -33,39 +33,8 @@
      :size size
      :modified-at (.toMillis (Files/getLastModifiedTime full (make-array LinkOption 0)))}))
 
-(defn- read-surviving-janet-inputs
-  [base-db {:keys [source-reader source-batch-reader]} tombstone-paths]
-  (when (or source-batch-reader source-reader)
-    (let [rels (->> (d/q '[:find ?path
-                           :where
-                           [?f :file/language :language/janet]
-                           [?f :file/path ?path]]
-                         base-db)
-                    (map first)
-                    (remove tombstone-paths)
-                    vec)
-          bytes-by-rel (if (seq rels)
-                         (if source-batch-reader
-                           (source-batch-reader rels)
-                           (into {}
-                                 (keep (fn [rel]
-                                         (when-let [b (source-reader rel)]
-                                           [rel b])))
-                                 rels))
-                         {})]
-      (keep (fn [rel]
-              (when-let [^bytes bytes (get bytes-by-rel rel)]
-                (let [{:keys [content]} (source/decode-utf8 bytes)]
-                  {:path (java.nio.file.Paths/get rel (make-array String 0))
-                   :relative-path rel
-                   :language :language/janet
-                   :content content
-                   :size (alength bytes)
-                   :modified-at 0})))
-            rels))))
-
 (defn- surviving-base-symbols [base-db tombstone-file-ids]
-  (let [rows (d/q '[:find ?id ?name ?qualified ?kind ?file-id ?platform ?proto
+  (let [rows (d/q '[:find ?id ?name ?qualified ?kind ?file-id ?platform ?proto ?priv
                     :where
                     [?s :symbol/id ?id]
                     [?s :symbol/name ?name]
@@ -74,11 +43,12 @@
                     [?s :symbol/file ?f]
                     [?f :file/id ?file-id]
                     [?s :symbol/platform ?platform]
-                    [(get-else $ ?s :symbol/protocol-name "") ?proto]]
+                    [(get-else $ ?s :symbol/protocol-name "") ?proto]
+                    [(get-else $ ?s :symbol/private? false) ?priv]]
                   base-db)]
     (->> rows
          (remove (fn [[_ _ _ _ file-id]] (contains? tombstone-file-ids file-id)))
-         (mapv (fn [[id name qualified kind file-id platform proto]]
+         (mapv (fn [[id name qualified kind file-id platform proto priv]]
                  (cond-> {:entity/type :entity.type/symbol
                           :symbol/id id
                           :symbol/name name
@@ -86,7 +56,34 @@
                           :symbol/kind kind
                           :symbol/file file-id
                           :symbol/platform platform}
-                   (seq proto) (assoc :symbol/protocol-name proto)))))))
+                   (seq proto) (assoc :symbol/protocol-name proto)
+                   (true? priv) (assoc :symbol/private? true)))))))
+
+(defn- janet-external-context
+  "Build `{:external-modules :external-exports}` from surviving Janet symbols in
+  the base database so overlay analysis avoids reading/re-parsing unchanged files."
+  [surviving-syms]
+  (let [janet-syms (filterv #(= :janet (:symbol/platform %)) surviving-syms)
+        modules (into {}
+                      (keep (fn [s]
+                              (when (= :symbol.kind/module (:symbol/kind s))
+                                [(:symbol/qualified-name s) s])))
+                      janet-syms)
+        mod-by-file (into {} (map (fn [[mname sym]] [(:symbol/file sym) mname])) modules)
+        exports (reduce (fn [acc s]
+                          (if (or (= :symbol.kind/module (:symbol/kind s))
+                                  (:symbol/private? s))
+                            acc
+                            (let [qn (:symbol/qualified-name s)
+                                  mname (or (get mod-by-file (:symbol/file s))
+                                            (let [idx (.lastIndexOf ^String qn "/")]
+                                              (when (pos? idx) (subs qn 0 idx))))]
+                              (if mname
+                                (assoc-in acc [mname (:symbol/name s)] s)
+                                acc))))
+                        {}
+                        janet-syms)]
+    {:external-modules modules :external-exports exports}))
 
 (defn- cross-boundary-inbound-edges
   "Synthesize exact edges from surviving base references whose qualified target
@@ -481,25 +478,25 @@
       (let [changed-inputs (mapv #(read-workspace-input ws-root %) parse-paths)
             has-janet? (some #(= :language/janet (:language %)) changed-inputs)
             has-clojure? (some #(contains? clj-kondo/clojure-languages (:language %)) changed-inputs)
-            janet-base-inputs (when has-janet?
-                                (read-surviving-janet-inputs
-                                 base-db
-                                 (:project base-handle)
-                                 tombstone-paths))
-            all-inputs (vec (concat changed-inputs janet-base-inputs))
-            surviving-syms (when has-clojure?
+            surviving-syms (when (or has-clojure? has-janet?)
                              (surviving-base-symbols base-db tombstone-file-ids))
-            clojure-external-syms (if surviving-syms
+            clojure-external-syms (if (and has-clojure? surviving-syms)
                                     (filterv #(contains? #{:clj :cljs} (:symbol/platform %))
                                              surviving-syms)
                                     [])
+            {:keys [external-modules external-exports]}
+            (if (and has-janet? surviving-syms)
+              (janet-external-context surviving-syms)
+              {})
             overlay-proj {:root ws-root
                           :root-str (str ws-root)
                           :state-dir (paths/overlay-state-dir data-dir repo-id ws-root)}
             _ (paths/ensure-dir-0700! (:state-dir overlay-proj))
             snapshot (project-analyzer/analyze
-                      overlay-proj all-inputs nil
+                      overlay-proj changed-inputs nil
                       {:external-symbols clojure-external-syms
+                       :external-modules external-modules
+                       :external-exports external-exports
                        :defer-finalization? true})
             parse-set (set parse-paths)
             outputs (filterv #(contains? parse-set (get-in % [:file :file/path]))

@@ -11,12 +11,12 @@
             [llm-context.model.ids :as ids]))
 
 (defn- edn-output
-  [{:keys [relative-path language content modified-at]}]
+  [{:keys [relative-path language content content-hash modified-at]}]
   {:file {:entity/type :entity.type/file
           :file/id (ids/file-id relative-path)
           :file/path relative-path
           :file/language language
-          :file/content-hash (ids/content-hash content)
+          :file/content-hash (or content-hash (ids/content-hash content))
           :file/size
           (alength
            (.getBytes ^String content
@@ -183,7 +183,9 @@
      files))))
 
 (defn fingerprint-outputs [outputs]
-  (mapv with-fingerprint outputs))
+  (if (> (count outputs) 16)
+    (vec (pmap with-fingerprint outputs))
+    (mapv with-fingerprint outputs)))
 
 (defn finalize-outputs
   "Canonicalize and fingerprint a complete output collection."
@@ -200,6 +202,7 @@
   ([project files progress]
    (analyze project files progress {}))
   ([project files progress {:keys [clojure-snapshot external-symbols
+                                   external-modules external-exports
                                    defer-finalization?]}]
   (let [files (vec files)
         clojure-files
@@ -209,7 +212,9 @@
         janet-future (when (seq janet-files)
                        (future
                          (let [started (System/nanoTime)
-                               snapshot (janet/analyze project janet-files)]
+                               snapshot (janet/analyze project janet-files
+                                                       {:external-modules external-modules
+                                                        :external-exports external-exports})]
                            {:snapshot snapshot
                             :elapsed-ms (/ (- (System/nanoTime) started) 1000000.0)})))
         clojure-phase

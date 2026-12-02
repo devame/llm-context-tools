@@ -255,9 +255,9 @@
        key-text (assoc :membership/key key-text))
      source-range-data)))
 
-(defn- aggregate-entities [file owner form {:keys [kind value]}]
-  (let [source-index (::source-index file)
-        source-range-data (source-range source-index form)
+(defn- aggregate-entities [file owner form {:keys [kind value]} explicit-range]
+  (let [source-range-data (or explicit-range
+                              (source-range (::source-index file) form))
         members (stable-members kind value)
         aggregate-id (ids/aggregate-id {:owner-id (:symbol/id owner)
                                         :kind kind})
@@ -313,6 +313,64 @@
           {}
           entities))
 
+(defn- header-namespace-context
+  "Read only leading forms up to the first `(ns ...)` declaration when sliced
+  def bodies actually use `::` auto-resolved keywords."
+  [content language acquired]
+  (let [input (reader-types/indexing-push-back-reader content)
+        options (read-options language)]
+    (binding [reader/*read-eval* false
+              reader/*data-readers*
+              (assoc reader/*data-readers* 'js #'read-js-literal)
+              reader/*default-data-reader-fn*
+              (fn [tag value] (tagged-literal tag value))]
+      (loop [seen 0]
+        (when (< seen 8)
+          (let [form (reader/read options input)]
+            (cond
+              (identical? eof form) nil
+              (namespace-form? form) (reader-context form {:namespace *ns* :aliases {}} acquired)
+              :else (recur (inc seen)))))))))
+
+(defn- sliced-aggregate-facts
+  "Parse only the exact byte ranges of eligible def/defonce owners instead of
+  re-parsing the entire file via tools.reader."
+  [content language source-index file eligible-owners]
+  (let [slices (mapv (fn [owner]
+                       (let [sb (long (:source/start-byte owner))
+                             eb (long (:source/end-byte owner))
+                             text (source/slice-bytes source-index sb eb)]
+                         [owner text (select-keys owner [:source/start-line :source/start-column
+                                                         :source/end-line :source/end-column
+                                                         :source/start-byte :source/end-byte])]))
+                     eligible-owners)
+        needs-ns? (some (fn [[_ ^String text _]] (.contains text "::")) slices)
+        acquired (volatile! #{})
+        options (read-options language)]
+    (try
+      (let [ns-ctx (when needs-ns?
+                     (header-namespace-context content language acquired))
+            ns-val (or (:namespace ns-ctx) *ns*)
+            aliases (or (:aliases ns-ctx) {})]
+        (binding [reader/*read-eval* false
+                  reader/*data-readers*
+                  (assoc reader/*data-readers* 'js #'read-js-literal)
+                  reader/*default-data-reader-fn*
+                  (fn [tag value] (tagged-literal tag value))
+                  *ns* ns-val
+                  reader/*alias-map* aliases]
+          (into []
+                (mapcat
+                 (fn [[owner text range-data]]
+                   (let [form (reader/read options (reader-types/indexing-push-back-reader text))]
+                     (when (and (definition-form? form)
+                                (= (:symbol/name owner) (str (second form))))
+                       (when-let [collection (literal-collection (definition-value form))]
+                         (aggregate-entities file owner form collection range-data))))))
+                slices)))
+      (finally
+        (release-reader-namespaces! acquired)))))
+
 (defn enrich-output
   "Add safe aggregate facts to one Clojure-family analyzer output. Reader or
   unsupported-form failures preserve the original output and add an
@@ -327,18 +385,34 @@
         output
         (try
           (let [content (:content file-source)
-                source-index (source/index content)
+                raw-si (:source-index file-source)
+                source-index (cond
+                               (delay? raw-si) @raw-si
+                               raw-si raw-si
+                               :else (source/index content))
                 file (assoc (:file output) ::source-index source-index)
+                eligible-owners (into [] (mapcat identity) (vals eligible-by-name))
+                all-ranged? (every? #(and (some? (:source/start-byte %))
+                                          (some? (:source/end-byte %))
+                                          (some? (:source/start-line %))
+                                          (some? (:source/end-line %))
+                                          (<= 0 (long (:source/start-byte %))
+                                              (long (:source/end-byte %))
+                                              (alength ^bytes (:bytes source-index))))
+                                    eligible-owners)
                 facts
-                (mapcat
-                 (fn [form]
-                   (when (definition-form? form)
-                     (when-let [owners (get eligible-by-name (str (second form)))]
-                       (when-let [collection (literal-collection
-                                              (definition-value form))]
-                         (mapcat #(aggregate-entities file % form collection)
-                                 owners)))))
-                 (top-level-forms content (:language file-source)))]
+                (if all-ranged?
+                  (sliced-aggregate-facts
+                   content (:language file-source) source-index file eligible-owners)
+                  (mapcat
+                   (fn [form]
+                     (when (definition-form? form)
+                       (when-let [owners (get eligible-by-name (str (second form)))]
+                         (when-let [collection (literal-collection
+                                                (definition-value form))]
+                           (mapcat #(aggregate-entities file % form collection nil)
+                                   owners)))))
+                   (top-level-forms content (:language file-source))))]
             (update output :entities into facts))
           (catch Throwable error
             (update output :diagnostics conj

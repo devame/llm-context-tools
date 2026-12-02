@@ -348,7 +348,11 @@
   "Return topic entities and exact owner-to-topic edges for resolved APIs.
   Dynamic or computed keys remain absent rather than becoming false topics."
   [file symbols references]
-  (let [symbols-by-id (into {} (map (juxt :symbol/id identity)) symbols)
+  (if (and (some? (:language file))
+           (not (contains? #{:language/clojurescript :language/clojure-common}
+                           (:language file))))
+    []
+    (let [symbols-by-id (into {} (map (juxt :symbol/id identity)) symbols)
         relevant?
         (boolean
          (some (fn [reference]
@@ -386,4 +390,4 @@
                (remove nil?)
                vec)
           (when-let [diagnostic (:diagnostic forms)]
-            {:diagnostic diagnostic}))))))
+            {:diagnostic diagnostic})))))))

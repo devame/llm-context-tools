@@ -1,7 +1,8 @@
 (ns llm-context.semantic.worker
   "Single-writer background consumer for durable LateOn jobs."
   (:refer-clojure :exclude [run!])
-  (:require [llm-context.graph.read :as graph-read]
+  (:require [datalevin.core :as d]
+            [llm-context.graph.read :as graph-read]
             [llm-context.semantic.document :as document]
             [llm-context.semantic.ingestion-plan :as ingestion-plan]
             [llm-context.semantic.index :as index]
@@ -82,22 +83,37 @@
          (= (select-keys expected attributes)
             (select-keys (first visible) attributes)))))
 
+(defn- await-until!
+  "Poll `fetch-fn` until `done?` holds or `deadline` expires, sleeping with
+  bounded exponential backoff starting at 25ms (capped by `max-poll-ms`)."
+  [worker deadline fetch-fn done? on-tick on-timeout]
+  (let [max-poll (max 1 (long (or (get-in worker [:settings :visibility-poll-ms]) 250)))
+        initial-poll (min max-poll 25)]
+    (loop [wait-ms initial-poll]
+      (when on-tick
+        (on-tick))
+      (let [value (fetch-fn)]
+        (cond
+          (done? value) value
+          (>= (now worker) deadline) (throw (on-timeout value))
+          :else
+          (do
+            (sleep! worker wait-ms)
+            (recur (min max-poll (* 2 wait-ms)))))))))
+
 (defn- await-generation! [worker generation]
   (let [deadline (+ (now worker)
                     (get-in worker [:settings :visibility-timeout-ms]))]
-    (loop []
-      (cond
-        (generation-visible? worker generation) true
-        (>= (now worker) deadline)
-        (throw
-         (ex-info "Timed out waiting for NextPlaid generation marker"
-                  {:type :semantic/visibility-timeout
-                   :retriable? true
-                   :index-generation generation}))
-        :else
-        (do
-          (sleep! worker (get-in worker [:settings :visibility-poll-ms]))
-          (recur))))))
+    (await-until!
+     worker deadline
+     #(generation-visible? worker generation)
+     true?
+     nil
+     (fn [_]
+       (ex-info "Timed out waiting for NextPlaid generation marker"
+                {:type :semantic/visibility-timeout
+                 :retriable? true
+                 :index-generation generation})))))
 
 (defn- create-generation! [worker]
   (let [generation (str (UUID/randomUUID))]
@@ -130,6 +146,8 @@
                          (and (seq indexed-records) (not inventory-valid?)))]
     (when invalidated?
       (invalidate-semantic-state! worker))
+    (when-let [fresh-atom (:fresh-index? worker)]
+      (reset! fresh-atom (boolean (:created? index-state))))
     (let [active-generation (if generation-valid?
                               generation
                               (create-generation! worker))]
@@ -212,7 +230,7 @@
   (with-graph-lock
     worker
     #(graph-read/semantic-pending-operation-counts
-      (store/database (:graph worker)) reconcile/provider)))
+      (store/semantic-database (:graph worker)) reconcile/provider)))
 
 (defn- ingestion-plan [worker]
   (let [settings (:settings worker)
@@ -271,18 +289,36 @@
                   {:at time :job-ids (set job-ids)}))))))
 
 (defn- documents-for-jobs [worker jobs]
-  (let [built (document/build-symbols
-               (:graph worker) (:project worker) (:settings worker)
-               (:semantic.job/file-id (first jobs))
-               (mapv :semantic.job/symbol-id jobs))]
-    (when-not (= :ready (:status built))
-      (throw
-       (ex-info "Source changed before semantic ingestion"
-                {:type :semantic/source-not-ready
-                 :retriable? true
-                 :file-id (:semantic.job/file-id (first jobs))
-                 :status (:status built)})))
-    (into {} (map (juxt :symbol-id identity)) (:documents built))))
+  (let [settings (:settings worker)
+        rev (:model-revision settings)
+        ver (:document-version settings)
+        cached (into {}
+                     (keep (fn [job]
+                             (let [sid (:semantic.job/symbol-id job)]
+                               (when-let [doc (reconcile/take-handoff-document
+                                               reconcile/provider sid
+                                               (:semantic.job/document-hash job)
+                                               rev ver)]
+                                 [sid doc]))))
+                     jobs)
+        missing-ids (into []
+                          (comp (map :semantic.job/symbol-id)
+                                (remove #(contains? cached %)))
+                          jobs)]
+    (if (empty? missing-ids)
+      cached
+      (let [built (document/build-symbols
+                   (:graph worker) (:project worker) settings
+                   (:semantic.job/file-id (first jobs))
+                   missing-ids)]
+        (when-not (= :ready (:status built))
+          (throw
+           (ex-info "Source changed before semantic ingestion"
+                    {:type :semantic/source-not-ready
+                     :retriable? true
+                     :file-id (:semantic.job/file-id (first jobs))
+                     :status (:status built)})))
+        (into cached (map (juxt :symbol-id identity)) (:documents built))))))
 
 (defn- validate-desired! [job desired]
   (when-not desired
@@ -371,6 +407,51 @@
      :provider-backpressure? backpressure?
      :error error}))
 
+(defn- retry-jobs! [worker jobs error]
+  (let [jobs (vec jobs)]
+    (if (empty? jobs)
+      []
+      (let [settings (:settings worker)
+            failed-at (now worker)
+            retriable? (not= false (:retriable? (ex-data error)))
+            provider-failure? (provider-failure? error)
+            backpressure? (provider-backpressure? error)
+            max-attempts (cond
+                           provider-failure? Long/MAX_VALUE
+                           retriable? (:max-attempts settings)
+                           :else 1)
+            err-msg (.getMessage ^Throwable error)
+            specs (mapv (fn [job]
+                          {:job-id (:semantic.job/id job)
+                           :lease-owner (:owner worker)
+                           :failed-at failed-at
+                           :available-at (+ failed-at (retry-delay settings (:semantic.job/attempts job)))
+                           :error err-msg
+                           :max-attempts max-attempts
+                           :consume-attempt? (not provider-failure?)})
+                        jobs)
+            results-by-id (with-graph-lock
+                            worker
+                            #(state/retry-jobs! (:graph worker) specs))]
+        (mapv (fn [job]
+                (let [r (get results-by-id (:semantic.job/id job))]
+                  (when (= :failed (:status r))
+                    (binding [*out* *err*]
+                      (println
+                       (pr-str
+                        {:event :semantic-terminal-failure
+                         :symbol-id (:semantic.job/symbol-id job)
+                         :file-id (:semantic.job/file-id job)
+                         :attempts (:attempts r)
+                         :timestamp failed-at
+                         :error err-msg}))))
+                  {:status (or (:status r) :superseded)
+                   :operation (:semantic.job/operation job)
+                   :provider-failure? provider-failure?
+                   :provider-backpressure? backpressure?
+                   :error error}))
+              jobs)))))
+
 (defn- safely [worker job f]
   (try
     (f)
@@ -389,7 +470,7 @@
              {:job job :desired desired})))
        jobs))
     (catch Throwable error
-      (mapv #(retry-job! worker % error) jobs))))
+      (retry-jobs! worker jobs error))))
 
 (def ^:private visible-attributes
   [:id :symbol-id :file-id :document-hash :model-revision
@@ -429,42 +510,32 @@
   [worker prepared predicate description]
   (let [jobs (mapv :job prepared)
         deadline (+ (now worker) (:visibility-timeout-ms (:settings worker)))]
-    (loop []
-      (renew-leases! worker jobs)
-      (let [visible (visible-documents worker prepared)]
-        (cond
-          (predicate visible) visible
-          (>= (now worker) deadline)
-          (throw
-           (ex-info (str "Timed out waiting for NextPlaid " description)
-                    {:type :semantic/visibility-timeout
-                     :retriable? true
-                     :symbol-count (count prepared)
-                     :visible-chunks (count visible)}))
-          :else
-          (do
-            (sleep! worker (:visibility-poll-ms (:settings worker)))
-            (recur)))))))
+    (await-until!
+     worker deadline
+     #(visible-documents worker prepared)
+     predicate
+     #(renew-leases! worker jobs)
+     (fn [visible]
+       (ex-info (str "Timed out waiting for NextPlaid " description)
+                {:type :semantic/visibility-timeout
+                 :retriable? true
+                 :symbol-count (count prepared)
+                 :visible-chunks (count visible)})))))
 
 (defn- await-provider-documents!
   [worker jobs documents description]
   (let [deadline (+ (now worker) (:visibility-timeout-ms (:settings worker)))]
-    (loop []
-      (renew-leases! worker jobs)
-      (let [visible (visible-provider-documents worker documents)]
-        (cond
-          (provider-documents-visible? visible documents) visible
-          (>= (now worker) deadline)
-          (throw
-           (ex-info (str "Timed out waiting for NextPlaid " description)
-                    {:type :semantic/visibility-timeout
-                     :retriable? true
-                     :provider-document-count (count documents)
-                     :visible-chunks (count visible)}))
-          :else
-          (do
-            (sleep! worker (:visibility-poll-ms (:settings worker)))
-            (recur)))))))
+    (await-until!
+     worker deadline
+     #(visible-provider-documents worker documents)
+     #(provider-documents-visible? % documents)
+     #(renew-leases! worker jobs)
+     (fn [visible]
+       (ex-info (str "Timed out waiting for NextPlaid " description)
+                {:type :semantic/visibility-timeout
+                 :retriable? true
+                 :provider-document-count (count documents)
+                 :visible-chunks (count visible)})))))
 
 (defn- ^ExecutorService upload-executor [worker threads]
   (when (> (long threads) 1)
@@ -557,27 +628,25 @@
                              (- (System/nanoTime) after-submit)))))))
          {:submit-nanos 0 :visibility-nanos 0}
          (partition-all threads batches))
-        job-ids (mapv :semantic.job/id jobs)
-        accepted-at (now worker)
-        accepted
-        (with-graph-lock
-          worker
-          #(state/mark-jobs-accepted!
-            (:graph worker) job-ids (:owner worker) accepted-at))]
-    (when-not (= (set job-ids) accepted)
-      (throw
-       (ex-info
-        "Semantic provider accepted work after one or more leases changed"
-        {:type :semantic/acceptance-lease-lost
-         :retriable? true
-         :submitted (count job-ids)
-         :accepted (count accepted)})))
-    {:accepted-documents (count accepted)
+        accepted-documents (count jobs)]
+    {:accepted-documents accepted-documents
      :submit-nanos submit-nanos
      :visibility-nanos visibility-nanos}))
 
 (defn- utf8-size [value]
   (alength (.getBytes ^String value StandardCharsets/UTF_8)))
+
+(defn- skip-initial-visibility? [worker prepared]
+  (when-let [fresh-atom (:fresh-index? worker)]
+    (when @fresh-atom
+      (let [sem-db (store/semantic-database (:graph worker))]
+        (every? (fn [{:keys [job]}]
+                  (and (zero? (long (:semantic.job/attempts job 0)))
+                       (nil? (d/entid sem-db
+                                      [:semantic.indexed/id
+                                       (state/indexed-id reconcile/provider
+                                                         (:semantic.job/symbol-id job))]))))
+                prepared)))))
 
 (defn- process-upsert-batch! [worker jobs plan]
   (let [prepare-start (System/nanoTime)
@@ -614,20 +683,29 @@
       (try
         (let [jobs (mapv :job prepared)
               _ (renew-leases! worker jobs)
-              visible (visible-documents worker prepared)
-              visible-by-symbol (group-by :symbol-id visible)
+              skip-vis? (skip-initial-visibility? worker prepared)
+              visible (if skip-vis?
+                        []
+                        (visible-documents worker prepared))
+              visible-by-symbol (if (seq visible)
+                                  (group-by :symbol-id visible)
+                                  {})
               {:keys [reusable replacements]}
-              (reduce
-               (fn [acc entry]
-                 (if (desired-visible? visible-by-symbol (:desired entry))
-                   (update acc :reusable conj entry)
-                   (update acc :replacements conj entry)))
-               {:reusable [] :replacements []}
-               prepared)
+              (if skip-vis?
+                {:reusable [] :replacements prepared}
+                (reduce
+                 (fn [acc entry]
+                   (if (desired-visible? visible-by-symbol (:desired entry))
+                     (update acc :reusable conj entry)
+                     (update acc :replacements conj entry)))
+                 {:reusable [] :replacements []}
+                 prepared))
               replacement-jobs (mapv :job replacements)
               symbols (mapv (comp :symbol-id :desired) replacements)
               delete-start (System/nanoTime)
-              delete-targets (filterv #(contains? visible-by-symbol %) symbols)
+              delete-targets (if (empty? visible-by-symbol)
+                               []
+                               (filterv #(contains? visible-by-symbol %) symbols))
               _ (when (seq delete-targets)
                   (index/delete-symbols! (:client worker) delete-targets)
                   (await-documents! worker replacements empty?
@@ -680,7 +758,7 @@
                 backpressure? (provider-backpressure? error)]
             {:results
              (into immediate
-                   (mapv #(retry-job! worker (:job %) error) prepared))
+                   (retry-jobs! worker (mapv :job prepared) error))
              :metrics
              (merge base-metrics
                     {:submitted-documents 0 :submitted-chunks 0
@@ -744,24 +822,18 @@
             present-ids (vec (distinct (keep :symbol-id visible)))]
         (when (seq present-ids)
           (index/delete-symbols! (:client worker) present-ids)
-          (let [settings (:settings worker)
-                deadline (+ (now worker) (:visibility-timeout-ms settings))]
-            (loop []
-              (renew-leases! worker deletes)
-              (let [remaining (visible-symbol-chunks worker present-ids)]
-                (cond
-                  (empty? remaining) nil
-                  (>= (now worker) deadline)
-                  (throw
-                   (ex-info "Timed out waiting for NextPlaid batched deletion"
-                            {:type :semantic/visibility-timeout
-                             :retriable? true
-                             :symbol-count (count present-ids)
-                             :visible-chunks (count remaining)}))
-                  :else
-                  (do
-                    (sleep! worker (:visibility-poll-ms settings))
-                    (recur))))))))
+          (let [deadline (+ (now worker) (:visibility-timeout-ms (:settings worker)))]
+            (await-until!
+             worker deadline
+             #(visible-symbol-chunks worker present-ids)
+             empty?
+             #(renew-leases! worker deletes)
+             (fn [remaining]
+               (ex-info "Timed out waiting for NextPlaid batched deletion"
+                        {:type :semantic/visibility-timeout
+                         :retriable? true
+                         :symbol-count (count present-ids)
+                         :visible-chunks (count remaining)}))))))
       (let [completed-at (now worker)
             completions
             (mapv (fn [job]
@@ -780,7 +852,7 @@
                  :operation (:semantic.job/operation job)})
               deletes))
       (catch Throwable error
-        (mapv #(retry-job! worker % error) deletes)))))
+        (retry-jobs! worker deletes error)))))
 
 (defn process-once!
   "Lease and synchronously process one bounded job batch."
@@ -834,15 +906,11 @@
               (into (:results upsert-result)
                     (concat
                      (process-delete-batch! worker deletes)
-                     (map (fn [job]
-                            (retry-job!
-                             worker job
-                             (ex-info "Unknown semantic job operation"
-                                      {:type :semantic/invalid-job
-                                       :retriable? false
-                                       :operation
-                                       (:semantic.job/operation job)})))
-                          invalid)))
+                     (retry-jobs!
+                      worker invalid
+                      (ex-info "Unknown semantic job operation"
+                               {:type :semantic/invalid-job
+                                :retriable? false}))))
               backpressure-error
               (some #(when (:provider-backpressure? %) (:error %)) results)
               _ (when backpressure-error
@@ -978,6 +1046,7 @@
     :last-health-at (atom 0)
     :last-renewed (atom {:at nil :job-ids #{}})
     :executor (atom nil)
+    :fresh-index? (atom false)
     :storage-guard
     (when (and project config)
       (storage/operation-guard project config :semantic-indexing

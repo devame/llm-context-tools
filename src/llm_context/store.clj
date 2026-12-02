@@ -15,6 +15,10 @@
 
 (defprotocol GraphStore
   (database [store] "Return an immutable database value for querying.")
+  (semantic-connection [store]
+    "Return the Datalevin connection storing operational semantic state.")
+  (semantic-database [store]
+    "Return an immutable operational semantic database value for querying.")
   (transact! [store entities] "Validate and transact canonical graph entities.")
   (replace-all! [store entities] [store entities options]
     "Replace the complete graph in bounded, dependency-ordered transactions.")
@@ -579,20 +583,21 @@
   "Remove queue, indexed-record, dirty-marker, and watermark entities before
   rebuilding a versioned semantic index. Canonical graph facts are untouched."
   [store]
-  (reduce
-   (fn [removed identity-attribute]
-     ;; Identity attributes are unique and indexed. Traverse the AVE index
-     ;; directly so reset cost is proportional to semantic operational state,
-     ;; independent of Datalog planning and canonical graph cardinality.
-     (let [eids (mapv :e (d/datoms (database store)
-                                   :ave identity-attribute))]
-       (doseq [batch (partition-all 1000 eids)]
-         (d/transact! (:connection store)
-                      (mapv (fn [eid] [:db/retractEntity eid]) batch)))
-       (+ removed (count eids))))
-   0
-   [:semantic.dirty/id :semantic.job/id
-    :semantic.indexed/id :semantic.watermark/id]))
+  (let [sem-conn (semantic-connection store)
+        sem-db (d/db sem-conn)]
+    (reduce
+     (fn [removed identity-attribute]
+       ;; Identity attributes are unique and indexed. Traverse the AVE index
+       ;; directly so reset cost is proportional to semantic operational state,
+       ;; independent of Datalog planning and canonical graph cardinality.
+       (let [eids (mapv :e (d/datoms sem-db :ave identity-attribute))]
+         (doseq [batch (partition-all 1000 eids)]
+           (d/transact! sem-conn
+                        (mapv (fn [eid] [:db/retractEntity eid]) batch)))
+         (+ removed (count eids))))
+     0
+     [:semantic.dirty/id :semantic.job/id
+      :semantic.indexed/id :semantic.watermark/id])))
 
 (defn- file-retraction-plan [db file-id]
   (let [symbols (d/q '[:find [?symbol ...]
@@ -814,6 +819,102 @@
                   (+ weight entity-weight))))
        [batch nil weight]))))
 
+(defn- build-batch-tx
+  "Build upsert datoms for `batch` using mutable `ident->eid` and `eid->ident-val`
+  HashMaps so unchanged skips and cross-batch refs avoid repeated Datalog and
+  pull-many roundtrips."
+  [^java.util.HashMap ident->eid ^java.util.HashMap eid->ident-val
+   db batch prederived?]
+  (let [existing-eids
+        (if (.isEmpty ident->eid)
+          {}
+          (persistent!
+           (reduce (fn [acc entity]
+                     (let [ident (entity-identity entity)]
+                       (if-let [eid (.get ident->eid ident)]
+                         (assoc! acc ident eid)
+                         acc)))
+                   (transient {})
+                   batch)))
+        [entities-to-write stale-attributes]
+        (if (empty? existing-eids)
+          [batch nil]
+          (let [attributes (attributes-by-eid db (vals existing-eids))
+                missing-ref-eids
+                (let [missing (java.util.HashSet.)]
+                  (doseq [pairs (vals attributes)
+                          [attribute value] pairs
+                          :when (and (contains? reference-attributes attribute)
+                                     (not (.containsKey eid->ident-val value)))]
+                    (.add missing value))
+                  (vec missing))
+                _ (when (seq missing-ref-eids)
+                    (doseq [entity (d/pull-many db identity-pull missing-ref-eids)]
+                      (when-let [[_ val] (entity-identity entity)]
+                        (.put eid->ident-val (:db/id entity) val))))
+                unchanged
+                (into #{}
+                      (keep
+                       (fn [entity]
+                         (let [identity (entity-identity entity)]
+                           (when-let [eid (get existing-eids identity)]
+                             (let [desired (desired-attribute-datoms entity prederived?)
+                                   stored (into #{}
+                                                (map (fn [[attribute value]]
+                                                       [attribute
+                                                        (if (contains? reference-attributes attribute)
+                                                          (or (.get eid->ident-val value)
+                                                              ::unresolved-reference)
+                                                          value)]))
+                                                (get attributes eid))]
+                               (when (= desired stored)
+                                 identity))))))
+                      batch)
+                changed (remove #(contains? unchanged (entity-identity %)) batch)]
+            [changed (stale-attribute-tx changed existing-eids attributes prederived?)]))
+        tempid->ident (java.util.ArrayList.)
+        batch-ids (java.util.HashMap.)
+        _ (loop [s (seq entities-to-write)
+                 idx (int 1)]
+            (when s
+              (let [entity (first s)
+                    ident (entity-identity entity)]
+                (if-let [eid (or (get existing-eids ident)
+                                 (.get ident->eid ident))]
+                  (.put batch-ids ident eid)
+                  (let [tid (long (- idx))]
+                    (.put batch-ids ident tid)
+                    (.add tempid->ident [tid ident])))
+                (recur (next s) (unchecked-inc-int idx)))))
+        ref (fn [attribute value]
+              (let [k [attribute value]]
+                (or (.get batch-ids k)
+                    (.get ident->eid k)
+                    k)))
+        assertions
+        (mapv
+         (fn [entity]
+           (cond-> (assoc entity :db/id (.get batch-ids (entity-identity entity)))
+             (:symbol/file entity) (update :symbol/file #(ref :file/id %))
+             (:edge/from entity) (update :edge/from #(ref :symbol/id %))
+             (:edge/to entity)
+             (update :edge/to
+                     #(ref (if (str/starts-with? % "topic:")
+                             :topic/id :symbol/id) %))
+             (:reference/symbol entity)
+             (update :reference/symbol #(ref :symbol/id %))
+             (:effect/symbol entity) (update :effect/symbol #(ref :symbol/id %))
+             (:aggregate/owner entity)
+             (update :aggregate/owner #(ref :symbol/id %))
+             (:aggregate/file entity)
+             (update :aggregate/file #(ref :file/id %))
+             (:membership/aggregate entity)
+             (update :membership/aggregate #(ref :aggregate/id %))))
+         entities-to-write)
+        tx (vec (concat stale-attributes assertions))
+        unchanged-count (- (count batch) (count entities-to-write))]
+    [tx entities-to-write unchanged-count (vec tempid->ident)]))
+
 (defn- transact-upsert-batches!
   ([connection entities existing-identity-index batch-size
     max-transaction-weight before-transaction on-progress]
@@ -821,7 +922,12 @@
                              max-transaction-weight before-transaction on-progress false))
   ([connection entities existing-identity-index batch-size
     max-transaction-weight before-transaction on-progress prederived?]
-   (let [total (count entities)]
+   (let [total (count entities)
+         ident->eid (java.util.HashMap.)
+         eid->ident-val (java.util.HashMap.)]
+     (doseq [[ident eid] existing-identity-index]
+       (.put ident->eid ident eid)
+       (.put eid->ident-val eid (second ident)))
      (loop [remaining (seq entities)
             completed 0
             written 0
@@ -831,20 +937,9 @@
                (take-weighted-batch remaining batch-size
                                     max-transaction-weight prederived?)
                db (d/db connection)
-               existing-eids
-               (select-keys existing-identity-index
-                            (map entity-identity batch))
-               attributes (attributes-by-eid db (vals existing-eids))
-               unchanged (unchanged-identities db batch existing-eids
-                                               attributes prederived?)
-               changed-batch
-               (remove #(contains? unchanged (entity-identity %)) batch)
-               stale-attributes
-               (stale-attribute-tx changed-batch existing-eids attributes prederived?)
-               assertions (entities->tx* db changed-batch #{} existing-eids prederived?)
-               tx (vec (concat stale-attributes assertions))
+               [tx changed-batch batch-skipped tempid->ident]
+               (build-batch-tx ident->eid eid->ident-val db batch prederived?)
                batch-written (count changed-batch)
-               batch-skipped (count unchanged)
                submitted-transaction-weight
                (when on-progress
                  (reduce + 0 (map #(entity-transaction-weight % prederived?) changed-batch)))
@@ -856,7 +951,13 @@
                (before-transaction {:phase :upsert
                                     :completed completed :total total
                                     :written written :skipped skipped}))
-             (d/transact! connection tx))
+             (let [report (d/transact! connection tx)
+                   tempids (:tempids report)]
+               (when (seq tempids)
+                 (doseq [[tid ident] tempid->ident]
+                   (when-let [real-eid (get tempids tid)]
+                     (.put ident->eid ident real-eid)
+                     (.put eid->ident-val real-eid (second ident)))))))
            (when on-progress
              (on-progress {:phase :upsert
                            :completed next-completed :total total
@@ -1073,9 +1174,34 @@
         stats-tx (incremental-corpus-stats-tx db snapshot file entities)]
     (vec (concat retractions stale-attributes assertions stats-tx))))
 
-(defrecord DatalevinStore [connection path]
+(defn with-batched-sync!
+  "Temporarily enable `:nosync` on the canonical LMDB env during multi-write
+  batches and flush a single `sync` at the end."
+  [store f]
+  (let [db (database store)
+        nosync-lmdb
+        (try
+          (let [store-obj (db-store-obj db)]
+            (when (instance? datalevin.storage.Store store-obj)
+              (when-let [lmdb (.-lmdb ^datalevin.storage.Store store-obj)]
+                (when-not (contains? (set (dl-iface/get-env-flags lmdb)) :nosync)
+                  (dl-iface/set-env-flags lmdb [:nosync] true)
+                  lmdb))))
+          (catch Throwable _ nil))]
+    (try
+      (f)
+      (finally
+        (when nosync-lmdb
+          (try
+            (dl-iface/set-env-flags nosync-lmdb [:nosync] false)
+            (dl-iface/sync nosync-lmdb 1)
+            (catch Throwable _)))))))
+
+(defrecord DatalevinStore [connection semantic-connection path]
   GraphStore
   (database [_] (d/db connection))
+  (semantic-connection [_] semantic-connection)
+  (semantic-database [_] (d/db semantic-connection))
 
   (transact! [this entities]
     (doseq [entity entities]
@@ -1121,45 +1247,32 @@
           ordered (vec (dependency-order derived))
           asserted-identities (set (map entity-identity ordered))
           existing-identity-index
-          (canonical-identity-index (d/db connection))
-          nosync-lmdb
-          (try
-            (let [store-obj (db-store-obj (d/db connection))]
-              (when (instance? datalevin.storage.Store store-obj)
-                (when-let [lmdb (.-lmdb ^datalevin.storage.Store store-obj)]
-                  (when-not (contains? (set (dl-iface/get-env-flags lmdb)) :nosync)
-                    (dl-iface/set-env-flags lmdb [:nosync] true)
-                    lmdb))))
-            (catch Throwable _ nil))]
+          (canonical-identity-index (d/db connection))]
       (with-canonical-write!
        connection
        (fn []
-         (try
-           ;; Upsert first. This restores any identities lost by an interrupted
-           ;; earlier replacement and is safe to repeat after every committed batch.
-           (transact-upsert-batches! connection ordered existing-identity-index
-                                     batch-size
-                                     max-transaction-weight before-transaction
-                                     on-progress true)
-           ;; Compute removals only after the desired snapshot has landed. A retry
-           ;; can therefore never mistake an as-yet-unrestored desired identity for
-           ;; stale data.
-           (let [stale (keep (fn [[identity eid]]
-                               (when-not (contains? asserted-identities identity)
-                                 eid))
-                             existing-identity-index)]
-             (transact-stale-cleanup-batches! connection stale batch-size
-                                              before-transaction on-progress))
-           (let [stats (lexical/build-corpus-stats (entities->lexical-records ordered))]
-             (d/transact! connection
-                          [{:llm-context/meta-key corpus-stats-meta-key
-                            :llm-context/corpus-stats (pr-str stats)}]))
-           (finally
-             (when nosync-lmdb
-               (try
-                 (dl-iface/set-env-flags nosync-lmdb [:nosync] false)
-                 (dl-iface/sync nosync-lmdb 1)
-                 (catch Throwable _)))))))
+         (with-batched-sync!
+          this
+          (fn []
+            ;; Upsert first. This restores any identities lost by an interrupted
+            ;; earlier replacement and is safe to repeat after every committed batch.
+            (transact-upsert-batches! connection ordered existing-identity-index
+                                      batch-size
+                                      max-transaction-weight before-transaction
+                                      on-progress true)
+            ;; Compute removals only after the desired snapshot has landed. A retry
+            ;; can therefore never mistake an as-yet-unrestored desired identity for
+            ;; stale data.
+            (let [stale (keep (fn [[identity eid]]
+                                (when-not (contains? asserted-identities identity)
+                                  eid))
+                              existing-identity-index)]
+              (transact-stale-cleanup-batches! connection stale batch-size
+                                               before-transaction on-progress))
+            (let [stats (lexical/build-corpus-stats (entities->lexical-records ordered))]
+              (d/transact! connection
+                           [{:llm-context/meta-key corpus-stats-meta-key
+                             :llm-context/corpus-stats (pr-str stats)}]))))))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (replace-file! [this file entities]
@@ -1203,10 +1316,12 @@
           _ (validate-identities! all-entities)
           _ (validate-relationships! db all-entities false old-symbol-ids)
           graph-tx (file-replacement-tx db file entities)
-          markers (dirty-marker-tx db dirty-markers)]
+          markers (dirty-marker-tx (d/db semantic-connection) dirty-markers)]
       (with-canonical-write!
        connection
-       #(d/transact! connection (vec (concat graph-tx markers))))
+       #(d/transact! connection graph-tx))
+      (when (seq markers)
+        (d/transact! semantic-connection (vec markers)))
       (when-let [c (:corpus-stats-cache this)] (reset! c nil))))
 
   (delete-file! [this file-id]
@@ -1233,30 +1348,25 @@
           graph-tx (cond-> owned
                      file (conj [:db/retractEntity file])
                      (and (seq stats-tx) (or file (seq owned))) (into stats-tx))
-          marker-tx (dirty-marker-tx db dirty-markers)
-          tx (vec (concat graph-tx marker-tx))]
-      (when (seq tx)
-        (with-canonical-write! connection #(d/transact! connection tx))
-        (when-let [c (:corpus-stats-cache this)] (reset! c nil)))))
+          marker-tx (dirty-marker-tx (d/db semantic-connection) dirty-markers)]
+      (when (seq graph-tx)
+        (with-canonical-write! connection #(d/transact! connection graph-tx))
+        (when-let [c (:corpus-stats-cache this)] (reset! c nil)))
+      (when (seq marker-tx)
+        (d/transact! semantic-connection (vec marker-tx)))))
 
   (prune-orphan-topics! [_]
     (let [db (d/db connection)
-          topics (set (d/q '[:find [?topic ...]
-                             :where [?topic :topic/id _]]
-                           db))
-          referenced
-          (set (d/q '[:find [?topic ...]
-                      :where
-                      [?topic :topic/id _]
-                      [?edge :edge/to ?topic]]
-                    db))
-          topics (remove referenced topics)]
-      (when (seq topics)
+          topic-eids (mapv :e (d/datoms db :ave :topic/id))
+          orphans (filterv (fn [eid]
+                             (empty? (d/datoms db :vae :edge/to eid)))
+                           topic-eids)]
+      (when (seq orphans)
         (with-canonical-write!
          connection
          #(d/transact! connection
-                       (mapv (fn [topic] [:db/retractEntity topic]) topics))))
-      (count topics)))
+                       (mapv (fn [eid] [:db/retractEntity eid]) orphans))))
+      (count orphans)))
 
   (query [_ query-form inputs]
     (apply d/q query-form (d/db connection) inputs))
@@ -1267,22 +1377,32 @@
       (.remove canonical-versions store-obj)
       (doseq [f (.values close-hooks)]
         (try (f store-obj) (catch Throwable _ nil))))
-    (d/close connection)))
+    (try
+      (d/close connection)
+      (finally
+        (when semantic-connection
+          (d/close semantic-connection))))))
 
 (defn database-path ^Path
   [{:keys [^Path root]} config]
   (.normalize (.resolve root ^String (get-in config [:store :path]))))
 
-(def ^:private verification-identity-attributes
-  (into canonical-identity-attributes
-        [:llm-context/meta-key :semantic.dirty/id :semantic.job/id
-         :semantic.indexed/id :semantic.watermark/id]))
+(defn semantic-database-path ^Path
+  [^Path path]
+  (.normalize (.resolveSibling path (str (.getFileName path) "-semantic"))))
 
-(defn- identity-counts [db]
+(def ^:private canonical-verification-attributes
+  (conj canonical-identity-attributes :llm-context/meta-key))
+
+(def ^:private semantic-verification-attributes
+  [:semantic.dirty/id :semantic.job/id
+   :semantic.indexed/id :semantic.watermark/id])
+
+(defn- identity-counts [db attributes]
   (into (sorted-map)
         (map (fn [attribute]
                [attribute (long (d/count-datoms db nil attribute nil))]))
-        verification-identity-attributes))
+        attributes))
 
 (defn- write-artifact-marker! [^Path artifact suffix payload]
   (let [marker (.resolveSibling artifact
@@ -1296,52 +1416,60 @@
 (defn- open-compatible-conn
   "Open a Datalevin connection, preserving prior indexed attributes on
   pre-existing databases while registering any newly added schema attributes."
-  [^Path path]
-  (if-not (Files/exists (.resolve path "data.mdb") (make-array LinkOption 0))
-    (d/get-conn (str path) schema/datalevin-schema)
-    (let [connection (d/get-conn (str path))
-          reopen?
-          (try
-            (let [existing (d/schema connection)
-                  patch (reduce-kv
-                         (fn [acc attr props]
-                           (if-let [cur (get existing attr)]
-                             (let [compat (cond-> props
-                                            (not (:db/noindex cur))
-                                            (dissoc :db/noindex))]
-                               (if (not= (select-keys cur (keys compat)) compat)
-                                 (assoc acc attr compat)
-                                 acc))
-                             (assoc acc attr props)))
-                         {}
-                         schema/datalevin-schema)]
-              (when (seq patch)
-                (d/update-schema connection patch))
-              (boolean (some (comp :db/fulltext val) patch)))
-            (catch Throwable error
-              (d/close connection)
-              (throw error)))]
-      (if reopen?
-        (do
-          (d/close connection)
-          (d/get-conn (str path)))
-        connection))))
+  ([^Path path]
+   (open-compatible-conn path schema/canonical-datalevin-schema))
+  ([^Path path schema-map]
+   (if-not (Files/exists (.resolve path "data.mdb") (make-array LinkOption 0))
+     (d/get-conn (str path) schema-map)
+     (let [connection (d/get-conn (str path))
+           reopen?
+           (try
+             (let [existing (d/schema connection)
+                   patch (reduce-kv
+                          (fn [acc attr props]
+                            (if-let [cur (get existing attr)]
+                              (let [compat (cond-> props
+                                             (not (:db/noindex cur))
+                                             (dissoc :db/noindex))]
+                                (if (not= (select-keys cur (keys compat)) compat)
+                                  (assoc acc attr compat)
+                                  acc))
+                              (assoc acc attr props)))
+                          {}
+                          schema-map)]
+               (when (seq patch)
+                 (d/update-schema connection patch))
+               (boolean (some (comp :db/fulltext val) patch)))
+             (catch Throwable error
+               (d/close connection)
+               (throw error)))]
+       (if reopen?
+         (do
+           (d/close connection)
+           (d/get-conn (str path)))
+         connection)))))
 
 (defn compact-copy!
   "Create a provider-native compact Datalevin copy and verify its graph
   metadata and canonical/operational identity counts. The destination must not
   exist and is never activated or deleted by this operation."
-  [{:keys [connection path]} destination]
+  [{:keys [connection semantic-connection path]} destination]
   (let [source (.normalize (.toAbsolutePath ^Path path))
-        destination (.normalize (.toAbsolutePath ^Path destination))]
+        sem-source (semantic-database-path source)
+        destination (.normalize (.toAbsolutePath ^Path destination))
+        sem-destination (semantic-database-path destination)]
     (when (or (= source destination)
               (.startsWith destination source)
-              (.startsWith source destination))
+              (.startsWith source destination)
+              (= sem-source sem-destination)
+              (.startsWith sem-destination sem-source)
+              (.startsWith sem-source sem-destination))
       (throw (ex-info "Compact-copy destination must be separate from the live database"
                       {:exit-code 2 :type :store/unsafe-copy-destination
                        :source-path (str source)
                        :copy-path (str destination)})))
-    (when (Files/exists destination (make-array LinkOption 0))
+    (when (or (Files/exists destination (make-array LinkOption 0))
+              (Files/exists sem-destination (make-array LinkOption 0)))
       (throw (ex-info "Compact-copy destination already exists"
                       {:exit-code 2 :type :store/copy-destination-exists
                        :copy-path (str destination)})))
@@ -1349,30 +1477,41 @@
       (Files/createDirectories
        parent (make-array java.nio.file.attribute.FileAttribute 0)))
     (let [source-db (d/db connection)
+          source-sem-db (d/db semantic-connection)
           source-metadata
           (some-> (d/q '[:find (pull ?meta [*]) .
                          :where [?meta :llm-context/meta-key "analysis-format"]]
                        source-db)
                   (dissoc :db/id))
-          source-counts (identity-counts source-db)]
+          source-counts (merge (identity-counts source-db canonical-verification-attributes)
+                               (identity-counts source-sem-db semantic-verification-attributes))]
       (try
         (d/copy source-db (str destination) true)
+        (d/copy source-sem-db (str sem-destination) true)
         (catch Throwable error
           (throw (ex-info "Datalevin compact copy failed; partial destination was retained"
                           {:exit-code 1 :type :store/compact-copy-failed
                            :source-path (str source)
                            :copy-path (str destination)}
                           error))))
-      (let [copied-connection (open-compatible-conn destination)]
+      (let [copied-connection (open-compatible-conn destination schema/canonical-datalevin-schema)
+            copied-sem-connection
+            (try
+              (open-compatible-conn sem-destination schema/semantic-datalevin-schema)
+              (catch Throwable error
+                (d/close copied-connection)
+                (throw error)))]
         (try
           (let [copied-db (d/db copied-connection)
+                copied-sem-db (d/db copied-sem-connection)
                 copied-metadata
                 (some-> (d/q '[:find (pull ?meta [*]) .
                                :where
                                [?meta :llm-context/meta-key "analysis-format"]]
                              copied-db)
                         (dissoc :db/id))
-                copied-counts (identity-counts copied-db)
+                copied-counts (merge (identity-counts copied-db canonical-verification-attributes)
+                                     (identity-counts copied-sem-db semantic-verification-attributes))
                 verified? (and (= source-metadata copied-metadata)
                                (= source-counts copied-counts))
                 result {:source-path (str source)
@@ -1398,7 +1537,10 @@
                      :artifact/path (str destination)
                      :artifact/created-at (System/currentTimeMillis)})))
           (finally
-            (d/close copied-connection)))))))
+            (try
+              (d/close copied-connection)
+              (finally
+                (d/close copied-sem-connection)))))))))
 
 (defn- move-directory! [^Path source ^Path target]
   (try
@@ -1418,7 +1560,7 @@
   (let [path (database-path project config)]
     (if-not (Files/exists path (make-array LinkOption 0))
       {:status :absent}
-      (let [connection (open-compatible-conn path)
+      (let [connection (open-compatible-conn path schema/canonical-datalevin-schema)
             metadata
             (try
               (d/q '[:find (pull ?meta [*]) .
@@ -1460,19 +1602,51 @@
                :artifact/path (str archive)
                :artifact/created-at (System/currentTimeMillis)})}))))))
 
+(defn- migrate-legacy-semantic-state!
+  "One-time migration copying pre-split `:semantic.*` operational entities from
+  an older canonical DB into the separate semantic DB, then retracting them."
+  [connection semantic-connection]
+  (when (contains? (d/schema connection) :semantic.dirty/id)
+    (let [db (d/db connection)
+          eids (vec (mapcat (fn [attr] (map :e (d/datoms db :ave attr)))
+                            semantic-verification-attributes))]
+      (when (seq eids)
+        (doseq [batch (partition-all 500 eids)]
+          (let [entities (mapv #(dissoc % :db/id)
+                               (d/pull-many db '[*] (vec batch)))]
+            (when (seq entities)
+              (d/transact! semantic-connection entities))))
+        (doseq [batch (partition-all 1000 eids)]
+          (d/transact! connection
+                       (mapv (fn [eid] [:db/retractEntity eid]) batch)))))))
+
 (defn open
   "Open the embedded Datalevin database configured for a project."
   [project config]
-  (let [path (database-path project config)]
+  (let [path (database-path project config)
+        sem-path (semantic-database-path path)
+        fresh-sem? (not (Files/exists (.resolve sem-path "data.mdb") (make-array LinkOption 0)))]
     (Files/createDirectories path (make-array java.nio.file.attribute.FileAttribute 0))
-    (let [connection (open-compatible-conn path)]
+    (Files/createDirectories sem-path (make-array java.nio.file.attribute.FileAttribute 0))
+    (let [connection (open-compatible-conn path schema/canonical-datalevin-schema)
+          semantic-connection
+          (try
+            (open-compatible-conn sem-path schema/semantic-datalevin-schema)
+            (catch Throwable error
+              (d/close connection)
+              (throw error)))]
       (try
+        (when fresh-sem?
+          (migrate-legacy-semantic-state! connection semantic-connection))
         (backfill-symbol-search-index! connection)
         (register-store-version! connection)
-        (assoc (->DatalevinStore connection path)
+        (assoc (->DatalevinStore connection semantic-connection path)
                :corpus-stats-cache (atom nil))
         (catch Throwable error
-          (d/close connection)
+          (try
+            (d/close connection)
+            (finally
+              (d/close semantic-connection)))
           (throw error))))))
 
 (defmacro with-store [[binding project config] & body]

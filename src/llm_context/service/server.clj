@@ -92,11 +92,27 @@
          (+ (long (or (:update-timeout-ms settings) 0))
             (long (or (:visibility-timeout-ms settings) 0))))))
 
+(def ^:private health-persist-interval-ms 1000)
+
+(defn- persist-health-debounced! [project runtime-state snapshot]
+  (if-let [last-atom (:last-health-persist runtime-state)]
+    (let [now (long (or (:observed-at snapshot) (System/currentTimeMillis)))
+          state (:state snapshot)
+          prev @last-atom]
+      (if (and prev
+               (= state (:state prev))
+               (< (- now (long (:at prev))) health-persist-interval-ms))
+        snapshot
+        (let [persisted (health/persist! project snapshot)]
+          (reset! last-atom {:at now :state state})
+          persisted)))
+    (health/persist! project snapshot)))
+
 (defn- with-health [status runtime-state]
   (let [snapshot (health/semantic-health status (System/currentTimeMillis)
                                          (stall-window-ms runtime-state))
         snapshot (if-let [project (:project runtime-state)]
-                   (health/persist! project snapshot)
+                   (persist-health-debounced! project runtime-state snapshot)
                    snapshot)
         result (assoc status :health snapshot)]
     result))
@@ -110,8 +126,8 @@
             status (assoc baseline
                           :runtime (runtime-view runtime-state)
                           :analysis-progress (:analysis-progress runtime-state))]
-        (health/persist!
-         project
+        (persist-health-debounced!
+         project runtime-state
          (health/semantic-health status (System/currentTimeMillis)
                                  (stall-window-ms runtime-state))))
       (catch Throwable error
@@ -769,7 +785,8 @@
                                (if (get-in settings [:service :watch])
                                  :starting :disabled)
                                :analysis-progress
-                               (analysis-progress/snapshot progress-state)})
+                               (analysis-progress/snapshot progress-state)
+                               :last-health-persist (atom nil)})
           worker-state (atom nil)]
       (with-open [service-lock service-lease]
        (try

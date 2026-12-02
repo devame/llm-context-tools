@@ -57,7 +57,7 @@
    :encoding-sessions 4
    :encoding-batch-size 1
    :cuda-encoding-sessions 1
-   :cuda-encoding-batch-size 1
+   :cuda-encoding-batch-size 8
    :model-document-length 2048
    :ingestion-profile :steady
    :update-batch-size 32

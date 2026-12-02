@@ -295,13 +295,20 @@
       (into (sorted-map) (frequencies (map :v (d/datoms db :ave :file/language))))
 
       (contains? closed-count-domains attribute)
-      (reduce (fn [acc value]
-                (let [c (long (d/count-datoms db nil attribute value))]
-                  (if (pos? c)
-                    (assoc acc value c)
-                    acc)))
-              (sorted-map)
-              (get closed-count-domains attribute))
+      (if (get-in schema/datalevin-schema [attribute :db/noindex])
+        (into (sorted-map)
+              (map (fn [[value count]] [value count]))
+              (prepared-q db '[:find ?value (count ?entity)
+                               :in $ ?attribute
+                               :where [?entity ?attribute ?value]]
+                          attribute))
+        (reduce (fn [acc value]
+                  (let [c (long (d/count-datoms db nil attribute value))]
+                    (if (pos? c)
+                      (assoc acc value c)
+                      acc)))
+                (sorted-map)
+                (get closed-count-domains attribute)))
 
       :else
       (into (sorted-map)
@@ -1024,56 +1031,74 @@
                     files)]
           {:indexed indexed :jobs jobs :dirty-files dirty-files})))))
 
-(defn semantic-counts [db provider]
-  (let [agg-count (long (d/count-datoms db nil :entity/type :entity.type/aggregate))
-        mem-count (long (d/count-datoms db nil :entity/type :entity.type/membership))
-        desired (long (d/count-datoms db nil :symbol/indexable? true))
-        indexed-current
-        (or (d/q '[:find (count ?record) .
-                   :in $ ?provider
-                   :where
-                   [?record :semantic.indexed/provider ?provider]
-                   [?record :semantic.indexed/symbol-id ?symbol-id]
-                   [?symbol :symbol/id ?symbol-id]
-                   [?symbol :symbol/indexable? true]]
-                 db provider)
-            0)
-        indexed (long (d/count-datoms db nil :semantic.indexed/provider provider))
-        status-rows
-        (d/q '[:find ?status (count ?job) (min ?updated)
-               :in $ ?provider
-               :where
-               [?job :semantic.job/provider ?provider]
-               [?job :semantic.job/status ?status]
-               [?job :semantic.job/updated-at ?updated]]
-             db provider)
-        by-status (into {} (map (fn [[status count _]] [status count]))
-                        status-rows)
-        oldest (some (fn [[status _ updated]]
-                       (when (= :pending status) updated))
-                     status-rows)
-        accepted
-        (or (d/q '[:find (count ?job) .
-                   :in $ ?provider
-                   :where
-                   [?job :semantic.job/provider ?provider]
-                   [?job :semantic.job/status :leased]
-                   [?job :semantic.job/accepted-at _]]
-                 db provider)
-            0)
-        dirty (long (d/count-datoms db nil :semantic.dirty/provider provider))]
-    {:desired desired
-     :indexed indexed
-     :indexed-current indexed-current
-     :pending (get by-status :pending 0)
-     :leased (get by-status :leased 0)
-     :accepted accepted
-     :failed (get by-status :failed 0)
-     :oldest-pending-at oldest
-     :dirty dirty
-     :aggregate-analysis
-     {:aggregates agg-count
-      :memberships mem-count}}))
+(defn semantic-counts
+  ([db provider]
+   (semantic-counts db db provider))
+  ([canonical-db semantic-db provider]
+   (let [agg-count (long (d/count-datoms canonical-db nil :entity/type :entity.type/aggregate))
+         mem-count (long (d/count-datoms canonical-db nil :entity/type :entity.type/membership))
+         desired (long (d/count-datoms canonical-db nil :symbol/indexable? true))
+         indexed-current
+         (if (identical? canonical-db semantic-db)
+           (or (d/q '[:find (count ?record) .
+                      :in $ ?provider
+                      :where
+                      [?record :semantic.indexed/provider ?provider]
+                      [?record :semantic.indexed/symbol-id ?symbol-id]
+                      [?symbol :symbol/id ?symbol-id]
+                      [?symbol :symbol/indexable? true]]
+                    canonical-db provider)
+               0)
+           (let [sids (d/q '[:find [?sid ...]
+                             :in $ ?provider
+                             :where
+                             [?record :semantic.indexed/provider ?provider]
+                             [?record :semantic.indexed/symbol-id ?sid]]
+                           semantic-db provider)]
+             (reduce (fn [^long acc sid]
+                       (if-let [eid (d/entid canonical-db [:symbol/id sid])]
+                         (if (true? (eav-val canonical-db eid :symbol/indexable?))
+                           (unchecked-inc acc)
+                           acc)
+                         acc))
+                     0
+                     sids)))
+         indexed (long (d/count-datoms semantic-db nil :semantic.indexed/provider provider))
+         status-rows
+         (d/q '[:find ?status (count ?job) (min ?updated)
+                :in $ ?provider
+                :where
+                [?job :semantic.job/provider ?provider]
+                [?job :semantic.job/status ?status]
+                [?job :semantic.job/updated-at ?updated]]
+              semantic-db provider)
+         by-status (into {} (map (fn [[status count _]] [status count]))
+                         status-rows)
+         oldest (some (fn [[status _ updated]]
+                        (when (= :pending status) updated))
+                      status-rows)
+         accepted
+         (or (d/q '[:find (count ?job) .
+                    :in $ ?provider
+                    :where
+                    [?job :semantic.job/provider ?provider]
+                    [?job :semantic.job/status :leased]
+                    [?job :semantic.job/accepted-at _]]
+                  semantic-db provider)
+             0)
+         dirty (long (d/count-datoms semantic-db nil :semantic.dirty/provider provider))]
+     {:desired desired
+      :indexed indexed
+      :indexed-current indexed-current
+      :pending (get by-status :pending 0)
+      :leased (get by-status :leased 0)
+      :accepted accepted
+      :failed (get by-status :failed 0)
+      :oldest-pending-at oldest
+      :dirty dirty
+      :aggregate-analysis
+      {:aggregates agg-count
+       :memberships mem-count}})))
 
 (defn semantic-pending-operation-counts
   "Return pending semantic jobs grouped by operation without materializing

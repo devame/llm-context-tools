@@ -112,14 +112,45 @@
     :cancelled 0 :unchanged 0 :actions []}
    (sort (set (concat (keys desired) (keys current) (keys pending))))))
 
+(def ^:private default-build-file document/build-file)
+(def ^:private max-handoff-docs 2048)
+(def ^:private ^java.util.concurrent.ConcurrentHashMap handoff-docs
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- handoff-key [provider symbol-id doc-hash model-revision doc-version]
+  [provider symbol-id doc-hash model-revision (long doc-version)])
+
+(defn cache-handoff-documents!
+  "Store built semantic documents in a bounded handoff cache so an immediately
+  waking worker can skip duplicate file reads and Datalevin builds."
+  [provider documents]
+  (when (seq documents)
+    (when (> (.size handoff-docs) max-handoff-docs)
+      (.clear handoff-docs))
+    (doseq [doc documents
+            :let [k (handoff-key provider
+                                 (:symbol-id doc)
+                                 (:document-hash doc)
+                                 (:model-revision doc)
+                                 (:document-version doc))]]
+      (.put handoff-docs k doc))))
+
+(defn take-handoff-document
+  "Consume one cached handoff document matching the exact job/model contract."
+  [provider symbol-id doc-hash model-revision doc-version]
+  (.remove handoff-docs (handoff-key provider symbol-id doc-hash model-revision doc-version)))
+
 (defn- reconcile-file-once!
-  [graph project lateon marker now]
+  [graph project lateon marker now prebuilt]
   (let [file-id (:semantic.dirty/file-id marker)
         operation (:semantic.dirty/operation marker)
-        built (if (= :delete operation)
-                {:status :deleted :file-id file-id
-                 :documents [] :diagnostics []}
-                (document/build-file graph project lateon file-id))]
+        _ (when-let [err (:error prebuilt)]
+            (throw err))
+        built (or prebuilt
+                  (if (= :delete operation)
+                    {:status :deleted :file-id file-id
+                     :documents [] :diagnostics []}
+                    (document/build-file graph project lateon file-id)))]
     (if (or (= :source-changed (:status built))
             (seq (:diagnostics built)))
       {:status :deferred
@@ -127,12 +158,12 @@
        :diagnostics (:diagnostics built)
        :queued-upserts 0 :queued-deletes 0
        :cancelled 0 :unchanged 0}
-      (let [db (store/database graph)
+      (let [sem-db (store/semantic-database graph)
             desired (desired-by-symbol (:documents built))
             current (graph-read/semantic-indexed-for-file
-                     db provider file-id)
+                     sem-db provider file-id)
             pending (graph-read/semantic-jobs-for-file
-                     db provider file-id)
+                     sem-db provider file-id)
             plan (reconciliation-plan lateon provider file-id desired
                                       current pending now)
             applied
@@ -147,19 +178,28 @@
                       :indexed current
                       :actions (:actions plan)}))]
         (if (:applied? applied)
-          (-> plan
-              (dissoc :actions)
-              (assoc :status :reconciled
-                     :file-id file-id
-                     :diagnostics (:diagnostics built)))
+          (do
+            (when (pos? (long (:queued-upserts plan 0)))
+              (cache-handoff-documents!
+               provider
+               (keep (fn [{:keys [action job]}]
+                       (when (and (= :enqueue action)
+                                  (= :upsert (:operation job)))
+                         (get desired (:symbol-id job))))
+                     (:actions plan))))
+            (-> plan
+                (dissoc :actions)
+                (assoc :status :reconciled
+                       :file-id file-id
+                       :diagnostics (:diagnostics built))))
           {:status :stale :file-id file-id :diagnostics []
            :queued-upserts 0 :queued-deletes 0
            :cancelled 0 :unchanged 0})))))
 
 (defn- reconcile-file!
-  [graph project lateon marker now]
-  (loop [attempt 0 marker marker]
-    (let [result (reconcile-file-once! graph project lateon marker now)]
+  [graph project lateon marker now prebuilt]
+  (loop [attempt 0 marker marker prebuilt prebuilt]
+    (let [result (reconcile-file-once! graph project lateon marker now prebuilt)]
       (if (and (= :stale (:status result)) (< attempt 2))
         (let [fresh-marker
               (if (:db/id marker)
@@ -169,7 +209,7 @@
                       (state/dirty-records graph provider))
                 marker)]
           (if fresh-marker
-            (recur (inc attempt) fresh-marker)
+            (recur (inc attempt) fresh-marker nil)
             (assoc result :status :superseded)))
         (if (= :stale (:status result))
           (assoc result
@@ -181,9 +221,9 @@
           result)))))
 
 (defn- reconcile-file-safely!
-  [graph project lateon marker now]
+  [graph project lateon marker now prebuilt]
   (try
-    (reconcile-file! graph project lateon marker now)
+    (reconcile-file! graph project lateon marker now prebuilt)
     (catch Exception error
       (let [file-id (:semantic.dirty/file-id marker)
             file-path (path-for-file graph file-id)]
@@ -211,27 +251,28 @@
            db (store/database graph)
            graph-revision (document/graph-revision db)
            markers (state/dirty-records graph provider)
-           desired-symbol-ids (document/indexable-symbol-ids db)
-           indexed-symbol-ids (state/indexed-symbol-ids graph provider)
-           job-symbol-ids (state/job-symbol-ids graph provider)
-           watermark (state/watermark graph provider)
-           watermark-revision (:semantic.watermark/graph-revision watermark)
-           uncovered? (not= desired-symbol-ids
-                            (into indexed-symbol-ids job-symbol-ids))
-           stale-watermark? (and watermark-revision
-                                 (not= graph-revision watermark-revision))
-           recovery? (and (empty? markers) uncovered?)
-           _ (when (and (empty? markers)
-                        (not uncovered?)
-                        stale-watermark?
-                        (empty? job-symbol-ids)
-                        watermark
-                        (#{:ready :idle} (:semantic.watermark/state watermark)))
-               (state/record-watermark!
-                graph
-                {:provider provider
-                 :state (:semantic.watermark/state watermark)
-                 :graph-revision graph-revision}))
+           recovery?
+           (when (empty? markers)
+             (let [desired-symbol-ids (document/indexable-symbol-ids db)
+                   indexed-symbol-ids (state/indexed-symbol-ids graph provider)
+                   job-symbol-ids (state/job-symbol-ids graph provider)
+                   watermark (state/watermark graph provider)
+                   watermark-revision (:semantic.watermark/graph-revision watermark)
+                   uncovered? (not= desired-symbol-ids
+                                    (into indexed-symbol-ids job-symbol-ids))
+                   stale-watermark? (and watermark-revision
+                                         (not= graph-revision watermark-revision))]
+               (when (and (not uncovered?)
+                          stale-watermark?
+                          (empty? job-symbol-ids)
+                          watermark
+                          (#{:ready :idle} (:semantic.watermark/state watermark)))
+                 (state/record-watermark!
+                  graph
+                  {:provider provider
+                   :state (:semantic.watermark/state watermark)
+                   :graph-revision graph-revision}))
+               uncovered?))
            markers (if recovery?
                      [(state/dirty-entity
                        (dirty-marker project-marker nil
@@ -257,7 +298,7 @@
            indexed-files
            (when full?
              (graph-read/semantic-indexed-file-ids
-              (store/database graph) provider))
+              (store/semantic-database graph) provider))
            missing
            (when full?
              (for [file-id (sort (remove graph-files indexed-files))
@@ -267,7 +308,16 @@
            work (->> (concat explicit synthetic missing)
                      (sort-by :semantic.dirty/file-id)
                      vec)
-           results (mapv #(reconcile-file-safely! graph project lateon % now)
+           upsert-work (filterv #(not= :delete (:semantic.dirty/operation %)) work)
+           prebuilt-by-file
+           (when (and (> (count upsert-work) 1)
+                      (identical? document/build-file default-build-file))
+             (document/build-batch
+              graph project lateon (mapv :semantic.dirty/file-id upsert-work)))
+           results (mapv (fn [marker]
+                           (reconcile-file-safely!
+                            graph project lateon marker now
+                            (get prebuilt-by-file (:semantic.dirty/file-id marker))))
                          work)
            deferred (count (filter #(= :deferred (:status %)) results))]
        (doseq [{:keys [status file-id diagnostics]} results

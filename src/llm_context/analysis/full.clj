@@ -106,8 +106,8 @@
     nil)))
 
 (defn source-inventory [files]
-  (mapv (fn [{:keys [relative-path content]}]
-          [relative-path (ids/content-hash content)])
+  (mapv (fn [{:keys [relative-path content content-hash]}]
+          [relative-path (or content-hash (ids/content-hash content))])
         files))
 
 (defn- preparation-contract [project]

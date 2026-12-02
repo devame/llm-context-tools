@@ -28,9 +28,17 @@
   (name provider))
 
 (defn- connection [graph]
-  (or (:connection graph)
+  (or (when (satisfies? store/GraphStore graph)
+        (store/semantic-connection graph))
+      (:semantic-connection graph)
+      (:connection graph)
       (throw (ex-info "Semantic state requires a Datalevin store"
                       {:store (type graph)}))))
+
+(defn- semantic-db [graph]
+  (if (satisfies? store/GraphStore graph)
+    (store/semantic-database graph)
+    (store/database graph)))
 
 (defn- require-key! [record key predicate message]
   (when-not (predicate (get record key))
@@ -147,6 +155,8 @@
     set of job IDs that were still owned and completed.")
   (retry-job! [graph failure]
     "Conditionally release a worker-owned job for retry or mark it failed.")
+  (retry-jobs! [graph failures]
+    "Conditionally release or mark multiple worker-owned jobs failed in one batch.")
   (job-records [graph provider]
     "Return all jobs for a provider in deterministic order.")
   (indexed-records [graph provider]
@@ -184,7 +194,7 @@
       marker))
 
   (dirty-records [graph provider]
-    (let [db (store/database graph)
+    (let [db (semantic-db graph)
           eids (d/q '[:find [?entity ...]
                       :in $ ?provider
                       :where [?entity :semantic.dirty/provider ?provider]]
@@ -274,7 +284,7 @@
                  :where
                  [?file :file/id ?file-id]
                  [?file :file/content-hash ?hash]]
-               db file-id)
+               (store/database graph) file-id)
           marker-eid (:db/id marker)
           current-marker (when marker-eid (d/pull db '[*] marker-eid))
           marker-keys [:semantic.dirty/id :semantic.dirty/provider
@@ -523,36 +533,58 @@
     (when-not (nat-int? now)
       (throw (ex-info "Semantic recovery time must be non-negative" {:now now})))
     (let [conn (connection graph)
-          expired
-          (d/q '[:find ?entity
+          db (d/db conn)
+          expired-eids
+          (d/q '[:find [?entity ...]
                  :in $ ?provider ?now
                  :where
                  [?entity :semantic.job/provider ?provider]
                  [?entity :semantic.job/status :leased]
                  [?entity :semantic.job/lease-until ?until]
                  [(<= ?until ?now)]]
-               (d/db conn) provider now)]
-      (reduce
-       (fn [count [eid]]
-         (let [current (d/pull (d/db conn) '[*] eid)]
-           (try
-             (d/transact!
-              conn
-              (vec
-               (concat
-                [[:db.fn/cas eid :semantic.job/status :leased :pending]
-                 {:db/id eid
-                  :semantic.job/available-at now
-                  :semantic.job/updated-at now}]
-                (retract-present current [:semantic.job/lease-owner
-                                          :semantic.job/lease-until
-                                          :semantic.job/accepted-at]))))
-             (inc count)
-             (catch clojure.lang.ExceptionInfo error
-               (if (= :transact/cas (:error (ex-data error)))
-                 count
-                 (throw error))))))
-       0 expired)))
+               db provider now)]
+      (if (empty? expired-eids)
+        0
+        (let [currents (d/pull-many db '[*] (vec expired-eids))
+              tx (vec
+                  (mapcat (fn [current]
+                            (let [eid (:db/id current)]
+                              (concat
+                               [[:db.fn/cas eid :semantic.job/status :leased :pending]
+                                {:db/id eid
+                                 :semantic.job/available-at now
+                                 :semantic.job/updated-at now}]
+                               (retract-present current [:semantic.job/lease-owner
+                                                         :semantic.job/lease-until
+                                                         :semantic.job/accepted-at]))))
+                          currents))]
+          (try
+            (d/transact! conn tx)
+            (count currents)
+            (catch clojure.lang.ExceptionInfo error
+              (if (= :transact/cas (:error (ex-data error)))
+                (reduce
+                 (fn [cnt current]
+                   (let [eid (:db/id current)]
+                     (try
+                       (d/transact!
+                        conn
+                        (vec
+                         (concat
+                          [[:db.fn/cas eid :semantic.job/status :leased :pending]
+                           {:db/id eid
+                            :semantic.job/available-at now
+                            :semantic.job/updated-at now}]
+                          (retract-present current [:semantic.job/lease-owner
+                                                    :semantic.job/lease-until
+                                                    :semantic.job/accepted-at]))))
+                       (inc cnt)
+                       (catch clojure.lang.ExceptionInfo inner
+                         (if (= :transact/cas (:error (ex-data inner)))
+                           cnt
+                           (throw inner))))))
+                 0 currents)
+                (throw error))))))))
 
   (complete-job! [graph {:keys [job-id lease-owner indexed completed-at]}]
     (when-not (nat-int? completed-at)
@@ -736,8 +768,78 @@
                 nil
                 (throw error))))))))
 
+  (retry-jobs! [graph failures]
+    (let [failures (vec failures)]
+      (if (empty? failures)
+        {}
+        (let [conn (connection graph)
+              db (d/db conn)
+              eid-by-id (into {}
+                              (keep (fn [{:keys [job-id]}]
+                                      (when-let [eid (eid-by db :semantic.job/id job-id)]
+                                        [job-id eid])))
+                              failures)
+              jobs-by-eid (if (seq eid-by-id)
+                            (into {}
+                                  (map (juxt :db/id identity))
+                                  (pull-many db (vec (vals eid-by-id))))
+                            {})
+              prepared
+              (keep (fn [{:keys [job-id lease-owner failed-at available-at
+                                 error max-attempts consume-attempt?]
+                          :or {consume-attempt? true}
+                          :as spec}]
+                      (when-not (and (nat-int? failed-at) (nat-int? available-at)
+                                     (pos-int? max-attempts))
+                        (throw (ex-info "Semantic retry times and attempt limit must be valid"
+                                        {:failed-at failed-at :available-at available-at
+                                         :max-attempts max-attempts})))
+                      (when-let [eid (get eid-by-id job-id)]
+                        (let [job (get jobs-by-eid eid)]
+                          (when (and job (= lease-owner (:semantic.job/lease-owner job)))
+                            (let [attempts (+ (long (:semantic.job/attempts job))
+                                              (if consume-attempt? 1 0))
+                                  terminal? (>= attempts max-attempts)
+                                  release-token (str lease-owner "|release|" failed-at)
+                                  message (subs (str error) 0 (min max-error-length
+                                                                   (count (str error))))
+                                  tx (cond-> [[:db.fn/cas eid :semantic.job/lease-owner
+                                               lease-owner release-token]
+                                              {:db/id eid
+                                               :semantic.job/status (if terminal? :failed :pending)
+                                               :semantic.job/attempts attempts
+                                               :semantic.job/available-at available-at
+                                               :semantic.job/last-error message
+                                               :semantic.job/updated-at failed-at}
+                                              [:db/retract eid :semantic.job/lease-owner release-token]]
+                                       (:semantic.job/lease-until job)
+                                       (conj [:db/retract eid :semantic.job/lease-until
+                                              (:semantic.job/lease-until job)])
+                                       (:semantic.job/accepted-at job)
+                                       (conj [:db/retract eid :semantic.job/accepted-at
+                                              (:semantic.job/accepted-at job)]))]
+                              {:job-id job-id
+                               :spec spec
+                               :result {:status (if terminal? :failed :pending)
+                                        :attempts attempts}
+                               :tx tx})))))
+                    failures)]
+          (if (empty? prepared)
+            {}
+            (try
+              (d/transact! conn (vec (mapcat :tx prepared)))
+              (into {} (map (juxt :job-id :result)) prepared)
+              (catch clojure.lang.ExceptionInfo err
+                (if (= :transact/cas (:error (ex-data err)))
+                  (into {}
+                        (keep (fn [{:keys [job-id spec]}]
+                                (when-let [r (retry-job! graph spec)]
+                                  [job-id r])))
+                        prepared)
+                  (throw err)))))))))
+
   (job-records [graph provider]
-    (let [db (store/database graph)
+    (let [db (semantic-db graph)
           eids (d/q '[:find [?entity ...]
                       :in $ ?provider
                       :where [?entity :semantic.job/provider ?provider]]
@@ -747,7 +849,7 @@
            vec)))
 
   (indexed-records [graph provider]
-    (let [db (store/database graph)
+    (let [db (semantic-db graph)
           eids (d/q '[:find [?entity ...]
                       :in $ ?provider
                       :where [?entity :semantic.indexed/provider ?provider]]
@@ -775,7 +877,9 @@
 
   (semantic-summary [graph provider now]
     (let [{:keys [oldest-pending-at] :as counts}
-          (graph-read/semantic-counts (store/database graph) provider)]
+          (graph-read/semantic-counts (store/database graph)
+                                      (semantic-db graph)
+                                      provider)]
       (let [desired (:desired counts)
             indexed (:indexed-current counts)
             complete? (and (= desired indexed)
@@ -844,7 +948,7 @@
       value))
 
   (watermark [graph provider]
-    (let [db (store/database graph)]
+    (let [db (semantic-db graph)]
       (when-let [eid (eid-by db :semantic.watermark/id
                              (watermark-id provider))]
         (d/pull db '[*] eid)))))
@@ -858,7 +962,7 @@
           :where
           [?entity :semantic.indexed/provider ?provider]
           [?entity :semantic.indexed/symbol-id ?symbol-id]]
-        (store/database graph) provider)))
+        (semantic-db graph) provider)))
 
 (defn job-symbol-ids
   "Return the set of queued/leased/failed job symbol IDs for provider without pulling full entities."
@@ -869,19 +973,20 @@
           :where
           [?entity :semantic.job/provider ?provider]
           [?entity :semantic.job/symbol-id ?symbol-id]]
-        (store/database graph) provider)))
+        (semantic-db graph) provider)))
 
 (defn failure-records
   "Return operator-facing terminal failures with graph file paths."
   [graph provider]
-  (let [db (store/database graph)
+  (let [sem-db (semantic-db graph)
+        db (store/database graph)
         failed-eids (d/q '[:find [?e ...]
                            :in $ ?provider
                            :where
                            [?e :semantic.job/provider ?provider]
                            [?e :semantic.job/status :failed]]
-                         db provider)
-        jobs (if (seq failed-eids) (pull-many db failed-eids) [])
+                         sem-db provider)
+        jobs (if (seq failed-eids) (pull-many sem-db failed-eids) [])
         file-ids (into [] (comp (keep :semantic.job/file-id) (distinct)) jobs)
         paths-by-id (if (seq file-ids)
                       (into {}

@@ -306,7 +306,7 @@
                                     [?idx :semantic.indexed/document-hash ?dhash]
                                     [?idx :semantic.indexed/model-revision ?mrev]
                                     [?idx :semantic.indexed/document-version ?dver]]
-                                  (store/database base-graph)
+                                  (store/semantic-database base-graph)
                                   reconcile/provider
                                   (vec tombstones)))
                        {})

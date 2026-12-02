@@ -59,12 +59,12 @@
   ([file]
    (file-entity file (.getBytes ^String (:content file)
                                 java.nio.charset.StandardCharsets/UTF_8)))
-  ([{:keys [relative-path language content modified-at]} ^bytes content-bytes]
+  ([{:keys [relative-path language content content-hash modified-at]} ^bytes content-bytes]
    {:entity/type :entity.type/file
     :file/id (ids/file-id relative-path)
     :file/path relative-path
     :file/language language
-    :file/content-hash (ids/content-hash content)
+    :file/content-hash (or content-hash (ids/content-hash content))
     ;; Source ranges address the normalized UTF-8 text supplied to analyzers.
     ;; Invalid input bytes may expand to the replacement character, so the raw
     ;; filesystem size is not a valid bound for canonical offsets.
@@ -376,12 +376,17 @@
 
 (defn- local-call?
   [source-index {:keys [row name-col col]}]
-  (let [column (or name-col col)]
-   (when (and row column)
-    (let [line (source/line-text source-index row)
-          before (when (and line (> column 1))
-                   (subs line 0 (min (count line) (dec column))))]
-      (boolean (and before (re-find #"\(\s*$" before)))))))
+  (when-let [column (or name-col col)]
+    (when (and row (> (long column) 1))
+      (when-let [^String line (source/line-text source-index row)]
+        (let [limit (min (.length line) (dec (int column)))]
+          (loop [i (dec limit)]
+            (when (>= i 0)
+              (let [ch (.charAt line i)]
+                (cond
+                  (Character/isWhitespace ch) (recur (dec i))
+                  (= ch \() true
+                  :else false)))))))))
 
 (defn- local-name
   "Prefer clj-kondo's normalized local name, but recover it from the precise
@@ -699,12 +704,23 @@
                            (clojure.core/symbol (:symbol/name entity))]
                           (fnil conj []) entity))
                 {} all-symbols)
+        var-usages (vec (distinct (expand-platforms (:var-usages analysis))))
         var-links
-        (vec
-         (keep (fn [record]
-                 (var-relationship namespace-by-key definitions-by-key
-                                   (:platform record) record))
-               (distinct (expand-platforms (:var-usages analysis)))))
+        (if (> (count var-usages) 1024)
+          (vec
+           (into []
+                 cat
+                 (pmap (fn [chunk]
+                         (into []
+                               (keep #(var-relationship namespace-by-key definitions-by-key
+                                                        (:platform %) %))
+                               chunk))
+                       (partition-all 512 var-usages))))
+          (vec
+           (keep (fn [record]
+                   (var-relationship namespace-by-key definitions-by-key
+                                     (:platform record) record))
+                 var-usages)))
         symbols (enrich-var-aliases symbols var-links symbol-by-id)
         namespace-links
         (keep (fn [record]
@@ -759,18 +775,22 @@
         facts (concat namespaces symbols containment-links
                       namespace-links var-links protocol-links
                       java-class-links java-member-links instance-links)
+        local-fact-lookups (java.util.concurrent.atomic.AtomicInteger. 0)
         facts-by-file
         (group-by
          (fn [entity]
            (or (some-> (:symbol/file entity) (subs 5))
                (let [owner-id (or (:edge/from entity)
                                   (:reference/symbol entity))
-                     _ (when stats
-                         (swap! stats update :fact-owner-lookups (fnil inc 0)))
+                     _ (.incrementAndGet local-fact-lookups)
                      owner (get symbol-by-id owner-id)]
                  (some-> (:symbol/file owner) (subs 5)))))
          facts)
+        _ (when stats
+            (swap! stats update :fact-owner-lookups (fnil + 0) (.get local-fact-lookups)))
         diagnostics-by-file (group-by :file (:diagnostics snapshot))
+        local-ownership-lookups (java.util.concurrent.atomic.AtomicInteger. 0)
+        local-si-built (java.util.concurrent.atomic.AtomicInteger. 0)
         process-file
         (fn [file]
           (let [path (:relative-path file)
@@ -784,15 +804,26 @@
                :diagnostics file-diagnostics
                :status :malformed
                :preserve? true}
-              (let [source-index (source/index (:content file))
-                    _ (when stats (swap! stats update :source-indexes-built
-                                         (fnil inc 0)))
+              (let [raw-si (:source-index file)
+                    source-index (cond
+                                   (delay? raw-si) @raw-si
+                                   raw-si raw-si
+                                   :else (source/index (:content file)))
+                    _ (.incrementAndGet local-si-built)
+                    local-stats (when stats
+                                  (atom {:ownership-lookups 0
+                                         :positional-candidates-examined 0}))
                     local-links
                     (into []
                           (keep #(local-reference symbols-by-position
                                                   namespaces-by-file-platform
-                                                  source-index % stats))
+                                                  source-index % local-stats))
                           (get local-records-by-file path []))
+                    _ (when local-stats
+                        (let [ls @local-stats]
+                          (.addAndGet local-ownership-lookups (int (:ownership-lookups ls 0)))
+                          (swap! stats update :positional-candidates-examined
+                                 (fnil + 0) (:positional-candidates-examined ls 0))))
                     entities (into (vec (get facts-by-file path [])) local-links)
                     framework-facts
                     (topics/extract
@@ -822,6 +853,8 @@
                                  :source/end-column (:source/end-column reference)}))
                          (effects/analyze (:language file)))
                     ^bytes content-bytes (get bytes-by-path path)
+                    cljc? (= :language/clojure-common (:language file))
+                    lit-memo (when cljc? (java.util.HashMap.))
                     enriched (mapv (fn [entity]
                                      (let [entity (with-byte-range source-index entity)]
                                        (if (and (= :entity.type/symbol (:entity/type entity))
@@ -831,20 +864,26 @@
                                                 (some? (:source/end-byte entity))
                                                 (<= 0 (:source/start-byte entity) (:source/end-byte entity)
                                                     (alength content-bytes)))
-                                         (let [body (String. content-bytes
-                                                             (int (:source/start-byte entity))
-                                                             (int (- (:source/end-byte entity)
-                                                                     (:source/start-byte entity)))
-                                                             java.nio.charset.StandardCharsets/UTF_8)
+                                         (let [sb (:source/start-byte entity)
+                                               eb (:source/end-byte entity)
+                                               doc (:symbol/doc entity)
+                                               memo-key (when lit-memo [sb eb doc])
                                                {:keys [literals body-terms]}
-                                               (literals/extract-literals-and-body-terms
-                                                body (:symbol/doc entity))]
+                                               (or (when memo-key (.get ^java.util.HashMap lit-memo memo-key))
+                                                   (let [body (String. content-bytes
+                                                                       (int sb)
+                                                                       (int (- eb sb))
+                                                                       java.nio.charset.StandardCharsets/UTF_8)
+                                                         res (literals/extract-literals-and-body-terms body doc)]
+                                                     (when memo-key
+                                                       (.put ^java.util.HashMap lit-memo memo-key res))
+                                                     res))]
                                            (cond-> entity
                                              literals (assoc :symbol/literals literals)
                                              body-terms (assoc :symbol/body-terms body-terms)))
                                          entity)))
                                    (concat entities framework-facts external-effects))
-                    entities (if (= :language/clojure-common (:language file))
+                    entities (if cljc?
                                (let [outgoing-by-sym
                                      (reduce (fn [m e]
                                                (if (= :entity.type/edge (:entity/type e))
@@ -912,10 +951,15 @@
                  :diagnostics (cond-> file-diagnostics
                                 topic-diagnostic (conj topic-diagnostic))
                  :status :ok
-                 :preserve? false}))))]
-    (if (> (count files) 8)
-      (vec (pmap process-file files))
-      (mapv process-file files))))
+                 :preserve? false}))))
+        result (if (> (count files) 8)
+                 (vec (pmap process-file files))
+                 (mapv process-file files))]
+    (when stats
+      (swap! stats #(-> %
+                        (update :ownership-lookups (fnil + 0) (.get local-ownership-lookups))
+                        (update :source-indexes-built (fnil + 0) (.get local-si-built)))))
+    result))
 
 (defn materialize-with-metrics
   "Convert a clj-kondo snapshot into file-owned canonical entities and return

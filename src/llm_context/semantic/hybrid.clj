@@ -777,10 +777,13 @@
          candidate-ids (distinct (concat lexical-ids raw-semantic-ids))
          db (store/database graph)
          symbols (graph-read/symbols-by-ids db candidate-ids)
+         sem-db (if (satisfies? graph-read/OverlayReadable db)
+                  db
+                  (store/semantic-database graph))
          operational
          (assoc
           (graph-read/semantic-candidate-state
-           db reconcile/provider raw-semantic-ids)
+           sem-db reconcile/provider raw-semantic-ids)
           :graph-revision (document/graph-revision db)
           :watermark-revision
           (:semantic.watermark/graph-revision

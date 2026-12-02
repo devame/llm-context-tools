@@ -415,11 +415,20 @@
        vals
        vec))
 
+(def ^:private symbol-doc-pull
+  [:symbol/id :symbol/name :symbol/qualified-name :symbol/kind
+   :symbol/file :symbol/platform :symbol/indexable?
+   :symbol/signature :symbol/arglists :symbol/doc
+   :symbol/literals :symbol/body-terms
+   :source/start-line :source/start-column
+   :source/end-line :source/end-column
+   :source/start-byte :source/end-byte])
+
+(def ^:private file-doc-pull
+  [:db/id :file/id :file/path :file/language :file/content-hash :file/semantic-hash])
+
 (defn- entity-by [db attribute value]
-  (when-let [eid (d/q '[:find ?entity .
-                        :in $ ?attribute ?value
-                        :where [?entity ?attribute ?value]]
-                      db attribute value)]
+  (when-let [eid (d/entid db [attribute value])]
     (d/pull db '[*] eid)))
 
 (defn- symbols-for-file [db file-eid]
@@ -429,7 +438,7 @@
                     [?symbol :symbol/file ?file]
                     [?symbol :symbol/indexable? true]]
                   db file-eid)]
-    (->> (if (seq eids) (d/pull-many db '[*] eids) [])
+    (->> (if (seq eids) (d/pull-many db symbol-doc-pull eids) [])
          (sort-by (juxt :source/start-line :source/start-column :symbol/id))
          vec)))
 
@@ -680,6 +689,142 @@
           (assoc source-state :documents [])
           (build-selected db lateon file source-state
                           (symbols-for-file db (:db/id file))))))))
+
+(defn- module-docs-for-files [db file-eids]
+  (if-not (seq file-eids)
+    {}
+    (->> (d/q '[:find ?file ?sid ?doc
+                :in $ [?file ...]
+                :where
+                [?s :symbol/file ?file]
+                [?s :symbol/kind ?k]
+                [(contains? #{:symbol.kind/namespace :symbol.kind/module} ?k)]
+                [?s :symbol/id ?sid]
+                [(get-else $ ?s :symbol/doc "") ?doc]]
+              db (vec file-eids))
+         (group-by first)
+         (into {}
+               (keep (fn [[feid rows]]
+                       (when-let [doc (->> rows
+                                           (sort-by second)
+                                           (keep (comp collapse-module-doc #(nth % 2)))
+                                           first)]
+                         [feid doc])))))))
+
+(defn build-batch
+  "Build indexable symbol documents across multiple committed `file-ids` in
+  one batched DB + optional `:source-batch-reader` pass."
+  [graph project lateon file-ids]
+  (let [file-ids (vec (distinct file-ids))]
+    (if (empty? file-ids)
+      {}
+      (let [db (store/database graph)
+            eids-by-id (into {}
+                             (keep (fn [fid]
+                                     (when-let [eid (d/entid db [:file/id fid])]
+                                       [fid eid])))
+                             file-ids)
+            file-eids (vec (vals eids-by-id))
+            files-by-id (into {}
+                              (map (fn [f] [(:file/id f) f]))
+                              (if (seq file-eids)
+                                (d/pull-many db file-doc-pull file-eids)
+                                []))
+            present-files (vec (vals files-by-id))
+            batch-reader (:source-batch-reader project)
+            batch-bytes (when (and batch-reader (seq present-files))
+                          (batch-reader (mapv :file/path present-files)))
+            sources-by-id
+            (into {}
+                  (map (fn [file]
+                         (let [fid (:file/id file)]
+                           (try
+                             (let [ss (if batch-bytes
+                                        (decode-validated-bytes
+                                         fid file (get batch-bytes (:file/path file)))
+                                        (validated-source project fid file))]
+                               [fid ss])
+                             (catch Exception e
+                               [fid {:error e}])))))
+                  present-files)
+            ready-files (filterv #(let [ss (get sources-by-id (:file/id %))]
+                                    (and (not (:error ss))
+                                         (= :ready (:status ss))))
+                                 present-files)
+            ready-feids (mapv :db/id ready-files)
+            sym-eids (if (seq ready-feids)
+                       (d/q '[:find [?symbol ...]
+                              :in $ [?file ...]
+                              :where
+                              [?symbol :symbol/file ?file]
+                              [?symbol :symbol/indexable? true]]
+                            db ready-feids)
+                       [])
+            all-syms (if (seq sym-eids)
+                       (d/pull-many db symbol-doc-pull sym-eids)
+                       [])
+            syms-by-feid (reduce (fn [m s]
+                                   (let [feid (get-in s [:symbol/file :db/id])]
+                                     (update m feid (fnil conj []) s)))
+                                 {}
+                                 all-syms)
+            sym-ids (mapv :symbol/id all-syms)
+            thin-ids (into []
+                           (comp (filter thin-dispatcher-candidate?)
+                                 (map :symbol/id))
+                           all-syms)
+            relationships (relationships-for-symbols db sym-ids)
+            aggregates (graph-read/aggregates-for-symbols db sym-ids)
+            module-docs (module-docs-for-files db ready-feids)
+            called-by (called-by-for-symbols db sym-ids)
+            callee-summaries (callee-summaries-for-symbols db thin-ids)
+            effects (effects-for-symbols db sym-ids)]
+        (into {}
+              (map (fn [fid]
+                     (if-let [file (get files-by-id fid)]
+                       (let [ss (get sources-by-id fid)]
+                         (cond
+                           (:error ss)
+                           [fid ss]
+
+                           (not= :ready (:status ss))
+                           [fid (assoc ss :documents [])]
+
+                           :else
+                           (let [feid (:db/id file)
+                                 syms (->> (get syms-by-feid feid [])
+                                           (sort-by (juxt :source/start-line :source/start-column :symbol/id))
+                                           vec)
+                                 source-bytes (:source-bytes ss)
+                                 module-doc (get module-docs feid)
+                                 results
+                                 (mapv (fn [symbol]
+                                         (let [sid (:symbol/id symbol)]
+                                           (try
+                                             {:document
+                                              (build lateon symbol file source-bytes
+                                                     (get relationships sid [])
+                                                     (get aggregates sid [])
+                                                     {:module-doc module-doc
+                                                      :called-by (get called-by sid)
+                                                      :callee-summaries (get callee-summaries sid)
+                                                      :effects (get effects sid)})}
+                                             (catch clojure.lang.ExceptionInfo error
+                                               {:diagnostic
+                                                {:level :warning
+                                                 :kind :semantic-range-invalid
+                                                 :file (:file/path file)
+                                                 :symbol-id sid
+                                                 :message (.getMessage error)}}))))
+                                       syms)]
+                             [fid (-> ss
+                                      (dissoc :source-text :source-bytes)
+                                      (assoc :documents (canonical-documents
+                                                         (mapv :document (filter :document results)))
+                                             :diagnostics (mapv :diagnostic
+                                                                (filter :diagnostic results))))])))
+                       [fid {:status :deleted :file-id fid :documents [] :diagnostics []}])))
+              file-ids)))))
 
 (defn build-symbols
   "Build selected symbol documents while reading and indexing their file once."

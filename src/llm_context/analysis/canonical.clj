@@ -14,10 +14,19 @@
 (defn entity-identity
   "Return the canonical identity tuple for a graph entity."
   [entity]
-  (some (fn [attribute]
-          (when-some [value (get entity attribute)]
-            [attribute value]))
-        identity-attributes))
+  (case (:entity/type entity)
+    :entity.type/file (when-some [v (:file/id entity)] [:file/id v])
+    :entity.type/symbol (when-some [v (:symbol/id entity)] [:symbol/id v])
+    :entity.type/edge (when-some [v (:edge/id entity)] [:edge/id v])
+    :entity.type/reference (when-some [v (:reference/id entity)] [:reference/id v])
+    :entity.type/topic (when-some [v (:topic/id entity)] [:topic/id v])
+    :entity.type/effect (when-some [v (:effect/id entity)] [:effect/id v])
+    :entity.type/aggregate (when-some [v (:aggregate/id entity)] [:aggregate/id v])
+    :entity.type/membership (when-some [v (:membership/id entity)] [:membership/id v])
+    (some (fn [attribute]
+            (when-some [value (get entity attribute)]
+              [attribute value]))
+          identity-attributes)))
 
 (defn- evidence-of [entity]
   (or (:entity/evidence entity)

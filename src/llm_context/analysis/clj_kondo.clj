@@ -192,6 +192,19 @@
    :message (:message finding)
    :type (:type finding)})
 
+(defn- compare-normalized-records ^long [a b]
+  (let [c (compare (:filename a) (:filename b))]
+    (if (not (zero? c))
+      c
+      (let [c (compare (:row a) (:row b))]
+        (if (not (zero? c))
+          c
+          (let [c (compare (:col a) (:col b))]
+            (if (not (zero? c))
+              c
+              (compare (let [n (:name a)] (if n (str n) ""))
+                       (let [n (:name b)] (if n (str n) ""))))))))))
+
 (defn analyze!
   "Run one embedded clj-kondo invocation over the discovered Clojure family.
   Return normalized analysis output grouped only by clj-kondo record kind."
@@ -243,12 +256,12 @@
             normalized
             (into (sorted-map)
                   (map (fn [[kind records]]
-                         [kind (->> records
-                                    (map #(normalize-record
-                                           project path->rel language-by-path %))
-                                    (sort-by (juxt :filename :row :col
-                                                   #(str (:name %))))
-                                    vec)]))
+                         (let [mapped (mapv #(normalize-record
+                                              project path->rel language-by-path %)
+                                            records)]
+                           [kind (if (= :locals kind)
+                                   mapped
+                                   (vec (sort compare-normalized-records mapped)))])))
                   (:analysis result))]
         {:analyzer analyzer-name
          :analyzer-version analyzer-version

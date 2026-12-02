@@ -506,7 +506,7 @@
     (store/with-store [graph project (config/defaults)]
       (store/replace-all! graph [file symbol])
       (d/transact!
-       (:connection graph)
+       (store/semantic-connection graph)
        [{:semantic.dirty/id "dirty:a" :semantic.dirty/provider :lateon-code
          :semantic.dirty/file-id (:file/id file)
          :semantic.dirty/operation :upsert :semantic.dirty/created-at 1}
@@ -533,10 +533,9 @@
       (is (= #{(:symbol/id symbol)}
              (set (store/query graph
                                '[:find [?id ...] :where [_ :symbol/id ?id]] []))))
-      (is (empty? (store/query
-                   graph
-                   '[:find [?entity ...]
-                     :where [?entity :semantic.job/id _]] []))))))
+      (is (empty? (d/q '[:find [?entity ...]
+                         :where [?entity :semantic.job/id _]]
+                       (store/semantic-database graph)))))))
 
 (deftest incremental-topic-cleanup-retracts-only-unreferenced-topics
   (let [project (temp-project)
@@ -684,7 +683,7 @@
                    :where [?entity :symbol/id ?id]]
                  (store/database graph) (:symbol/id retained))]
         (d/transact!
-         (:connection graph)
+         (store/semantic-connection graph)
          [{:semantic.dirty/id "dirty:resume"
            :semantic.dirty/provider :lateon-code
            :semantic.dirty/file-id (:file/id old-file)
@@ -720,7 +719,7 @@
         (is (= "dirty:resume"
                (d/q '[:find ?id .
                       :where [_ :semantic.dirty/id ?id]]
-                    (store/database graph))))))))
+                    (store/semantic-database graph))))))))
 
 (deftest whole-graph-stale-cleanup-avoids-native-retract-entity-expansion
   (let [project (temp-project)
@@ -840,7 +839,7 @@
               :janet-catalog-version "1"
               :semantic-document-version 5
               :semantic-index-name "fixture-v1"})
-      (d/transact! (:connection graph)
+      (d/transact! (store/semantic-connection graph)
                    [{:semantic.dirty/id "dirty:copy"
                      :semantic.dirty/provider :lateon-code
                      :semantic.dirty/file-id (:file/id file)

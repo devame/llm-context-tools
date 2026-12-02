@@ -55,14 +55,38 @@
     {:match #"^net/(?:connect|listen|accept|read|write)$"
      :kind :effect.kind/network :confidence 0.9}]})
 
+(defn- has-whitespace? [^String s]
+  (let [len (.length s)]
+    (loop [i (int 0)]
+      (when (< i len)
+        (if (Character/isWhitespace (.charAt s i))
+          true
+          (recur (unchecked-inc-int i)))))))
+
 (defn- normalize-target [target]
-  (-> target
-      str/trim
-      (str/replace #"\s+" "")))
+  (if (and (string? target) (not (has-whitespace? target)))
+    target
+    (-> (str target)
+        str/trim
+        (str/replace #"\s+" ""))))
+
+(def ^:private pattern-cache (java.util.HashMap. 256))
+(def ^:private cache-lock (Object.))
+(def ^:private no-match ::none)
 
 (defn- matching-pattern [language target]
-  (let [normalized (normalize-target target)]
-    (some #(when (re-matches (:match %) normalized) %) (get patterns language))))
+  (let [k [language target]
+        cached (locking cache-lock (.get pattern-cache k))]
+    (cond
+      (identical? cached no-match) nil
+      (some? cached) cached
+      :else
+      (let [normalized (normalize-target target)
+            found (some #(when (re-matches (:match %) normalized) %) (get patterns language))]
+        (locking cache-lock
+          (when (< (.size pattern-cache) 4096)
+            (.put pattern-cache k (or found no-match))))
+        found))))
 
 (defn analyze
   "Convert only high-signal call facts into evidence-backed effect entities.

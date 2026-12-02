@@ -429,7 +429,7 @@
          (sort-by (juxt :qualified-name :id))
          vec)))
 
-(defrecord OverlayDB [base-db overlay]
+(defrecord OverlayDB [base-db overlay base-semantic-db]
   graph-read/OverlayReadable
   (-entity-counts [_]
     (let [base-counts (graph-read/entity-counts base-db)
@@ -571,14 +571,18 @@
          (long (get cls :ambiguous 0)))))
 
   (-semantic-candidate-state [_ provider symbol-ids]
-    (let [surviving-ids (remove #(contains? (:tombstone-symbol-ids overlay) %) symbol-ids)]
+    (let [surviving-ids (remove #(contains? (:tombstone-symbol-ids overlay) %) symbol-ids)
+          sem-db (or base-semantic-db base-db)]
       (if (seq surviving-ids)
-        (graph-read/semantic-candidate-state base-db provider surviving-ids)
+        (graph-read/semantic-candidate-state sem-db provider surviving-ids)
         {:indexed {} :jobs #{} :dirty-files #{}}))))
 
 (defrecord OverlayGraph [base-graph overlay]
   store/GraphStore
-  (database [_] (->OverlayDB (store/database base-graph) overlay))
+  (database [_]
+    (->OverlayDB (store/database base-graph) overlay (store/semantic-database base-graph)))
+  (semantic-connection [_] (store/semantic-connection base-graph))
+  (semantic-database [_] (store/semantic-database base-graph))
   (transact! [_ _] (throw (ex-info "OverlayGraph is read-only" {})))
   (replace-all! [_ _] (throw (ex-info "OverlayGraph is read-only" {})))
   (replace-all! [_ _ _] (throw (ex-info "OverlayGraph is read-only" {})))

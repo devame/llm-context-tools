@@ -287,7 +287,7 @@
   (let [small (document-build-operation-counts 10)
         large (document-build-operation-counts 200)]
     (is (= small large))
-    (is (= 8 (:query large)))
+    (is (<= (:query large) 7))
     (is (= 1 (:pull large)))
     (is (= 1 (:pull-many large)))
     (is (zero? (:transact large)))))

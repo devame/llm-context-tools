@@ -100,12 +100,12 @@
       without-extension)))
 
 (defn- file-entity
-  [{:keys [relative-path language content modified-at]} ^bytes source-bytes]
+  [{:keys [relative-path language content modified-at content-hash]} ^bytes source-bytes]
   {:entity/type :entity.type/file
    :file/id (ids/file-id relative-path)
    :file/path relative-path
    :file/language language
-   :file/content-hash (ids/content-hash content)
+   :file/content-hash (or content-hash (ids/content-hash content))
    :file/size (alength source-bytes)
    :file/modified-at modified-at})
 
@@ -1042,36 +1042,40 @@
 (defn analyze
   "Analyze Janet files together. Module symbols are direct top-level
   definitions only; nested definitions and destructured bindings remain in the
-  ordered lexical environment used to classify references."
-  [project files]
-  (with-open [parser-provider (jtreesitter/open project)]
-    (let [parsed (if (> (count files) 8)
-                   (vec (pmap #(parse-input parser-provider %) files))
-                   (mapv #(parse-input parser-provider %) files))
-          valid (remove :parse-error? parsed)
-          modules (into {} (map (juxt :module-name :module)) valid)
-          exports (into {}
-                        (map (fn [{:keys [module-name definitions]}]
-                               [module-name (module-exports definitions)]))
-                        valid)
-          outputs
-          (let [analyze-parsed
-                (fn [{:keys [input file parse-error?] :as parsed-file}]
-                  (if parse-error?
-                    {:file file
-                     :entities []
-                     :diagnostics
-                     [{:level :warning
-                       :kind :parse-error
-                       :file (:relative-path input)
-                       :message
-                       "Janet parse failed; preserving the last complete semantic snapshot"}]
-                     :status :malformed
-                     :preserve? true}
-                    (analyze-valid-file parsed-file modules exports)))]
-            (if (> (count parsed) 8)
-              (vec (pmap analyze-parsed parsed))
-              (mapv analyze-parsed parsed)))]
-      {:catalog-version catalog-version
-       :outputs outputs
-       :diagnostics []})))
+  ordered lexical environment used to classify references. Optional `:external-modules`
+  and `:external-exports` supply precomputed module/export tables from unchanged
+  files for incremental and overlay analysis."
+  ([project files]
+   (analyze project files nil))
+  ([project files {:keys [external-modules external-exports]}]
+   (with-open [parser-provider (jtreesitter/open project)]
+     (let [parsed (if (> (count files) 8)
+                    (vec (pmap #(parse-input parser-provider %) files))
+                    (mapv #(parse-input parser-provider %) files))
+           valid (remove :parse-error? parsed)
+           modules (into (or external-modules {}) (map (juxt :module-name :module)) valid)
+           exports (into (or external-exports {})
+                         (map (fn [{:keys [module-name definitions]}]
+                                [module-name (module-exports definitions)]))
+                         valid)
+           outputs
+           (let [analyze-parsed
+                 (fn [{:keys [input file parse-error?] :as parsed-file}]
+                   (if parse-error?
+                     {:file file
+                      :entities []
+                      :diagnostics
+                      [{:level :warning
+                        :kind :parse-error
+                        :file (:relative-path input)
+                        :message
+                        "Janet parse failed; preserving the last complete semantic snapshot"}]
+                      :status :malformed
+                      :preserve? true}
+                     (analyze-valid-file parsed-file modules exports)))]
+             (if (> (count parsed) 8)
+               (vec (pmap analyze-parsed parsed))
+               (mapv analyze-parsed parsed)))]
+       {:catalog-version catalog-version
+        :outputs outputs
+        :diagnostics []}))))
