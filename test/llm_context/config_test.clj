@@ -64,7 +64,6 @@
     (is (= :int8 (get-in loaded [:context :query-router :quantization])))
     (is (= 250 (get-in loaded [:context :query-router :query-timeout-ms])))
     (is (= 0.02 (get-in loaded [:context :query-router :minimum-margin])))
-    (is (= :global (get-in loaded [:service :mode])))
     (is (nil? (get-in loaded [:service :repo-id])))
     (is (= :auto (get-in loaded [:global :base-ref])))
     (is (= 200 (get-in loaded [:global :overlay-max-files])))
@@ -76,8 +75,7 @@
 (deftest global-settings-are-validated
   (let [context (temp-project)]
     (spit (str (:config-file context))
-          (pr-str {:service {:mode :cluster
-                             :repo-id "bad/repo id"}
+          (pr-str {:service {:repo-id "bad/repo id"}
                    :global {:base-ref ""
                             :overlay-max-files 0
                             :overlay-ttl-days 0
@@ -88,7 +86,6 @@
                    (try (config/load-config context)
                         nil
                         (catch clojure.lang.ExceptionInfo error error))))]
-      (is (some #(re-find #":service/:mode" %) errors))
       (is (some #(re-find #":service/:repo-id" %) errors))
       (is (some #(re-find #":global/:base-ref" %) errors))
       (is (some #(re-find #":global/:overlay-max-files" %) errors))
@@ -170,9 +167,9 @@
   (let [context (temp-project)]
     (spit (str (:config-file context))
           (pr-str {:analysis {:include :everything :max-file-bytes 0}
-                   :service {:watch :sometimes
-                             :watch-initial :sometimes
-                             :watch-debounce-ms 0}}))
+                   :service {:request-threads 0
+                             :request-queue-capacity 0
+                             :log-max-bytes 0}}))
     (let [error (try (config/load-config context) nil
                      (catch clojure.lang.ExceptionInfo error error))]
       (is (= 2 (:exit-code (ex-data error))))

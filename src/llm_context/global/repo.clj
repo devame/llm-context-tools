@@ -1,82 +1,22 @@
 (ns llm-context.global.repo
-  "Global repository registry, single-flight base snapshot management, local DB
-  import, and asynchronous base promotion."
+  "Global repository registry, single-flight base snapshot management, and
+  asynchronous base promotion."
   (:require [clojure.edn :as edn]
             [datalevin.core :as d]
             [llm-context.analysis.full :as full]
-            [llm-context.config :as config]
             [llm-context.global.git :as git]
             [llm-context.global.paths :as paths]
-            [llm-context.project :as project]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.state :as semantic-state]
-            [llm-context.service.lifecycle :as local-lifecycle]
             [llm-context.store :as store]
             [llm-context.util.fs :as fs])
   (:import [java.io Closeable]
-           [java.nio.file CopyOption FileVisitOption
-            Files LinkOption Path Paths StandardCopyOption StandardOpenOption]
-           [java.nio.file.attribute FileAttribute]
+           [java.nio.file Files LinkOption Path Paths StandardOpenOption]
            [java.util.concurrent Executors ThreadFactory]))
 
 (def ^:private no-follow-links fs/no-follow)
 (def ^:private delete-tree! fs/delete-tree!)
 (def ^:private move-replacing! fs/move-replacing!)
-
-(defn- resolve-configured-path ^Path [^Path root path-str]
-  (let [candidate (Paths/get (str path-str) (make-array String 0))]
-    (.normalize
-     (if (.isAbsolute candidate)
-       candidate
-       (.resolve root candidate)))))
-
-(defn- copy-dir-preserving-attrs!
-  "Copy source-dir into target-dir via staging-parent, preserving file
-  attributes including mtimes and SQLite WAL files."
-  [^Path source-dir ^Path target-dir ^Path staging-parent]
-  (paths/ensure-dir-0700! (.getParent target-dir))
-  (paths/ensure-dir-0700! staging-parent)
-  (let [prefix (str (.getFileName target-dir) "-")
-        staging-dir (Files/createTempDirectory
-                     staging-parent prefix (make-array FileAttribute 0))
-        copy-opts (into-array CopyOption
-                              [StandardCopyOption/COPY_ATTRIBUTES
-                               StandardCopyOption/REPLACE_EXISTING])]
-    (try
-      (let [dirs (with-open [stream (Files/walk source-dir (make-array FileVisitOption 0))]
-                   (reduce
-                    (fn [dir-acc ^Path p]
-                      (if (= source-dir p)
-                        (conj dir-acc [p staging-dir])
-                        (let [rel (.relativize source-dir p)
-                              dest (.resolve staging-dir rel)]
-                          (cond
-                            (Files/isDirectory p no-follow-links)
-                            (do
-                              (Files/createDirectories dest (make-array FileAttribute 0))
-                              (conj dir-acc [p dest]))
-
-                            (Files/isRegularFile p no-follow-links)
-                            (do
-                              (when-let [parent (.getParent dest)]
-                                (Files/createDirectories parent (make-array FileAttribute 0)))
-                              (Files/copy p dest copy-opts)
-                              dir-acc)
-
-                            :else dir-acc))))
-                    []
-                    (iterator-seq (.iterator stream))))]
-        (doseq [[^Path src ^Path dest] (sort-by #(.getNameCount ^Path (first %)) > dirs)]
-          (try
-            (Files/setLastModifiedTime dest (Files/getLastModifiedTime src no-follow-links))
-            (catch Throwable _))))
-      (move-replacing! staging-dir target-dir)
-      target-dir
-      (catch Throwable error
-        (try (delete-tree! staging-dir) (catch Throwable _))
-        (throw error))
-      (finally
-        (try (Files/deleteIfExists staging-parent) (catch Throwable _))))))
 
 (defn write-edn-atomic! [^Path target value]
   (let [parent (.getParent target)]
@@ -329,130 +269,6 @@
                    h))]
     (close-handle-safely! handle)))
 
-(defn import-local-snapshot!
-  "Copy a local .llm-context/db plus its NextPlaid LateOn and query-router
-  indexes into the canonical global base store."
-  [^Path data-dir repo-id base-sha ws-proj local-settings settings local-graph]
-  (let [data-dir (.normalize (.toAbsolutePath data-dir))
-        target-db (paths/base-db-dir data-dir repo-id base-sha)
-        doc-ver (get-in settings [:semantic :lateon-code :document-version] 5)
-        base-index-name (paths/base-index-name repo-id base-sha doc-ver)
-        source-meta (store/graph-metadata local-graph)
-        local-index-name (or (:llm-context/semantic-index-name source-meta)
-                             (get-in local-settings [:semantic :lateon-code :index-name]
-                                     "llm-context-v5"))
-        local-sem-root (resolve-configured-path
-                        (:root ws-proj)
-                        (get-in local-settings [:semantic :lateon-code :index-path]
-                                ".llm-context/semantic/next-plaid"))
-        local-sem-dir (.resolve local-sem-root ^String local-index-name)
-        target-sem-dir (.resolve (paths/shared-semantic-index-dir data-dir)
-                                 ^String base-index-name)
-        router-index-name (get-in local-settings [:context :query-router :index-name]
-                                  "llm-context-query-shapes-v1")
-        local-router-dir (.resolve
-                          (resolve-configured-path
-                           (:root ws-proj)
-                           (get-in local-settings [:context :query-router :index-path]
-                                   ".llm-context/query-router/next-plaid"))
-                          ^String router-index-name)
-        target-router-dir (.resolve (paths/shared-router-index-dir data-dir)
-                                    ^String router-index-name)]
-    (paths/ensure-dir-0700! (paths/base-dir data-dir repo-id base-sha))
-    (store/compact-copy! local-graph target-db)
-    (let [semantic-imported?
-          (boolean
-           (when (and (Files/isDirectory local-sem-dir no-follow-links)
-                      (not (Files/exists target-sem-dir no-follow-links)))
-             (copy-dir-preserving-attrs!
-              local-sem-dir target-sem-dir (.resolve data-dir "semantic/.import-staging"))
-             true))
-          watermark-reset? (atom false)]
-      (with-open [imported-graph (store/open
-                                  (base-project-context data-dir repo-id base-sha
-                                                        (:root ws-proj) nil)
-                                  (base-config data-dir repo-id base-sha settings))]
-        (store/update-semantic-index-name! imported-graph base-index-name)
-        (when semantic-imported?
-          (let [summary (semantic-state/semantic-summary
-                         imported-graph semantic-reconcile/provider
-                         (System/currentTimeMillis))
-                wm (:watermark summary)]
-            (when (and (= :complete (:completeness summary))
-                       (pos? (long (:desired summary 0)))
-                       (= :degraded (:semantic.watermark/state wm)))
-              (semantic-state/record-watermark!
-               imported-graph
-               (cond-> {:provider semantic-reconcile/provider
-                        :state :idle}
-                 (:semantic.watermark/graph-revision wm)
-                 (assoc :graph-revision (:semantic.watermark/graph-revision wm))
-                 (:semantic.watermark/index-generation wm)
-                 (assoc :index-generation (:semantic.watermark/index-generation wm))
-                 (:semantic.watermark/last-success-at wm)
-                 (assoc :last-success-at (:semantic.watermark/last-success-at wm))))
-              (reset! watermark-reset? true)))))
-      (let [router-imported?
-            (boolean
-             (when (and (Files/isDirectory local-router-dir no-follow-links)
-                        (not (Files/exists target-router-dir no-follow-links)))
-               (copy-dir-preserving-attrs!
-                local-router-dir target-router-dir
-                (.resolve data-dir "query-router/.import-staging"))
-               true))]
-        (write-edn-atomic!
-         (paths/base-semantic-meta-path data-dir repo-id base-sha)
-         {:status :ready
-          :repo-id repo-id
-          :base-sha base-sha
-          :imported-from (str (:db-dir ws-proj))
-          :index-name base-index-name
-          :document-version doc-ver
-          :semantic-imported? semantic-imported?
-          :created-at (System/currentTimeMillis)})
-        (invalidate-base-shas-cache! data-dir repo-id)
-        (cond-> {:repo-id repo-id
-                 :base-sha base-sha
-                 :source-path (str (:db-dir ws-proj))
-                 :target-path (str target-db)
-                 :verified? true
-                 :semantic-imported? semantic-imported?
-                 :semantic-index-name base-index-name
-                 :router-imported? router-imported?
-                 :watermark-reset? @watermark-reset?}
-          semantic-imported?
-          (assoc :semantic-source-path (str local-sem-dir)
-                 :semantic-target-path (str target-sem-dir)))))))
-
-(defn- try-import-local-db!
-  "One-time import of a clean local .llm-context/db when no global base exists."
-  [registry repo-entry workspace-root settings]
-  (let [ws-proj (project/context (str (paths/canonical-path workspace-root)))
-        local-db (:db-dir ws-proj)
-        data-dir (:data-dir registry)
-        repo-id (:repo-id repo-entry)]
-    (when (and (Files/isDirectory local-db (make-array LinkOption 0))
-               (Files/exists (.resolve local-db "data.mdb") (make-array LinkOption 0)))
-      (when-let [lease (local-lifecycle/try-acquire! ws-proj)]
-        (with-open [_ lease]
-          (let [local-settings (config/load-config ws-proj)
-                head (git/head-sha workspace-root)
-                target-sha (or head "working-tree")
-                clean? (or (= "working-tree" target-sha)
-                           (zero? (git/changed-file-count workspace-root target-sha local-settings)))]
-            (when clean?
-              (let [target-db (paths/base-db-dir data-dir repo-id target-sha)]
-                (when-not (Files/exists target-db (make-array LinkOption 0))
-                  (let [local-graph (store/open ws-proj local-settings)]
-                    (try
-                      (when (= :ready (store/graph-state local-graph))
-                        (import-local-snapshot!
-                         data-dir repo-id target-sha ws-proj local-settings settings local-graph)
-                        (update-repo-meta! data-dir repo-id @(:repo-info repo-entry))
-                        target-sha)
-                      (finally
-                        (.close ^Closeable local-graph)))))))))))))
-
 (defn build-base-snapshot!
   "Build or rebuild a base snapshot at target-sha under the per-repo writer lock."
   [registry repo-entry workspace-root target-sha settings {:keys [force-rebuild? progress-fn]}]
@@ -535,12 +351,6 @@
 
        :else
        (let [disk-shas (ready-base-shas-on-disk data-dir repo-id)
-             disk-shas (if (empty? disk-shas)
-                         (if-let [imported (try-import-local-db!
-                                            registry repo-entry workspace-root settings)]
-                           [imported]
-                           [])
-                         disk-shas)
              match (git/select-best-base workspace-root disk-shas settings)]
          (if match
            (let [handle (open-base-handle! registry repo-entry (:base-sha match)

@@ -1,16 +1,9 @@
 (ns llm-context.global.maintenance
-  "Global repository inventory, overlay/base garbage collection, and one-time
-  local database import."
-  (:require [llm-context.config :as config]
-            [llm-context.global.git :as git]
-            [llm-context.global.paths :as paths]
+  "Global repository inventory and overlay/base garbage collection."
+  (:require [llm-context.global.paths :as paths]
             [llm-context.global.repo :as repo]
-            [llm-context.project :as project]
-            [llm-context.service.lifecycle :as local-lifecycle]
-            [llm-context.store :as store]
             [llm-context.util.fs :as fs])
-  (:import [java.io Closeable]
-           [java.nio.file Files Path Paths]))
+  (:import [java.nio.file Files Path Paths]))
 
 (def ^:private no-follow fs/no-follow)
 
@@ -179,50 +172,3 @@
       :removed-overlays (:eligible-overlays plan)
       :removed-bases (:eligible-bases plan)
       :reclaimed-bytes (:reclaimable-bytes plan)})))
-
-(defn import-local!
-  "One-time import of an existing local .llm-context/db into the global base store."
-  [^Path data-dir workspace-root settings repo-id-override]
-  (let [ws-proj (project/context (str (paths/canonical-path workspace-root)))
-        local-db (:db-dir ws-proj)]
-    (when-not (and (Files/isDirectory local-db no-follow)
-                   (Files/exists (.resolve local-db "data.mdb") no-follow))
-      (throw (ex-info (str "No local graph database found at " local-db)
-                      {:exit-code 2 :type :global/local-db-missing
-                       :path (str local-db)})))
-    (let [lease (local-lifecycle/try-acquire! ws-proj)]
-      (when-not lease
-        (throw (ex-info "Stop the local project service before importing its database"
-                        {:exit-code 2 :type :service/already-owned})))
-      (with-open [_ lease]
-        (let [local-settings (config/load-config ws-proj)
-              repo-info (git/resolve-repo-id workspace-root
-                                             (or repo-id-override
-                                                 (get-in settings [:service :repo-id])))
-              repo-id (:repo-id repo-info)
-              base-sha (or (git/head-sha workspace-root) "working-tree")
-              target-db (paths/base-db-dir data-dir repo-id base-sha)]
-          (when (Files/exists target-db no-follow)
-            (throw (ex-info (str "Global base snapshot already exists for " repo-id " @ " base-sha)
-                            {:exit-code 2 :type :global/base-already-exists
-                             :repo-id repo-id :base-sha base-sha})))
-          (let [local-graph (store/open ws-proj local-settings)]
-            (try
-              (store/assert-query-compatible! local-graph)
-              (let [imported (repo/import-local-snapshot!
-                              data-dir repo-id base-sha ws-proj
-                              local-settings settings local-graph)
-                    meta-path (paths/repo-meta-path data-dir repo-id)
-                    existing (or (repo/read-edn-safe meta-path) {})
-                    shas (vec (distinct (conj (or (:base-shas existing) []) base-sha)))]
-                (repo/write-edn-atomic!
-                 meta-path
-                 (merge existing
-                        (select-keys repo-info [:repo-id :source :canonical-name
-                                                :remote-name :remote-url])
-                        {:base-shas shas
-                         :updated-at (System/currentTimeMillis)}))
-                (repo/invalidate-base-shas-cache! data-dir repo-id)
-                imported)
-              (finally
-                (.close ^Closeable local-graph)))))))))

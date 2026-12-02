@@ -4,8 +4,7 @@
             [clojure.string :as str]
             [llm-context.global.lifecycle :as lifecycle]
             [llm-context.global.paths :as paths]
-            [llm-context.logs :as logs]
-            [llm-context.service.contract :as contract])
+            [llm-context.logs :as logs])
   (:import [java.io InputStreamReader PrintWriter PushbackReader]
            [java.lang ProcessBuilder$Redirect ProcessHandle]
            [java.net InetAddress InetSocketAddress Socket
@@ -104,7 +103,7 @@
         :descriptor value}
 
        :else
-       (let [compat (contract/global-compatibility value)]
+       (let [compat (lifecycle/global-compatibility value)]
          (try
            (let [pong (raw-send value {:op :ping} {:request-timeout 1500})]
              (if (= {:ok true :value :pong} pong)
@@ -190,8 +189,6 @@
       (.put env "LLM_CONTEXT_DATA_DIR" (str data-dir))
       (when-let [install-dir (System/getenv "LLM_CONTEXT_INSTALL_DIR")]
         (.put env "LLM_CONTEXT_INSTALL_DIR" install-dir))
-      (when-let [mode (System/getenv "LLM_CONTEXT_MODE")]
-        (.put env "LLM_CONTEXT_MODE" mode))
       (when-let [disable (or (when (:disable-sidecars? opts) "1")
                              (System/getenv "LLM_CONTEXT_DISABLE_SIDECARS"))]
         (.put env "LLM_CONTEXT_DISABLE_SIDECARS" disable))

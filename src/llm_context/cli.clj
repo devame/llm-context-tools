@@ -24,17 +24,8 @@
 (defn- load-config [context]
   ((resolve-fn 'llm-context.config/load-config) context))
 
-(defn- default-config []
-  ((resolve-fn 'llm-context.config/defaults)))
-
 (defn- global-request! [cli-context request options]
   ((resolve-fn 'llm-context.global.client/request!) cli-context request options))
-
-(defn- service-request
-  ([context request]
-   ((resolve-fn 'llm-context.service.client/request) context request))
-  ([context request options]
-   ((resolve-fn 'llm-context.service.client/request) context request options)))
 
 (defn- collapse-platforms [items]
   ((resolve-fn 'llm-context.lexical/collapse-platforms) items))
@@ -62,23 +53,8 @@
                                          :type (:type response)})))
     unavailable))
 
-(defn- remote-value
-  ([context request]
-   (response-value (service-request context request)))
-  ([context request options]
-   (response-value (service-request context request options))))
-
-(defn effective-mode
-  "Determine :global or :local mode from CLI flags, LLM_CONTEXT_MODE, and config."
-  [cli-context settings]
-  (let [opts (:options cli-context)
-        env (some-> (System/getenv "LLM_CONTEXT_MODE") str/trim str/lower-case)]
-    (cond
-      (:local? opts) :local
-      (:global? opts) :global
-      (= "local" env) :local
-      (= "global" env) :global
-      :else (get-in settings [:service :mode] :global))))
+(defn- no-service? [cli-context]
+  (boolean (get-in cli-context [:options :no-service?])))
 
 (defn- autostart-enabled? [cli-context]
   (let [env (some-> (System/getenv "LLM_CONTEXT_AUTOSTART") str/trim)]
@@ -156,8 +132,8 @@
           (recur (nnext remaining) (assoc parsed :project value))
           (throw (ex-info (str arg " requires a path") {:exit-code 2})))
 
-        (= "--local" arg)
-        (recur (next remaining) (assoc parsed :local? true))
+        (= "--no-service" arg)
+        (recur (next remaining) (assoc parsed :no-service? true))
 
         (= "--global" arg)
         (recur (next remaining) (assoc parsed :global? true))
@@ -397,108 +373,38 @@
     (println (format "[%s] %s" timestamp (analysis-progress-message event)))
     (flush)))
 
-(defn- run-local-analysis!
-  "Run analysis outside the resident service while preserving the same
-  durable progress contract used by service-owned analysis."
-  [context settings full? progress-state progress-printer]
-  (let [operation (if full? :full-analysis :incremental-analysis)
-        record! (resolve-fn 'llm-context.service.progress/record!)
-        progress-fn
-        (fn [event]
-          (record! progress-state event)
-          (when progress-printer
-            (progress-printer event)))]
-    ((resolve-fn 'llm-context.service.progress/begin!) progress-state operation)
-    (try
-      (let [result
-            (if full?
-              ((resolve-fn 'llm-context.analysis.full/analyze!)
-               context settings progress-fn)
-              ((resolve-fn 'llm-context.analysis.incremental/analyze!)
-               context settings))]
-        ((resolve-fn 'llm-context.service.progress/complete!) progress-state result)
-        result)
-      (catch Throwable error
-        ((resolve-fn 'llm-context.service.progress/fail!) progress-state error)
-        (throw error)))))
-
-(defn- maybe-start-semantic-service!
-  "Start the project service after local analysis has queued semantic work.
-  The analysis must finish first so the service never competes with the
-  analyzer for the project's Datalevin writer lock."
-  [context result local-analysis? check? no-service?]
-  (when (and local-analysis?
-             (not check?)
-             (not no-service?)
-             (true? (get-in result [:semantic :enabled?])))
-    (try
-      {:result ((resolve-fn 'llm-context.service.daemon/start!) context)}
-      (catch Exception error
-        {:error error}))))
-
-(defn- semantic-acceleration-warning [context settings]
-  (let [lateon-settings (get-in settings [:semantic :lateon-code])
-        enabled? (and (true? (:enabled lateon-settings))
-                      (= :background (:mode lateon-settings))
-                      (contains? (set (get-in settings [:semantic :providers]))
-                                 :lateon-code))
-        executable (when enabled?
-                     ((resolve-fn 'llm-context.semantic.runtime/find-executable)
-                      (first (:next-plaid-command lateon-settings))))
-        model-path (when (and enabled? executable)
-                     ((resolve-fn 'llm-context.semantic.runtime/model-path)
-                      context lateon-settings))]
-    (when (and enabled? executable model-path)
-      (try
-        (let [selection ((resolve-fn 'llm-context.accelerator/resolve-runtime)
-                         lateon-settings executable model-path)]
-          (when-let [reasons (seq (:fallback-reasons selection))]
-            (format
-             "Warning: semantic inference is using %s. GPU acceleration was not selected; %s. Run 'llm-context doctor' for details."
-             ((resolve-fn 'llm-context.accelerator/describe) selection)
-             ((resolve-fn 'llm-context.accelerator/fallback-actions) reasons))))
-        (catch clojure.lang.ExceptionInfo error
-          (format
-           "Warning: semantic GPU acceleration is unavailable: %s. Run 'llm-context doctor' for details."
-           (.getMessage error)))))))
-
-(defn- print-semantic-service-start! [service-result]
-  (let [{:keys [status pid log-path]} service-result
-        state (if (= :running status) "started" "starting")
-        pid-text (if pid (format " (pid %d)" pid) "")]
-    (println (format "Semantic indexing service %s%s; log: %s"
-                     state pid-text log-path))))
-
-(defn- semantic-service-warning [context]
-  (try
-    (let [response (service-request
-                    context {:op :semantic-status}
-                    {:request-timeout 1000})
-          runtime (get-in response [:value :runtime])
-          first-alert (first (get-in response [:value :health :alerts]))]
-      (cond
-        (and response (not (:ok response)))
-        (str "Warning: project service health is unavailable: "
-             (:error response) ". Run 'llm-context doctor' for details.")
-
-        first-alert
-        (str "Warning: " (:detail first-alert)
-             (when-let [action (:action first-alert)]
-               (str " Action: " action ".")))
-
-        (:runtime-diagnostic runtime)
-        (let [{:keys [detail action]} (:runtime-diagnostic runtime)]
-          (str "Warning: semantic inference is degraded: " detail
-               " Action: " action
-               ". Run 'llm-context doctor' for details."))
-
-        (= :failed (:status runtime))
-        (str "Warning: semantic inference failed to start: "
-             (or (:detail runtime) "unknown runtime error")
-             ". Run 'llm-context doctor' for details.")))
-    (catch Throwable error
-      (str "Warning: unable to read project service health: "
-           (.getMessage error) ". Run 'llm-context doctor' for details."))))
+(defn- print-analysis-result! [context result]
+  (when-not (get-in context [:options :quiet?])
+    (println
+     (case (:mode result)
+       :overlay
+       (format "Refreshed workspace overlay: %d files (%d changed, %d deleted)"
+               (:files result) (:changed result) (:deleted result))
+       :base-ready
+       (format "Global base snapshot ready (%d files)" (:files result))
+       :check
+       (format (str "Validated %d files and %d canonical entities: "
+                    "%d symbols, %d exact edges, %d references "
+                    "(%d diagnostics)")
+               (:files result) (:entities result) (:symbols result)
+               (:exact-edges result) (:references result)
+               (diagnostic-count (:diagnostics result)))
+       :incremental
+       (format "Analyzed %d files: %d changed, %d deleted (%d diagnostics)"
+               (:files result) (:changed result) (:deleted result)
+               (diagnostic-count (:diagnostics result)))
+       (format "Analyzed %d files into %d entities (%d diagnostics)"
+               (:files result) (:entities result)
+               (diagnostic-count (:diagnostics result)))))
+    (when (get-in result [:semantic :enabled?])
+      (println
+       (format
+        "Semantic indexing queued: %d upserts, %d deletions (%d deferred)"
+        (get-in result [:semantic :queued-upserts] 0)
+        (get-in result [:semantic :queued-deletes] 0)
+        (get-in result [:semantic :deferred] 0))))
+    (doseq [diagnostic (:diagnostics result)]
+      (println "  " (diagnostic-message diagnostic)))))
 
 (defmethod execute "analyze" [context _ args]
   (when-let [unknown (first (remove #{"--full" "--check" "--no-service"
@@ -506,7 +412,7 @@
     (throw (ex-info (str "Unknown analyze option: " unknown) {:exit-code 2})))
   (let [force-full? (boolean (some #{"--full"} args))
         check? (boolean (some #{"--check"} args))
-        no-service? (boolean (some #{"--no-service"} args))
+        one-shot? (or (no-service? context) (boolean (some #{"--no-service"} args)))
         promote-base? (boolean (some #{"--promote-base"} args))
         overlay-only? (boolean (some #{"--overlay-only"} args))]
     (when (and check? (or force-full? promote-base? overlay-only?))
@@ -516,117 +422,31 @@
       (throw (ex-info "analyze --promote-base and --overlay-only cannot be combined"
                       {:exit-code 2})))
     (let [settings (load-config context)
-          mode (effective-mode context settings)
-          global-path? (and (= :global mode) (not check?) (not no-service?))]
-      (if global-path?
-        (let [result (global-value context
-                                   {:op :analyze
-                                    :full? force-full?
-                                    :promote-base? promote-base?
-                                    :overlay-only? overlay-only?}
-                                   {:request-timeout 86400000})]
-          (when-not (get-in context [:options :quiet?])
-            (println
-             (case (:mode result)
-               :overlay
-               (format "Refreshed workspace overlay: %d files (%d changed, %d deleted)"
-                       (:files result) (:changed result) (:deleted result))
-               :base-ready
-               (format "Global base snapshot ready (%d files)" (:files result))
-               :incremental
-               (format "Analyzed %d files: %d changed, %d deleted (%d diagnostics)"
-                       (:files result) (:changed result) (:deleted result)
-                       (diagnostic-count (:diagnostics result)))
-               (format "Analyzed %d files into %d entities (%d diagnostics)"
-                       (:files result) (:entities result)
-                       (diagnostic-count (:diagnostics result)))))
-            (when (get-in result [:semantic :enabled?])
-              (println
-               (format
-                "Semantic indexing queued: %d upserts, %d deletions (%d deferred)"
-                (get-in result [:semantic :queued-upserts] 0)
-                (get-in result [:semantic :queued-deletes] 0)
-                (get-in result [:semantic :deferred] 0))))
-            (doseq [diagnostic (:diagnostics result)]
-              (println "  " (diagnostic-message diagnostic))))
-          0)
-        (let [_ (when (and (not check?) (not no-service?))
-                  ((resolve-fn 'llm-context.service.daemon/ensure-compatible!)
-                   context))
-              progress (when-not (get-in context [:options :quiet?])
-                         print-analysis-progress!)
-              remote (if check?
-                       unavailable
-                       (remote-value context
-                                     {:op :analyze :full? (boolean force-full?)}
-                                     {:request-timeout 86400000}))
-              local-progress-state (when (and (not check?) (= unavailable remote))
-                                     ((resolve-fn 'llm-context.service.progress/create)
-                                      context))
-              full? (if (and (not check?) (= unavailable remote))
-                      (or force-full?
-                          (let [graph-state (with-graph
-                                              context settings
-                                              #((resolve-fn 'llm-context.store/graph-state) %))]
-                            (contains? #{:empty :incompatible :unavailable} graph-state)))
-                      (boolean force-full?))
-              result
-              (cond
-                check?
-                ((resolve-fn 'llm-context.analysis.check/check!) context settings)
+          result
+          (cond
+            check?
+            ((resolve-fn 'llm-context.analysis.check/check!) context settings)
 
-                (not= unavailable remote) remote
+            one-shot?
+            (let [progress (when-not (get-in context [:options :quiet?])
+                             print-analysis-progress!)
+                  full? (or force-full?
+                            (contains? #{:empty :incompatible :unavailable}
+                                       (with-graph context settings
+                                         #((resolve-fn 'llm-context.store/graph-state) %))))]
+              (if full?
+                ((resolve-fn 'llm-context.analysis.full/analyze!) context settings progress)
+                ((resolve-fn 'llm-context.analysis.incremental/analyze!) context settings)))
 
-                (= unavailable remote)
-                (run-local-analysis! context settings full? local-progress-state
-                                     progress)
-
-                :else
-                remote)]
-          (let [service-start
-                (maybe-start-semantic-service!
-                 context result (= unavailable remote) check? no-service?)]
-            (when-not (get-in context [:options :quiet?])
-              (println
-               (case (:mode result)
-                 :check
-                 (format (str "Validated %d files and %d canonical entities: "
-                              "%d symbols, %d exact edges, %d references "
-                              "(%d diagnostics)")
-                         (:files result) (:entities result) (:symbols result)
-                         (:exact-edges result) (:references result)
-                         (diagnostic-count (:diagnostics result)))
-                 :incremental
-                 (format "Analyzed %d files: %d changed, %d deleted (%d diagnostics)"
-                         (:files result) (:changed result) (:deleted result)
-                         (diagnostic-count (:diagnostics result)))
-                 (format "Analyzed %d files into %d entities (%d diagnostics)"
-                         (:files result) (:entities result)
-                         (diagnostic-count (:diagnostics result)))))
-              (when (get-in result [:semantic :enabled?])
-                (println
-                 (format
-                  "Semantic indexing queued: %d upserts, %d deletions (%d deferred)"
-                  (get-in result [:semantic :queued-upserts] 0)
-                  (get-in result [:semantic :queued-deletes] 0)
-                  (get-in result [:semantic :deferred] 0))))
-              (doseq [diagnostic (:diagnostics result)]
-                (println "  " (diagnostic-message diagnostic)))
-              (when-not check?
-                (when-let [warning (semantic-acceleration-warning context settings)]
-                  (println warning)))
-              (when-let [started (:result service-start)]
-                (print-semantic-service-start! started))
-              (when (and (not check?) (not no-service?))
-                (when-let [warning (semantic-service-warning context)]
-                  (println warning))))
-            (if-let [error (:error service-start)]
-              (do
-                (binding [*out* *err*]
-                  (println (str "Semantic indexing service failed to start: "
-                                (or (.getMessage error) (str error)))))
-                1)
-              0)))))))
+            :else
+            (global-value context
+                          {:op :analyze
+                           :full? force-full?
+                           :promote-base? promote-base?
+                           :overlay-only? overlay-only?}
+                          {:request-timeout 86400000}))]
+      (print-analysis-result! context result)
+      0)))
 
 (defn- require-argument [subcommand args]
   (or (first args)
@@ -928,19 +748,14 @@
         {:keys [args format limit]} (extract-query-display-options
                                      subcommand (vec (next args)))
         settings (load-config context)
-        mode (effective-mode context settings)
         [value global-meta]
-        (if (= :global mode)
+        (if (no-service? context)
+          [(with-compatible-graph context settings
+             #(execute-query % nil settings subcommand args))
+           nil]
           (let [resp (global-response context {:op :query :subcommand subcommand
                                                :args args})]
-            [(response-value resp) (:meta resp)])
-          (let [remote (remote-value context {:op :query :subcommand subcommand
-                                              :args args})
-                v (if-not (= unavailable remote)
-                    remote
-                    (with-compatible-graph context settings
-                      #(execute-query % nil settings subcommand args)))]
-            [v nil]))
+            [(response-value resp) (:meta resp)]))
         {:keys [value total-count]} (limit-query-value subcommand value limit)]
     (if (= "search" subcommand)
       (let [explain? (boolean (some #{"--explain"} args))
@@ -971,67 +786,26 @@
           (pprint! out))))
     0))
 
-(defn- local-semantic-status [context settings]
-  (let [progress ((resolve-fn 'llm-context.service.progress/read-state) context)]
-    (try
-      (assoc
-       (with-graph
-         context settings
-         #((resolve-fn 'llm-context.semantic.state/semantic-summary)
-           % :lateon-code (System/currentTimeMillis)))
-       :graph-state :ready
-       :analysis-progress progress)
-      (catch Throwable error
-        {:graph-state (if (= :running (:state progress)) :updating :unknown)
-         :availability :unavailable
-         :analysis-progress progress
-         :error (.getMessage error)}))))
-
 (defn- semantic-status [context settings]
-  (let [mode (effective-mode context settings)
-        remote (if (= :global mode)
-                 (response-value (global-response context {:op :semantic-status}))
-                 (remote-value context {:op :semantic-status}))]
-    (let [status
-          (if (= unavailable remote)
-            (assoc (local-semantic-status context settings)
-                   :service-state :not-running
-                   :runtime {:status (if (get-in settings
-                                                 [:semantic :lateon-code
-                                                  :enabled])
-                                       :not-running :disabled)
-                             :worker-status
-                             (if (get-in settings
-                                         [:semantic :lateon-code :enabled])
-                               :not-running :disabled)
-                             :watcher-status
-                             (if (get-in settings [:service :watch])
-                               :not-running :disabled)
-                             :query-router-status
-                             (if (get-in settings [:context :query-router
-                                                   :enabled])
-                               :not-running :disabled)
-                             :candidate-reranker-status
-                             (if (get-in settings
-                                         [:context :candidate-reranker
-                                          :enabled])
-                               :not-running :disabled)})
-            remote)
-          status (if (:health status)
-                   status
-                   (assoc status :health
-                          ((resolve-fn 'llm-context.health/semantic-health)
-                           status (System/currentTimeMillis))))
-          diagnostics (get-in status [:analysis-progress :result :diagnostics])
-          skipped-diagnostics
-          (filter #(= :aggregate-analysis-skipped (:kind %)) diagnostics)
-          skipped-paths (distinct (keep :file skipped-diagnostics))
-          skipped-files (if (seq skipped-paths)
-                          (count skipped-paths)
-                          (count skipped-diagnostics))]
-      (if (:aggregate-analysis status)
-        (assoc-in status [:aggregate-analysis :skipped-files] skipped-files)
-        status))))
+  (let [remote (response-value (global-response context {:op :semantic-status}))
+        status (if (= unavailable remote)
+                 {:graph-state :unknown
+                  :service-state :not-running
+                  :runtime {:status (if (get-in settings [:semantic :lateon-code :enabled])
+                                      :not-running :disabled)
+                            :worker-status (if (get-in settings [:semantic :lateon-code :enabled])
+                                             :not-running :disabled)}}
+                 remote)
+        diagnostics (get-in status [:analysis-progress :result :diagnostics])
+        skipped-diagnostics
+        (filter #(= :aggregate-analysis-skipped (:kind %)) diagnostics)
+        skipped-paths (distinct (keep :file skipped-diagnostics))
+        skipped-files (if (seq skipped-paths)
+                        (count skipped-paths)
+                        (count skipped-diagnostics))]
+    (if (:aggregate-analysis status)
+      (assoc-in status [:aggregate-analysis :skipped-files] skipped-files)
+      status)))
 
 (defn- semantic-synchronized? [status]
   (and (zero? (:pending status))
@@ -1192,13 +966,10 @@
       "sync"
       (let [{:keys [wait? timeout-ms]}
             (parse-semantic-sync-options (next args))
-            mode (effective-mode context settings)
-            initial (if (= :global mode)
-                      (global-value context {:op :semantic-sync})
-                      (remote-value context {:op :semantic-sync}))]
+            initial (global-value context {:op :semantic-sync})]
           (when (= unavailable initial)
             (throw
-             (ex-info "Semantic synchronization requires a running project service"
+             (ex-info "Semantic synchronization requires a running global daemon"
                       {:exit-code 2})))
           (if-not wait?
             (pprint! initial)
@@ -1264,12 +1035,10 @@
         (when (seq options)
           (throw (ex-info "semantic failures does not accept options"
                           {:exit-code 2})))
-        (let [value (if (= :global (effective-mode context settings))
-                      (global-value context {:op :semantic-failures})
-                      (remote-value context {:op :semantic-failures}))]
+        (let [value (global-value context {:op :semantic-failures})]
           (when (= unavailable value)
             (throw (ex-info
-                    "Semantic failure inspection requires a running project service"
+                    "Semantic failure inspection requires a running global daemon"
                     {:exit-code 2})))
           (pprint! value)))
 
@@ -1278,12 +1047,10 @@
         (when (seq options)
           (throw (ex-info "semantic dirty does not accept options"
                           {:exit-code 2})))
-        (let [value (if (= :global (effective-mode context settings))
-                      (global-value context {:op :semantic-dirty})
-                      (remote-value context {:op :semantic-dirty}))]
+        (let [value (global-value context {:op :semantic-dirty})]
           (when (= unavailable value)
             (throw (ex-info
-                    "Semantic dirty inspection requires a running project service"
+                    "Semantic dirty inspection requires a running global daemon"
                     {:exit-code 2})))
           (pprint! value)))
 
@@ -1295,12 +1062,10 @@
         (when-not (contains? options "--failed")
           (throw (ex-info "semantic retry currently requires --failed"
                           {:exit-code 2})))
-        (let [value (if (= :global (effective-mode context settings))
-                      (global-value context {:op :semantic-retry-failed})
-                      (remote-value context {:op :semantic-retry-failed}))]
+        (let [value (global-value context {:op :semantic-retry-failed})]
           (when (= unavailable value)
             (throw (ex-info
-                    "Semantic retry requires a running project service"
+                    "Semantic retry requires a running global daemon"
                     {:exit-code 2})))
           (if (contains? options "--wait")
             (execute context "semantic" ["sync" "--wait"])
@@ -1414,10 +1179,9 @@
           _ (when-not (contains? #{:edn :markdown} format)
               (throw (ex-info (str "Unsupported context format: " (:format options))
                               {:exit-code 2})))
-          remote (if (= :global (effective-mode cli-context settings))
+          remote (if (no-service? cli-context)
+                   unavailable
                    (global-value cli-context
-                                 {:op :context :options (assoc options :format format)})
-                   (remote-value cli-context
                                  {:op :context :options (assoc options :format format)}))]
       (if-not (= unavailable remote)
         (if (= :edn format) (pprint! remote) (print remote))
@@ -1460,32 +1224,30 @@
 (defn- parse-export-args [args]
   (parse-options
    args
-   {:format :edn :output nil}
+   {:format :edn :output nil :no-service? false}
    {"--format" {:type :keyword :key :format
                 :missing "--format requires edn, json, jsonl, or markdown"}
     "--output" {:type :string :key :output
-                :missing "--output requires a path or -"}}
+                :missing "--output requires a path or -"}
+    "--no-service" {:type :bool :key :no-service?}}
    #(str "Unexpected export argument: " %)))
 
 (defmethod execute "export" [cli-context _ args]
-  (let [{:keys [format output]} (parse-export-args args)
+  (let [{:keys [format output] :as parsed} (parse-export-args args)
         settings (load-config cli-context)
-        remote (if (= :global (effective-mode cli-context settings))
-                 (global-value cli-context {:op :export :format format})
-                 (remote-value cli-context {:op :export :format format}))]
-    (let [rendered (if-not (= unavailable remote)
-                     remote
-                     (with-compatible-graph cli-context settings
-                       #((resolve-fn 'llm-context.export/render) % format)))]
-        (if (or (nil? output) (= "-" output))
-          (print rendered)
-          (let [path (.normalize (.resolve ^java.nio.file.Path (:root cli-context) output))]
-            (when-let [parent (.getParent path)]
-              (java.nio.file.Files/createDirectories
-               parent (make-array java.nio.file.attribute.FileAttribute 0)))
-            (java.nio.file.Files/writeString path rendered
-                                             (make-array java.nio.file.OpenOption 0))
-            (println "Wrote" (str path)))))
+        rendered (if (or (no-service? cli-context) (:no-service? parsed))
+                   (with-compatible-graph cli-context settings
+                     #((resolve-fn 'llm-context.export/render) % format))
+                   (global-value cli-context {:op :export :format format}))]
+    (if (or (nil? output) (= "-" output))
+      (print rendered)
+      (let [path (.normalize (.resolve ^java.nio.file.Path (:root cli-context) output))]
+        (when-let [parent (.getParent path)]
+          (java.nio.file.Files/createDirectories
+           parent (make-array java.nio.file.attribute.FileAttribute 0)))
+        (java.nio.file.Files/writeString path rendered
+                                         (make-array java.nio.file.OpenOption 0))
+        (println "Wrote" (str path))))
     0))
 
 (defmethod execute "summary" [cli-context _ args]
@@ -1538,23 +1300,6 @@
                       {:exit-code 2})))
     options))
 
-(defn- parse-supervisor-options [args]
-  (let [options
-        (parse-options
-         args
-         {}
-         {"--format" {:type :keyword :key :format
-                      :missing "service supervisor --format requires a value"}
-          "--executable" {:type :string :key :executable
-                          :missing "service supervisor --executable requires a path"}
-          "--output" {:type :string :key :output
-                      :missing "service supervisor --output requires a path"}}
-         #(str "Unknown service supervisor option: " %))]
-    (when-not (:format options)
-      (throw (ex-info "service supervisor requires --format systemd|launchd|windows"
-                      {:exit-code 2})))
-    options))
-
 (defn- parse-gc-options [args defaults]
   (parse-options
    args
@@ -1593,17 +1338,9 @@
     "compact-copy"
     (let [destination (compact-copy-destination cli-context (next args))
           settings (load-config cli-context)
-          remote (remote-value
-                  cli-context
-                  {:op :maintenance-compact-copy
-                   :destination (str destination)}
-                  {:request-timeout 86400000})
-          result
-          (if-not (= unavailable remote)
-            remote
-            (with-compatible-graph
-              cli-context settings
-              #((resolve-fn 'llm-context.store/compact-copy!) % destination)))]
+          result (with-compatible-graph
+                   cli-context settings
+                   #((resolve-fn 'llm-context.store/compact-copy!) % destination))]
       (pprint! result)
       0)
     "cleanup"
@@ -1647,33 +1384,6 @@
                         data-dir opts))))]
       (pprint! result)
       0)
-    "import-local"
-    (let [extra (next args)]
-      (when (> (count extra) 1)
-        (throw (ex-info "maintenance import-local accepts at most one workspace path"
-                        {:exit-code 2})))
-      (when-let [arg (first extra)]
-        (when (str/starts-with? arg "-")
-          (throw (ex-info (str "Unknown maintenance import-local option: " arg)
-                          {:exit-code 2}))))
-      (let [target-ctx (if-let [p (first extra)]
-                         ((resolve-fn 'llm-context.project/context) p)
-                         cli-context)
-            settings (load-config target-ctx)
-            resp (global-request!
-                  target-ctx {:op :maintenance-import-local}
-                  (global-request-opts cli-context
-                                       {:ensure-running? false
-                                        :request-timeout 86400000}))
-            result (if (some? resp)
-                     (response-value resp)
-                     ((resolve-fn 'llm-context.global.maintenance/import-local!)
-                      ((resolve-fn 'llm-context.global.paths/data-dir))
-                      (:root-str target-ctx)
-                      settings
-                      (get-in cli-context [:options :repo-id])))]
-        (pprint! result)
-        0))
     (throw (ex-info (str "Unknown maintenance command: " (first args))
                     {:exit-code 2}))))
 
@@ -1686,21 +1396,6 @@
 (defmethod execute "service" [cli-context _ args]
   (let [subcommand (or (first args) "status")]
     (case subcommand
-      "supervisor"
-      (let [{:keys [output] :as options} (parse-supervisor-options (next args))
-            rendered ((resolve-fn 'llm-context.supervisor/render)
-                      cli-context options)]
-        (if output
-          (let [path (.normalize
-                      (.resolve ^java.nio.file.Path (:root cli-context) output))]
-            (when-let [parent (.getParent path)]
-              (java.nio.file.Files/createDirectories
-               parent (make-array java.nio.file.attribute.FileAttribute 0)))
-            (java.nio.file.Files/writeString
-             path rendered (make-array java.nio.file.OpenOption 0))
-            (println "Wrote" (str path)))
-          (print rendered))
-        0)
       "install-systemd"
       (let [options (parse-install-systemd-options (next args))]
         (pprint!
@@ -1720,86 +1415,50 @@
                 (throw (ex-info (str "Unknown service foreground option: " unknown)
                                 {:exit-code 2})))
             systemd-socket? (boolean (some #{"--systemd-socket"} (next args)))]
-        (if (or (get-in cli-context [:options :global?]) systemd-socket?)
-          ((resolve-fn 'llm-context.global.server/start!)
-           {:systemd-socket? systemd-socket?})
-          ((resolve-fn 'llm-context.service.server/start!) cli-context)))
+        ((resolve-fn 'llm-context.global.server/start!)
+         {:systemd-socket? systemd-socket?}))
       "start"
-      (let [mode (effective-mode cli-context (load-config cli-context))]
-        (if (= :global mode)
-          (do
-            (print-global-start!
-             ((resolve-fn 'llm-context.global.client/ensure-running!)
-              (global-request-opts cli-context {:no-autostart? false})))
-            0)
-          (let [result ((resolve-fn 'llm-context.service.daemon/start!)
-                        cli-context)]
-            (println (format "service %s (pid %d); log: %s"
-                             (name (:status result)) (:pid result)
-                             (:log-path result)))
-            0)))
+      (do
+        (print-global-start!
+         ((resolve-fn 'llm-context.global.client/ensure-running!)
+          (global-request-opts cli-context {:no-autostart? false})))
+        0)
       "restart"
-      (let [mode (effective-mode cli-context (load-config cli-context))]
-        (if (= :global mode)
-          (do
-            ((resolve-fn 'llm-context.global.client/stop!))
-            (print-global-start!
-             ((resolve-fn 'llm-context.global.client/ensure-running!)
-              (global-request-opts cli-context {:no-autostart? false})))
-            0)
-          (do
-            ((resolve-fn 'llm-context.service.daemon/stop!) cli-context)
-            (let [result ((resolve-fn 'llm-context.service.daemon/start!)
-                          cli-context)]
-              (println (format "service %s (pid %d); log: %s"
-                               (name (:status result)) (:pid result)
-                               (:log-path result)))
-              0))))
+      (do
+        ((resolve-fn 'llm-context.global.client/stop!))
+        (print-global-start!
+         ((resolve-fn 'llm-context.global.client/ensure-running!)
+          (global-request-opts cli-context {:no-autostart? false})))
+        0)
       "status"
-      (let [mode (effective-mode cli-context (load-config cli-context))]
-        (if (= :global mode)
-          (let [unknown (first (remove #{"--all"} (next args)))
-                _ (when unknown
-                    (throw (ex-info (str "Unknown service status option: " unknown)
-                                    {:exit-code 2})))
-                all? (boolean (some #{"--all"} (next args)))
-                response (if-let [req-fn *in-process-global-request*]
-                           (req-fn nil {:op :service-status :all? all?}
-                                   {:ensure-running? false})
-                           (global-request!
-                            nil {:op :service-status :all? all?}
-                            {:ensure-running? false}))]
-            (cond
-              (nil? response) (do (println "not running") 0)
-              (:ok response) (do (pprint! (:value response)) 0)
-              :else (do
-                      (binding [*out* *err*]
-                        (println (str (name (or (:type response) :service/error))
-                                      ": " (:error response))))
-                      1)))
-          (let [response (service-request cli-context
-                                          {:op :semantic-status})]
-            (cond
-              (nil? response) (do (println "not running") 0)
-              (:ok response) (do (pprint! (:value response)) 0)
-              :else (do
-                      (binding [*out* *err*]
-                        (println (str (name (or (:type response) :service/error))
-                                      ": " (:error response))))
-                      1)))))
+      (let [unknown (first (remove #{"--all"} (next args)))
+            _ (when unknown
+                (throw (ex-info (str "Unknown service status option: " unknown)
+                                {:exit-code 2})))
+            all? (boolean (some #{"--all"} (next args)))
+            response (if-let [req-fn *in-process-global-request*]
+                       (req-fn nil {:op :service-status :all? all?}
+                               {:ensure-running? false})
+                       (global-request!
+                        nil {:op :service-status :all? all?}
+                        {:ensure-running? false}))]
+        (cond
+          (nil? response) (do (println "not running") 0)
+          (:ok response) (do (pprint! (:value response)) 0)
+          :else (do
+                  (binding [*out* *err*]
+                    (println (str (name (or (:type response) :service/error))
+                                  ": " (:error response))))
+                  1)))
       "stop"
-      (let [mode (effective-mode cli-context (load-config cli-context))
-            response (if (= :global mode)
-                       ((resolve-fn 'llm-context.global.client/stop!))
-                       ((resolve-fn 'llm-context.service.daemon/stop!)
-                        cli-context))]
+      (let [response ((resolve-fn 'llm-context.global.client/stop!))]
         (cond
           (:ok response) (do (println "stopped") 0)
           (nil? response) (do (println "not running") 0)
           :else
           (throw
            (ex-info (or (:error response)
-                        "Unable to stop the project service")
+                        "Unable to stop the global daemon")
                     {:exit-code (or (:exit-code response) 1)
                      :type (:type response)}))))
       (throw (ex-info (str "Unknown service command: " (first args))
@@ -1820,22 +1479,6 @@
                         :value (:val problem)
                         :predicate (str (:pred problem))})))))
 
-(defn- print-durable-health-banner! [context command]
-  (when (and (nil? *in-process-global-request*)
-             (:state-dir context)
-             (not (get-in context [:options :quiet?]))
-             (not (contains? #{"analyze" "doctor" "semantic" "service"}
-                             command))
-             (= :local (effective-mode context (try (load-config context)
-                                                    (catch Throwable _ (default-config))))))
-    (when-let [snapshot ((resolve-fn 'llm-context.health/read-snapshot) context)]
-      (when-let [alerts (seq (:alerts snapshot))]
-        (let [{:keys [detail action]} (first alerts)]
-          (binding [*out* *err*]
-            (println
-             (str "warning: unresolved project health: " detail
-                  (when (seq action) (str "; " action))))))))))
-
 (defn run [args]
   (try
     (let [{:keys [project command args] :as options} (parse-args args)
@@ -1844,7 +1487,6 @@
                     ((resolve-fn 'llm-context.project/context)
                      (resolve-project-path project)))
           context (assoc context :options options)]
-      (print-durable-health-banner! context command)
       (execute context command args))
     (catch clojure.lang.ExceptionInfo error
       (binding [*out* *err*]

@@ -2,7 +2,6 @@
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-export LLM_CONTEXT_MODE=local
 JAR_PATH=${1:-"$ROOT_DIR/dist/llm-context.jar"}
 FIXTURE_DIR="$ROOT_DIR/quality/release-corpus"
 CHECKER="$ROOT_DIR/script/verify-release-graph.clj"
@@ -89,7 +88,7 @@ grep -Eq "Analyzed [0-9]+ files: 1 changed, 0 deleted" \
     echo "incremental release corpus did not report exactly one changed file" >&2
     exit 1
   }
-run_jar -C "$INCREMENTAL_PROJECT" export --format edn \
+run_jar -C "$INCREMENTAL_PROJECT" export --no-service --format edn \
   --output "$TEMP_DIR/incremental.edn"
 
 cp "$FIXTURE_DIR/updates/src/quality/core.clj" \
@@ -106,7 +105,7 @@ grep -Eq "Validated 4 files and [0-9]+ canonical entities" \
   exit 1
 }
 run_jar -C "$FULL_PROJECT" analyze --full --no-service >"$TEMP_DIR/final-full.log"
-run_jar -C "$FULL_PROJECT" export --format edn \
+run_jar -C "$FULL_PROJECT" export --no-service --format edn \
   --output "$TEMP_DIR/full.edn"
 
 java --enable-native-access=ALL-UNNAMED -cp "$JAR_PATH" clojure.main \

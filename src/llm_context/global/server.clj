@@ -5,7 +5,6 @@
             [clojure.string :as str]
             [llm-context.config :as config]
             [llm-context.context :as context]
-            [llm-context.daemon.common :as daemon-common]
             [llm-context.global.client :as global-client]
             [llm-context.global.git :as git]
             [llm-context.global.lifecycle :as lifecycle]
@@ -24,13 +23,13 @@
             [llm-context.ranking.pipeline :as pipeline]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.state :as semantic-state]
-            [llm-context.service.contract :as contract]
             [llm-context.store :as store])
   (:import [java.io InputStreamReader PrintWriter PushbackReader]
            [java.net SocketException]
            [java.nio.file Paths]
            [java.util UUID]
-           [java.util.concurrent RejectedExecutionException TimeUnit]))
+           [java.util.concurrent ArrayBlockingQueue RejectedExecutionException
+            ThreadFactory ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit]))
 
 (defn- read-consistently [base-handle validate? f]
   (let [graph (:graph base-handle)
@@ -317,29 +316,19 @@
             opts (:options request)]
         (if (:dry-run? opts)
           {:value (plan-fn data-dir opts)}
-          {:value (apply-fn data-dir opts (gc-callbacks registry pool))}))
-
-      :maintenance-import-local
-      (let [import-fn (requiring-resolve 'llm-context.global.maintenance/import-local!)
-            ws-root (:workspace-root request)
-            settings (load-workspace-config ws-root)
-            res (import-fn data-dir ws-root settings (:repo-id request))
-            sidecar-running? (= :ready (:status (semantic-pool/sidecar-status pool)))]
-        {:value (cond-> res
-                  (and (:semantic-imported? res) sidecar-running?)
-                  (assoc :restart-recommended? true))}))))
+          {:value (apply-fn data-dir opts (gc-callbacks registry pool))})))))
 
 (defn- dispatch [registry pool descriptor started-at request]
   (case (:op request)
     :ping {:value :pong}
-    :service-info {:value (merge (contract/global-runtime-identity)
+    :service-info {:value (merge (lifecycle/global-runtime-identity)
                                  {:pid (lifecycle/current-pid)
                                   :runtime-dir (:runtime-dir descriptor)
                                   :data-dir (:data-dir descriptor)})}
     :service-status {:value (handle-status registry pool descriptor started-at request)}
     :stop {:value :stopping}
 
-    (:maintenance-gc :maintenance-repos :maintenance-import-local)
+    (:maintenance-gc :maintenance-repos)
     (handle-maintenance registry pool request)
 
     (:query :context :analyze :export :semantic-status :semantic-sync
@@ -537,57 +526,44 @@
     (throw (ex-info (str "Unknown global service operation: " (:op request))
                     {:exit-code 2}))))
 
-(defn- resolve-cli-project-path [cwd project-opt]
-  (let [p (Paths/get (or project-opt ".") (make-array String 0))]
-    (if (.isAbsolute p)
-      (str (.normalize p))
-      (str (.normalize (.resolve (.toAbsolutePath (Paths/get (or cwd ".")
-                                                           (make-array String 0)))
-                                 p))))))
-
 (defn- fast-path-spec [args]
   (loop [remaining (seq args)
-         project nil
-         local? false
-         global? false
+         no-service? false
          help? false
          command nil
          cmd-args []]
     (if-let [arg (first remaining)]
       (cond
         (#{"-C" "--project"} arg)
-        (if-let [value (second remaining)]
-          (recur (nnext remaining) value local? global? help? command cmd-args)
+        (if (second remaining)
+          (recur (nnext remaining) no-service? help? command cmd-args)
           {:allowed? false})
 
-        (= "--local" arg)
-        (recur (next remaining) project true global? help? command cmd-args)
+        (= "--no-service" arg)
+        (recur (next remaining) true help? command cmd-args)
 
-        (= "--global" arg)
-        (recur (next remaining) project local? true help? command cmd-args)
-
-        (#{"--no-autostart" "-q" "--quiet"} arg)
-        (recur (next remaining) project local? global? help? command cmd-args)
+        (#{"--global" "--no-autostart" "-q" "--quiet"} arg)
+        (recur (next remaining) no-service? help? command cmd-args)
 
         (= "--repo-id" arg)
         (if (second remaining)
-          (recur (nnext remaining) project local? global? help? command cmd-args)
+          (recur (nnext remaining) no-service? help? command cmd-args)
           {:allowed? false})
 
         (#{"-h" "--help"} arg)
-        (recur (next remaining) project local? global? true command cmd-args)
+        (recur (next remaining) no-service? true command cmd-args)
 
         (nil? command)
-        (recur (next remaining) project local? global? help? arg cmd-args)
+        (recur (next remaining) no-service? help? arg cmd-args)
 
         :else
-        (recur (next remaining) project local? global? help? command (conj cmd-args arg)))
+        (recur (next remaining) no-service? help? command (conj cmd-args arg)))
       (let [effective-cmd (cond help? "help"
                                 (nil? command) "help"
                                 :else command)
             subcmd (first cmd-args)
             allowed?
-            (and (not local?)
+            (and (not no-service?)
                  (case effective-cmd
                    ("help" "version" "query" "context" "stats"
                     "entry-points" "side-effects") true
@@ -599,49 +575,34 @@
                                    (not-any? #(= "--watch" %) cmd-args))
                    "service" (contains? #{nil "status"} subcmd)
                    false))]
-        {:allowed? allowed?
-         :command effective-cmd
-         :project project
-         :global? global?
-         :needs-project? (not (contains? #{"help" "version" "models"}
-                                         effective-cmd))}))))
+        {:allowed? allowed?}))))
 
 (defn- handle-cli-fast [registry pool descriptor started-at request]
   (let [args (vec (or (:args request) []))
         cwd (or (:cwd request) ".")
-        {:keys [allowed? project global? needs-project?]} (fast-path-spec args)]
+        {:keys [allowed?]} (fast-path-spec args)]
     (if-not allowed?
       {:fallback true}
-      (let [local-mode?
-            (when (and needs-project? (not global?))
-              (try
-                (let [ws-root (resolve-cli-project-path cwd project)
-                      settings (load-workspace-config ws-root)]
-                  (= :local (get-in settings [:service :mode] :global)))
-                (catch Throwable _
-                  false)))]
-        (if local-mode?
-          {:fallback true}
-          (let [global-request-fn
-                (fn [cli-context payload req-opts]
-                  (let [full-payload (cond-> (assoc payload :protocol-version 2)
-                                       cli-context
-                                       (assoc :workspace-root (:root-str cli-context))
-                                       (:repo-id req-opts)
-                                       (assoc :repo-id (:repo-id req-opts)))]
-                    (try
-                      (let [res (dispatch registry pool descriptor started-at full-payload)]
-                        (cond-> {:ok true :value (:value res)}
-                          (:meta res) (assoc :meta (:meta res))))
-                      (catch Throwable error
-                        (cond-> {:ok false
-                                 :error (.getMessage error)
-                                 :exit-code (or (:exit-code (ex-data error)) 1)}
-                          (:type (ex-data error))
-                          (assoc :type (:type (ex-data error))))))))
-                run-fast (requiring-resolve 'llm-context.cli/run-captured-in-process)]
-            (run-fast args {:cwd cwd
-                            :global-request-fn global-request-fn})))))))
+      (let [global-request-fn
+            (fn [cli-context payload req-opts]
+              (let [full-payload (cond-> (assoc payload :protocol-version 2)
+                                   cli-context
+                                   (assoc :workspace-root (:root-str cli-context))
+                                   (:repo-id req-opts)
+                                   (assoc :repo-id (:repo-id req-opts)))]
+                (try
+                  (let [res (dispatch registry pool descriptor started-at full-payload)]
+                    (cond-> {:ok true :value (:value res)}
+                      (:meta res) (assoc :meta (:meta res))))
+                  (catch Throwable error
+                    (cond-> {:ok false
+                             :error (.getMessage error)
+                             :exit-code (or (:exit-code (ex-data error)) 1)}
+                      (:type (ex-data error))
+                      (assoc :type (:type (ex-data error))))))))
+            run-fast (requiring-resolve 'llm-context.cli/run-captured-in-process)]
+        (run-fast args {:cwd cwd
+                        :global-request-fn global-request-fn})))))
 
 (defn- handle! [connection token registry pool descriptor started-at]
   (with-open [conn connection
@@ -678,15 +639,25 @@
 
 (defn- reject-busy! [connection]
   (with-open [conn connection]
-    (daemon-common/reject-busy!
-     (transport/output-stream conn)
-     "Global daemon is busy; retry shortly")))
+    (with-open [writer (PrintWriter. (transport/output-stream conn) true)]
+      (.println writer
+                (pr-str {:ok false
+                         :error "Global daemon is busy; retry shortly"
+                         :exit-code 1
+                         :type :service/busy})))))
 
 (defn- request-executor [settings]
-  (daemon-common/bounded-executor
-   "llm-context-global-req-"
-   (get-in settings [:service :request-threads] 4)
-   (get-in settings [:service :request-queue-capacity] 32)))
+  (let [n (atom 0)
+        threads (int (get-in settings [:service :request-threads] 4))
+        capacity (int (get-in settings [:service :request-queue-capacity] 32))
+        factory (reify ThreadFactory
+                  (newThread [_ r]
+                    (doto (Thread. r (str "llm-context-global-req-" (swap! n inc)))
+                      (.setDaemon true))))]
+    (ThreadPoolExecutor. threads threads 0 TimeUnit/MILLISECONDS
+                         (ArrayBlockingQueue. capacity)
+                         factory
+                         (ThreadPoolExecutor$AbortPolicy.))))
 
 (defn start!
   "Start the resident user-level global multi-worktree daemon."
@@ -730,7 +701,7 @@
                      encode-fn (assoc :encode-fn encode-fn)))
              listener (transport/open-listener runtime-dir {:systemd-socket? systemd-socket?})
              descriptor (merge (transport/endpoint-descriptor listener)
-                               (contract/global-runtime-identity)
+                               (lifecycle/global-runtime-identity)
                                {:started-at started-at
                                 :token token
                                 :instance-id instance-id

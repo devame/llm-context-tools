@@ -16,11 +16,7 @@
   :free-space-probe-path nil}
 
  :service
- {:mode :global
-  :repo-id nil
-  :watch true
-  :watch-initial true
-  :watch-debounce-ms 750
+ {:repo-id nil
   :request-threads 4
   :request-queue-capacity 32
   :log-max-bytes 10485760

@@ -10,9 +10,6 @@
             [llm-context.main :as main]
             [llm-context.project :as project]
             [llm-context.runtime.setup :as runtime-setup]
-            [llm-context.service.client :as service-client]
-            [llm-context.service.daemon :as service-daemon]
-            [llm-context.service.progress :as analysis-progress]
             [llm-context.storage :as storage]
             [llm-context.store :as store]
             [llm-context.version :as version])
@@ -47,12 +44,12 @@
          (cli/parse-args ["--quiet" "analyze" "-C" "/tmp/example" "--full"])))
   (is (= {:project "/tmp/example"
           :quiet? true
-          :local? true
+          :no-service? true
           :no-autostart? true
           :repo-id "custom-repo"
           :command "query"
           :args ["stats"]}
-         (cli/parse-args ["--local" "--no-autostart" "--repo-id" "custom-repo"
+         (cli/parse-args ["--no-service" "--no-autostart" "--repo-id" "custom-repo"
                           "--quiet" "query" "-C" "/tmp/example" "stats"])))
   (is (= {:project "."
           :quiet? false
@@ -132,41 +129,6 @@
     (is (str/includes? output "runtime could not detect a CUDA-capable device"))
     (is (str/includes? output "fix NVIDIA/WSL CUDA device visibility"))))
 
-(deftest semantic-status-does-not-repeat-a-batch-local-cuda-warning
-  (let [detail "one CUDA compression batch fell back to CPU"
-        diagnostic {:kind :cuda-compression-oom
-                    :severity :warning
-                    :degrades-runtime? false
-                    :detail detail
-                    :action "keep provider waves visibility bounded"}
-        output
-        (with-out-str
-          (#'cli/print-semantic-summary!
-           {:desired 1 :indexed 0
-            :aggregate-analysis {:aggregates 0
-                                 :memberships 0
-                                 :semantic-documents :partial
-                                 :skipped-files 0}
-            :runtime {:runtime-diagnostic diagnostic}
-            :health {:alerts [(assoc diagnostic
-                                    :id "semantic-runtime/cuda-compression-oom")]}}))]
-    (is (= 1 (count (re-seq (re-pattern detail) output))))
-    (is (not (str/includes? output "semantic inference is degraded")))))
-
-(deftest analyze-service-warning-surfaces-runtime-provider-failure
-  (with-redefs [service-client/request
-                (fn [_ _ _]
-                  {:ok true
-                   :value
-                   {:runtime
-                    {:status :ready
-                     :runtime-diagnostic
-                     {:detail "CUDA was selected, but the runtime could not detect a CUDA-capable device."
-                      :action "fix NVIDIA/WSL CUDA device visibility"}}}})]
-    (let [warning (#'cli/semantic-service-warning (project/context "."))]
-      (is (str/includes? warning "runtime could not detect a CUDA-capable device"))
-      (is (str/includes? warning "fix NVIDIA/WSL CUDA device visibility")))))
-
 (deftest validation-errors-identify-the-offending-fact
   (let [entity {:entity/type :entity.type/reference
                 :reference/target-text ""}
@@ -188,47 +150,33 @@
     (is (.isAbsolute (:root context)))
     (is (= (.resolve (:root context) ".llm-context/db") (:db-dir context)))))
 
-(deftest analysis-delegates-to-the-resident-service-owner
+(deftest analysis-delegates-to-global-daemon
   (let [root (Files/createTempDirectory
-              "llm-context-local-analysis-"
+              "llm-context-global-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         request (atom nil)]
-    (with-redefs [service-client/request
+    (with-redefs [global-client/request!
                   (fn [_ payload options]
                     (reset! request [payload options])
                     {:ok true
-                     :value {:mode :full :files 0 :entities 0
+                     :value {:mode :base-ready :files 0 :entities 0
                              :diagnostics [] :semantic {:enabled? false}}})]
       (is (zero? (cli/execute context "analyze" ["--full"])))
-      (is (= {:op :analyze :full? true} (first @request)))
+      (is (= {:op :analyze :full? true :promote-base? false :overlay-only? false}
+             (first @request)))
       (is (= 86400000 (:request-timeout (second @request)))))))
 
-(deftest incompatible-analysis-automatically-requests-a-full-rebuild
+(deftest no-service-incompatible-analysis-automatically-requests-a-full-rebuild
   (let [root (Files/createTempDirectory
               "llm-context-incompatible-analysis-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
-        request (atom nil)
-        cli-checked-graph? (atom false)
+                       :options {:quiet? true :no-service? true})
         ran-full? (atom false)]
-    (with-redefs [store/graph-state (fn [_]
-                                     (reset! cli-checked-graph? true)
-                                     :incompatible)
-                  service-client/request
-                  (fn [_ payload options]
-                    (reset! request [payload options])
-                    {:ok true
-                     :value {:mode :full :files 1 :entities 1
-                             :diagnostics []
-                             :semantic {:enabled? false}}})]
-      (is (zero? (cli/execute context "analyze" [])))
-      (is (false? @cli-checked-graph?))
-      (is (= {:op :analyze :full? false} (first @request)))
-      (is (= 86400000 (:request-timeout (second @request)))))
-    (with-redefs [service-client/request (constantly nil)
+    (with-redefs [global-client/request!
+                  (fn [& _] (throw (ex-info "daemon must not be contacted" {})))
                   store/graph-state (constantly :incompatible)
                   analysis-full/analyze!
                   (fn [_ _ _]
@@ -238,119 +186,32 @@
       (is (zero? (cli/execute context "analyze" [])))
       (is (true? @ran-full?)))))
 
-(deftest local-analysis-publishes-durable-progress-when-no-service-owns-project
-  (let [root (Files/createTempDirectory
-              "llm-context-local-analysis-progress-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})]
-    (with-redefs [service-client/request (fn [& _] nil)
-                  store/graph-state (constantly :empty)
-                  analysis-full/analyze!
-                  (fn [_ _ progress]
-                    (progress {:stage :discover-start})
-                    {:mode :full :files 1 :entities 2
-                     :diagnostics [] :semantic {:enabled? false}})]
-      (is (zero? (cli/execute context "analyze" ["--full"])))
-      (let [snapshot (analysis-progress/read-state context)]
-        (is (= :complete (:state snapshot)))
-        (is (= :full-analysis (:operation snapshot)))
-        (is (= :discover-start (:stage snapshot)))))))
-
-(deftest local-semantic-analysis-starts-the-service-after-queueing-work
-  (let [root (Files/createTempDirectory
-              "llm-context-auto-service-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
-        started? (atom false)]
-    (with-redefs [service-client/request (fn [& _] nil)
-                  store/graph-state (constantly :empty)
-                  analysis-full/analyze!
-                  (fn [_ _ _]
-                    {:mode :full :files 1 :entities 2
-                     :diagnostics []
-                     :semantic {:enabled? true :queued-upserts 2}})
-                  service-daemon/start!
-                  (fn [_]
-                    (reset! started? true)
-                    {:status :running :pid 42 :log-path "/tmp/service.log"})]
-      (is (zero? (cli/execute context "analyze" ["--full"])))
-      (is (true? @started?)))))
-
-(deftest no-service-keeps-local-semantic-analysis-one-shot
+(deftest no-service-keeps-semantic-analysis-one-shot
   (let [root (Files/createTempDirectory
               "llm-context-no-auto-service-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})]
-    (with-redefs [service-client/request (fn [& _] nil)
+                       :options {:quiet? true})]
+    (with-redefs [global-client/request!
+                  (fn [& _] (throw (ex-info "daemon must not start" {})))
                   store/graph-state (constantly :empty)
                   analysis-full/analyze!
                   (fn [_ _ _]
                     {:mode :full :files 1 :entities 2
                      :diagnostics []
-                     :semantic {:enabled? true :queued-upserts 2}})
-                  service-daemon/start!
-                  (fn [_] (throw (ex-info "service must not start" {})))]
+                     :semantic {:enabled? true :queued-upserts 2}})]
       (is (zero? (cli/execute context "analyze" ["--full" "--no-service"]))))))
 
-(deftest failed-automatic-service-start-is-reported
-  (let [root (Files/createTempDirectory
-              "llm-context-auto-service-failure-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
-        error-output (java.io.StringWriter.)
-        exit-code (binding [*err* error-output]
-                    (with-redefs [service-client/request (fn [& _] nil)
-                                  store/graph-state (constantly :empty)
-                                  analysis-full/analyze!
-                                  (fn [_ _ _]
-                                    {:mode :full :files 1 :entities 2
-                                     :diagnostics []
-                                     :semantic {:enabled? true}})
-                                  service-daemon/start!
-                                  (fn [_]
-                                    (throw (ex-info "unable to launch service" {})))]
-                      (cli/execute context "analyze" ["--full"])))]
-    (is (= 1 exit-code))
-    (is (str/includes? (str error-output)
-                       "Semantic indexing service failed to start"))
-    (is (str/includes? (str error-output) "unable to launch service"))))
-
-(deftest incompatible-analysis-rebuilds-locally-when-no-service-owns-project
-  (let [root (Files/createTempDirectory
-              "llm-context-local-incompatible-analysis-"
-              (make-array java.nio.file.attribute.FileAttribute 0))
-        context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})]
-    (with-redefs [service-client/request (fn [& _] nil)
-                  store/graph-state (constantly :incompatible)
-                  analysis-full/analyze!
-                  (fn [_ _ progress]
-                    (progress {:stage :discover-start})
-                    {:mode :full :files 1 :entities 2
-                     :diagnostics [] :semantic {:enabled? false}})]
-      (is (zero? (cli/execute context "analyze" [])))
-      (let [snapshot (analysis-progress/read-state context)]
-        (is (= :complete (:state snapshot)))
-        (is (= :full-analysis (:operation snapshot)))
-        (is (= :discover-start (:stage snapshot)))))))
-
-(deftest analysis-check-is-read-only-and-does-not-contact-the-service
+(deftest analysis-check-is-read-only-and-does-not-contact-the-daemon
   (let [root (Files/createTempDirectory
               "llm-context-analysis-check-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         checked? (atom false)]
-    (with-redefs [service-client/request
+    (with-redefs [global-client/request!
                   (fn [& _]
-                    (throw (ex-info "service must not be contacted" {})))
-                  service-daemon/start!
-                  (fn [_]
-                    (throw (ex-info "service must not start" {})))
+                    (throw (ex-info "daemon must not be contacted" {})))
                   analysis-check/check!
                   (fn [_ _]
                     (reset! checked? true)
@@ -361,24 +222,25 @@
       (is (not (Files/exists (:db-dir context)
                              (make-array java.nio.file.LinkOption 0)))))))
 
-(deftest semantic-status-remains-available-without-a-service
+(deftest semantic-status-reports-not-running-when-daemon-absent
   (let [root (Files/createTempDirectory
               "llm-context-semantic-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
-        output (with-out-str
-                 (is (zero? (cli/execute context "semantic"
-                                         ["status" "--verbose"]))))]
-    (is (str/includes? output ":pending 0"))
-    (is (str/includes? output ":status :not-running"))))
+                       :options {:quiet? true})]
+    (with-redefs [global-client/request! (fn [& _] nil)]
+      (let [output (with-out-str
+                     (is (zero? (cli/execute context "semantic"
+                                             ["status" "--verbose"]))))]
+        (is (str/includes? output ":service-state :not-running"))
+        (is (str/includes? output ":status :not-running"))))))
 
 (deftest semantic-status-reports-aggregate-analysis-skips-separately
   (let [root (Files/createTempDirectory
               "llm-context-aggregate-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         status {:desired 4 :indexed 4 :pending 0 :leased 0 :failed 0 :dirty 0
                 :completeness :complete
                 :aggregate-analysis {:aggregates 2 :memberships 3
@@ -391,8 +253,8 @@
                             :file "src/a.cljs"}
                            {:kind :invalid-utf8
                             :file "src/b.cljs"}]}}}]
-    (with-redefs [service-client/request
-                  (fn [_ _] {:ok true :value status})]
+    (with-redefs [global-client/request!
+                  (fn [_ _ _] {:ok true :value status})]
       (is (= 1 (get-in (#'cli/semantic-status context (config/defaults))
                        [:aggregate-analysis :skipped-files]))))))
 
@@ -401,16 +263,16 @@
               "llm-context-service-timeout-query-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})]
-    (with-redefs [service-client/request
-                  (fn [_ _]
+                       :options {:quiet? true})]
+    (with-redefs [global-client/request!
+                  (fn [_ _ _]
                     {:ok false
-                     :error "Project service request timed out"
+                     :error "Global daemon request timed out"
                      :exit-code 1
                      :type :service/timeout})]
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo
-           #"Project service request timed out"
+           #"Global daemon request timed out"
            (cli/execute context "query" ["stats"]))))))
 
 (deftest stopping-an-absent-or-reclaimed-service-is-idempotent
@@ -418,22 +280,23 @@
               "llm-context-service-stop-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         output (with-out-str
-                 (with-redefs [service-client/request (fn [& _] nil)]
+                 (with-redefs [global-client/stop! (fn [& _] nil)]
                    (is (zero? (cli/execute context "service" ["stop"])))))]
     (is (= "not running\n" output))))
 
-(deftest semantic-sync-requires-the-project-service
+(deftest semantic-sync-requires-the-global-daemon
   (let [root (Files/createTempDirectory
               "llm-context-semantic-sync-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})]
-    (is (thrown-with-msg?
-         clojure.lang.ExceptionInfo
-         #"requires a running project service"
-         (cli/execute context "semantic" ["sync"])))))
+                       :options {:quiet? true})]
+    (with-redefs [global-client/request! (fn [& _] nil)]
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"requires a running global daemon"
+           (cli/execute context "semantic" ["sync"]))))))
 
 (deftest semantic-sync-accepts-an-explicit-positive-wait-timeout
   (is (= {:wait? true :timeout-ms 1200000}
@@ -448,13 +311,13 @@
               "llm-context-semantic-worker-failure-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         status {:indexed 0 :dirty 1 :pending 10 :leased 0 :failed 0
                 :runtime {:status :ready
                           :worker-status :failed
                           :worker-detail "fixture decoding failed"}}]
-    (with-redefs [service-client/request
-                  (fn [_ _] {:ok true :value status})]
+    (with-redefs [global-client/request!
+                  (fn [_ _ _] {:ok true :value status})]
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo
            #"LateOn semantic worker failed: fixture decoding failed"
@@ -465,7 +328,7 @@
               "llm-context-semantic-sync-recovery-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         calls (atom 0)
         recovering {:indexed 0 :desired 1 :pending 1 :leased 0 :failed 0
                     :dirty 0 :completeness :partial
@@ -473,8 +336,8 @@
         ready (assoc recovering
                      :indexed 1 :pending 0 :completeness :complete
                      :runtime {:status :ready :worker-status :running})]
-    (with-redefs [service-client/request
-                  (fn [_ _]
+    (with-redefs [global-client/request!
+                  (fn [_ _ _]
                     {:ok true
                      :value (if (= 1 (swap! calls inc)) recovering ready)})]
       (is (zero? (cli/execute context "semantic" ["sync" "--wait"]))))
@@ -527,28 +390,25 @@
                       :documents-per-minute 120.0}}}
           nil nil))))
 
-(deftest compact-copy-delegates-to-the-resident-service-owner
+(deftest compact-copy-runs-directly-on-local-store
   (let [root (Files/createTempDirectory
               "llm-context-maintenance-copy-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
-        request (atom nil)
+                       :options {:quiet? true})
+        copied-dest (atom nil)
         output (with-out-str
                  (with-redefs
-                  [service-client/request
-                   (fn [_ payload options]
-                     (reset! request [payload options])
-                     {:ok true
-                      :value {:verified? true
-                              :copy-path (str (.resolve root "copy"))}})]
+                  [store/open (fn [_ _] (reify java.io.Closeable (close [_])))
+                   store/assert-query-compatible! (fn [_] nil)
+                   store/compact-copy!
+                   (fn [_ dest]
+                     (reset! copied-dest (str dest))
+                     {:verified? true :copy-path (str dest)})]
                    (is (zero? (cli/execute
                                context "maintenance"
                                ["compact-copy" "--output" "copy"])))))]
-    (is (= {:op :maintenance-compact-copy
-            :destination (str (.resolve root "copy"))}
-           (first @request)))
-    (is (= 86400000 (:request-timeout (second @request))))
+    (is (= (str (.resolve root "copy")) @copied-dest))
     (is (str/includes? output ":verified? true"))))
 
 (deftest maintenance-status-is-read-only-and-local
@@ -556,10 +416,10 @@
               "llm-context-maintenance-status-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         requested? (atom false)
         output (with-out-str
-                 (with-redefs [service-client/request
+                 (with-redefs [global-client/request!
                                (fn [& _] (reset! requested? true))]
                    (is (zero? (cli/execute context "maintenance" ["status"])))))]
     (is (false? @requested?))
@@ -571,7 +431,7 @@
               "llm-context-maintenance-cleanup-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         calls (atom [])]
     (with-redefs [storage/cleanup-plan
                   (fn [_ _ days] (swap! calls conj [:plan days]) {:applied? false})
@@ -676,7 +536,7 @@
               "llm-context-query-compact-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         sent (atom [])
         search-resp {:results [{:id "symbol:1"
                                 :qualified-name "app.core/fn-1"
@@ -700,8 +560,8 @@
                                  :resolved-source-preference :production
                                  :query-plan {:shape :adaptive :seed-mode :multi
                                               :reason :shape-neutral-retrieval}}}]
-    (with-redefs [service-client/request
-                  (fn [_ payload]
+    (with-redefs [global-client/request!
+                  (fn [_ payload _]
                     (swap! sent conj payload)
                     (case (:subcommand payload)
                       "search" {:ok true :value search-resp}
@@ -777,10 +637,6 @@
                           (cli/execute context "query" ["stats" "--format" "json"])))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive integer"
                           (cli/execute context "query" ["find-symbol" "x" "--limit" "0"])))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"edn or compact"
-                          (cli/execute context "query" ["stats" "--format" "json"])))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive integer"
-                          (cli/execute context "query" ["find-symbol" "x" "--limit" "0"])))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not accept --limit"
                           (cli/execute context "query" ["stats" "--limit" "5"])))))
 
@@ -798,10 +654,10 @@
               "llm-context-outline-cli-"
               (make-array java.nio.file.attribute.FileAttribute 0))
         context (assoc (project/context (str root))
-                       :options {:quiet? true :local? true})
+                       :options {:quiet? true})
         sent (atom [])]
-    (with-redefs [service-client/request
-                  (fn [_ payload]
+    (with-redefs [global-client/request!
+                  (fn [_ payload _]
                     (swap! sent conj payload)
                     (case (:subcommand payload)
                       ("outline" "file-symbols")

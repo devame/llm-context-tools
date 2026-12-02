@@ -10,21 +10,13 @@
             [llm-context.global.paths :as global-paths]
             [llm-context.global.repo :as global-repo]
             [llm-context.global.semantic-pool :as semantic-pool]
-            [llm-context.graph.read :as graph-read]
-            [llm-context.health :as health]
             [llm-context.intent.router :as intent-router]
-            [llm-context.model.schema :as schema]
             [llm-context.parser.jtreesitter :as jtreesitter]
             [llm-context.parser.provider :as parser]
             [llm-context.semantic.artifacts :as artifacts]
             [llm-context.semantic.reconcile :as semantic-reconcile]
             [llm-context.semantic.runtime :as semantic-runtime]
-            [llm-context.semantic.state :as semantic-state]
-            [llm-context.service.client :as service-client]
-            [llm-context.service.contract :as service-contract]
-            [llm-context.service.progress :as analysis-progress]
-            [llm-context.storage :as storage]
-            [llm-context.store :as store])
+            [llm-context.storage :as storage])
   (:import [java.nio.file Files Path]))
 
 (def minimum-java-feature
@@ -36,16 +28,6 @@
    (let [parts (str/split (str version) #"\.")
          major (if (= "1" (first parts)) (second parts) (first parts))]
      (Long/parseLong (re-find #"\d+" major)))))
-
-(defn- effective-mode [project config]
-  (let [opts (:options project)
-        env (some-> (System/getenv "LLM_CONTEXT_MODE") str/trim str/lower-case)]
-    (cond
-      (:local? opts) :local
-      (:global? opts) :global
-      (= "local" env) :local
-      (= "global" env) :global
-      :else (get-in config [:service :mode] :global))))
 
 (defn- verify-model-check
   [check-key enabled? disabled-detail model-path revision verification]
@@ -210,239 +192,6 @@
      :advisory-enabled? advisory-enabled?
      :router-model-ok? router-model-ok?}))
 
-(defn- check-local
-  "Return structured runtime checks for project-local mode."
-  [project config {:keys [verify-checksums?]}]
-  (let [{:keys [prefix-checks provider-checks lateon-enabled? executable
-                onnx-path model-ok? router-enabled? reranker-enabled?
-                advisory-enabled? router-model-ok?]}
-        (common-runtime-checks
-         project config
-         {:verify-checksums? verify-checksums?
-          :storage-project project
-          :storage-config config
-          :grammar-project project})
-        graph-state (atom nil)
-        semantic-summary (atom nil)
-        datalevin-check (try
-                          (store/with-store [graph project config]
-                            (graph-read/any-entity? (store/database graph))
-                            (reset! graph-state (store/graph-state graph))
-                            (when (= :ready @graph-state)
-                              (reset! semantic-summary
-                                      (semantic-state/semantic-summary
-                                       graph semantic-reconcile/provider
-                                       (System/currentTimeMillis)))))
-                          {:check :datalevin :required? true :ok? true
-                           :detail (str (.resolve ^Path (:root project)
-                                                 (get-in config [:store :path])))}
-                          (catch Throwable error
-                            {:check :datalevin :required? true :ok? false
-                             :detail (.getMessage error)}))
-        graph-format-check
-        {:check :graph-format
-         :required? true
-         :ok? (not= :incompatible @graph-state)
-         :detail
-         (case @graph-state
-           :ready (str "format " schema/graph-format-version)
-           :empty (str "uninitialized; analyze --full creates format "
-                       schema/graph-format-version)
-           :incompatible
-           (str "incompatible; run llm-context analyze --full for format "
-                schema/graph-format-version)
-           "unavailable")}
-        descriptor (service-client/descriptor project)
-        service-present? (or (some? descriptor)
-                             (service-client/available? project))
-        service-compatibility (if descriptor
-                                (service-contract/compatibility descriptor)
-                                (if service-present? :compatible :absent))
-        service-response
-        (when service-present?
-          (or (service-client/request project {:op :semantic-status})
-              {:ok false :type :service/unreachable
-               :error "stale service descriptor was reclaimed"}))
-        live-status (when (:ok service-response) (:value service-response))
-        service-runtime (:runtime live-status)
-        operational-health
-        (or (:health live-status)
-            (when live-status
-              (health/semantic-health
-               (assoc live-status
-                      :analysis-progress (analysis-progress/read-state project))
-               (System/currentTimeMillis))))
-        local-status @semantic-summary
-        status (or live-status local-status)
-        desired (long (or (:desired status) 0))
-        operationally-required? (and lateon-enabled?
-                                      (or service-present?
-                                          (and (= :ready @graph-state)
-                                               (pos? desired))))
-        service-version-check
-        {:check :service-version
-         :required? (boolean service-present?)
-         :ok? (or (not service-present?)
-                  (= :compatible service-compatibility))
-         :detail (if service-present?
-                   (str (name service-compatibility) "; CLI "
-                        (:application-version
-                         (service-contract/runtime-identity))
-                        ", service "
-                        (or (:application-version descriptor) "unknown")
-                        ", protocol "
-                        (or (:protocol-version descriptor) "unknown"))
-                   "no resident service descriptor")}
-        analysis-state (analysis-progress/read-state project)
-        analysis-check
-        {:check :analysis-state
-         :required? true
-         :ok? (not (contains? #{:failed :interrupted :unreadable}
-                               (:state analysis-state)))
-         :detail (str (name (:state analysis-state))
-                      (when-let [error (:last-error analysis-state)]
-                        (str ": " error)))}
-        runtime-probe
-        (when (and lateon-enabled? (not service-present?) executable onnx-path
-                   model-ok?)
-          (let [runtime (atom nil)]
-            (try
-              (let [started (semantic-runtime/start! project config)]
-                (reset! runtime started)
-                {:ok? (= :ready (:status started))
-                 :runtime started})
-              (catch Throwable error
-                {:ok? false :error error})
-              (finally
-                (when @runtime
-                  (semantic-runtime/stop! @runtime))))))
-        execution-runtime (or service-runtime (:runtime runtime-probe))
-        execution-check
-        {:check :semantic-execution
-         :required? lateon-enabled?
-         :warning? (boolean (:recovery execution-runtime))
-         :ok? (or (not lateon-enabled?)
-                  (and (= :ready (:status execution-runtime))
-                       (nil? (:recovery execution-runtime))))
-         :detail
-         (cond
-           (not lateon-enabled?) "provider disabled"
-           (:error runtime-probe) (.getMessage ^Throwable (:error runtime-probe))
-           (nil? execution-runtime)
-           "not probed because an enabled provider prerequisite failed"
-           (:recovery execution-runtime)
-           (str "ready after automatic "
-                (name (get-in execution-runtime [:recovery :kind]))
-                " recovery; using "
-                (accelerator/describe (:inference execution-runtime)))
-           :else
-           (str (name (or (:status execution-runtime) :unknown))
-                (when-let [detail (:detail execution-runtime)]
-                  (str ": " detail))))}
-        advisory-probe
-        (when (and advisory-enabled? (not service-present?) router-model-ok?)
-          (let [runtime (atom nil)]
-            (try
-              (let [started (intent-router/start! project config)]
-                (reset! runtime started)
-                {:ok? (= :ready (:status started)) :runtime started})
-              (catch Throwable error {:ok? false :error error})
-              (finally
-                (when @runtime (intent-router/stop! @runtime))))))
-        advisory-runtime (:runtime advisory-probe)
-        advisory-check
-        {:check :advisory-execution
-         :required? (boolean advisory-enabled?)
-         :warning? (boolean (:recovery advisory-runtime))
-         :ok? (or (not advisory-enabled?)
-                  (if service-present?
-                    (and (or (not router-enabled?)
-                             (= :ready (:query-router-status service-runtime)))
-                         (or (not reranker-enabled?)
-                             (= :ready
-                                (:candidate-reranker-status service-runtime)))
-                         (nil? (:query-router-recovery service-runtime)))
-                    (and (= :ready (:status advisory-runtime))
-                         (nil? (:recovery advisory-runtime)))))
-         :detail
-         (cond
-           (not advisory-enabled?) "router and reranker disabled"
-           (:error advisory-probe)
-           (.getMessage ^Throwable (:error advisory-probe))
-           service-present?
-           (str "router "
-                (name (or (:query-router-status service-runtime) :unknown))
-                "; reranker "
-                (name (or (:candidate-reranker-status service-runtime)
-                          :unknown)))
-           (:recovery advisory-runtime)
-           "ready after automatic CUDA-to-CPU recovery"
-           advisory-runtime (name (:status advisory-runtime))
-           :else "not probed because a model prerequisite failed")}
-        queue-failed (long (or (:failed status) 0))
-        queue-dirty (long (or (:dirty status) 0))
-        queue-check
-        {:check :semantic-queue
-         :required? operationally-required?
-         :warning? (or (pos? queue-failed) (pos? queue-dirty))
-         :ok? (or (not operationally-required?)
-                  (and (zero? queue-failed) (zero? queue-dirty)))
-         :detail (if status
-                   (format "%d indexed, %d pending, %d leased, %d failed, %d dirty"
-                           (long (or (:indexed status) 0))
-                           (long (or (:pending status) 0))
-                           (long (or (:leased status) 0))
-                           queue-failed queue-dirty)
-                   "semantic status unavailable")}
-        health-check
-        {:check :runtime-health
-         :required? operationally-required?
-         :warning? (boolean (and operational-health
-                                  (health/unhealthy? operational-health)))
-         :ok? (or (not operationally-required?)
-                  (and operational-health
-                       (not (health/unhealthy? operational-health))))
-         :detail (if operational-health
-                   (str (name (:state operational-health)) ": "
-                        (:summary operational-health))
-                   "no live operational health snapshot")}
-        service-check
-        {:check :project-service
-         :required? operationally-required?
-         :warning? (boolean
-                    (or (and service-response (not (:ok service-response)))
-                        (:runtime-diagnostic service-runtime)))
-         :ok? (or (not operationally-required?)
-                  (and (:ok service-response)
-                       (= :compatible service-compatibility)
-                       (= :ready (:status service-runtime))
-                       (not= :failed (:worker-status service-runtime))))
-         :detail
-         (cond
-           (not service-present?) "not running"
-           (not (:ok service-response))
-           (str (name (or (:type service-response) :unavailable)) ": "
-                (:error service-response))
-           :else
-           (str "running; runtime "
-                (name (or (:status service-runtime) :unknown))
-                (when-let [detail (:detail service-runtime)]
-                  (str ": " detail))
-                "; worker "
-                (name (or (:worker-status service-runtime) :unknown))
-                (when-let [detail (:worker-detail service-runtime)]
-                  (str ": " detail))
-                "; watcher "
-                (name (or (:watcher-status service-runtime) :unknown))
-                (when-let [diagnostic (:runtime-diagnostic service-runtime)]
-                  (str "; warning: " (:detail diagnostic)
-                       "; action: " (:action diagnostic)))))}]
-    (vec (concat prefix-checks
-                 [datalevin-check graph-format-check]
-                 provider-checks
-                 [analysis-check service-version-check execution-check
-                  advisory-check service-check queue-check health-check]))))
-
 (defn- check-global
   "Return structured runtime checks for global multi-worktree daemon mode."
   [project config {:keys [verify-checksums?]}]
@@ -522,9 +271,7 @@
   ([project config]
    (check project config {}))
   ([project config opts]
-   (if (= :local (effective-mode project config))
-     (check-local project config opts)
-     (check-global project config opts))))
+   (check-global project config opts)))
 
 (defn healthy? [checks]
   (every? #(or (not (:required? %)) (:ok? %)) checks))

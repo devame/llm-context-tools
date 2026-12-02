@@ -2,8 +2,8 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
-            [llm-context.semantic-benchmark :as benchmark]
-            [llm-context.service.client :as client]))
+            [llm-context.global.client :as client]
+            [llm-context.semantic-benchmark :as benchmark]))
 
 (def private-result
   {:benchmark/version 4
@@ -69,7 +69,7 @@
          :relevance [(assoc (select-keys symbol
                                          [:qualified-name :platform :file :kind])
                             :grade 3)]}]
-    (with-redefs [client/request
+    (with-redefs [client/request!
                   (fn [_ request]
                     (swap! calls inc)
                     (case (:op request)

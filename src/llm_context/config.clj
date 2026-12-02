@@ -15,7 +15,6 @@
 (def default-resource "llm_context/default-config.edn")
 
 (def ^:private semantic-modes #{:background :disabled})
-(def ^:private service-modes #{:global :local})
 (def ^:private semantic-ingestion-profiles #{:steady :cold :auto})
 
 (defn- non-blank-string? [value]
@@ -165,8 +164,6 @@
          ":store/:storage-sample-interval-ms must be a positive integer"]
         [[:store :free-space-probe-path] optional-non-blank?
          ":store/:free-space-probe-path must be nil or a non-blank path"]
-        [[:service :mode] #(contains? service-modes %)
-         ":service/:mode must be :global or :local"]
         [[:service :repo-id] #(or (nil? %) (valid-repo-id? %))
          ":service/:repo-id must be nil or match [A-Za-z0-9._-]+"]
         [[:global] map? ":global must be a map"]
@@ -180,11 +177,6 @@
          ":global/:keep-bases must be a positive integer"]
         [[:global :gc-interval-ms] pos-int?
          ":global/:gc-interval-ms must be a positive integer"]
-        [[:service :watch] boolean? ":service/:watch must be true or false"]
-        [[:service :watch-initial] boolean?
-         ":service/:watch-initial must be true or false"]
-        [[:service :watch-debounce-ms] pos-int?
-         ":service/:watch-debounce-ms must be a positive integer"]
         [[:service :request-threads] pos-int?
          ":service/:request-threads must be a positive integer"]
         [[:service :request-queue-capacity] pos-int?

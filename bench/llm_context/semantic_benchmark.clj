@@ -2,10 +2,10 @@
   "Evaluate a running project's hybrid retrieval against an EDN corpus."
   (:require [clojure.java.io :as io]
             [llm-context.config :as config]
+            [llm-context.global.client :as client]
             [llm-context.project :as project]
             [llm-context.semantic.evaluation :as evaluation]
             [llm-context.semantic.mode :as retrieval-mode]
-            [llm-context.service.client :as client]
             [llm-context.version :as version])
   (:import [java.nio.file Files OpenOption]))
 
@@ -40,9 +40,9 @@
    (let [mode (retrieval-mode/normalize mode)
          search-started (System/nanoTime)
          search-response
-         (client/request project
-                         {:op :query :subcommand "search"
-                          :args [query "--mode" (retrieval-mode/name-of mode)]})
+         (client/request! project
+                          {:op :query :subcommand "search"
+                           :args [query "--mode" (retrieval-mode/name-of mode)]})
          search-ms (elapsed-ms search-started)]
     (when-not (:ok search-response)
       (throw (ex-info (or (:error search-response)
@@ -55,14 +55,14 @@
           context-started (when (= :hybrid mode) (System/nanoTime))
           context-response
           (when (= :hybrid mode)
-            (client/request project
-                            {:op :context
-                             :options {:focus query
-                                       :intent? true
-                                       :format :edn
-                                       :depth context-depth
-                                       :max-tokens context-max-tokens
-                                       :source-preference :auto}}))
+            (client/request! project
+                             {:op :context
+                              :options {:focus query
+                                        :intent? true
+                                        :format :edn
+                                        :depth context-depth
+                                        :max-tokens context-max-tokens
+                                        :source-preference :auto}}))
           context-ms (when context-started (elapsed-ms context-started))
           packet (when (:ok context-response) (:value context-response))
           selected (get-in packet [:focus-resolution :selected])
@@ -295,9 +295,9 @@
           project (project/context project-path)
           corpus (evaluation/read-corpus-data query-path)
           settings (config/load-config project)]
-      (when-not (client/available? project)
+      (when-not (= :ready (:status (client/probe)))
         (throw
-         (ex-info "Start the project service before semantic benchmarking"
+         (ex-info "Start the global daemon before semantic benchmarking"
                   {:exit-code 2})))
       (let [result (benchmark-result project corpus settings mode)]
         (if output
