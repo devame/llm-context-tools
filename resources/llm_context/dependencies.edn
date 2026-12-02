@@ -17,7 +17,7 @@
   :ci-clojure-cli "1.12.5.1664"}
 
  :host-tools
- {:source-build ["clojure" "java" "npm"]
+ {:source-build ["clojure" "java"]
   :native-build ["zig" "curl" "tar" "sha256sum-or-shasum"]
   :release-build ["cargo" "7z" "curl" "tar" "sha256sum"]
   :unix-installer ["java" "curl-or-wget" "awk" "sed" "mktemp"]

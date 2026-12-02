@@ -58,10 +58,7 @@
   (let [version (get-in manifest [:project :version])]
     (doseq [path ["build.clj" "src/llm_context/version.clj"]]
       (require-literal! path (str "\"" version "\"")
-                        "project version"))
-    (doseq [path ["package.json" "package-lock.json"]]
-      (check! (= version (json-string (text path) "version"))
-              (str path " version differs from the dependency manifest")))))
+                        "project version"))))
 
 (defn verify-toolchain! []
   (let [toolchain (:toolchain manifest)
@@ -77,9 +74,10 @@
                  ".github/workflows/release.yml"
                  ".github/actions/llm-context-action/action.yml"]]
       (require-literal! path (str "java-version: \"" ci-java "\"")
-                        "CI Java version")
-      (require-literal! path (str "node-version: \"" node "\"")
-                        "CI Node version"))
+                        "CI Java version"))
+    (require-literal! ".github/actions/llm-context-action/action.yml"
+                      (str "node-version: \"" node "\"")
+                      "CI Node version")
     (doseq [path [".github/workflows/ci.yml" ".github/workflows/release.yml"]]
       (require-literal! path
                         (str "cli: " (:ci-clojure-cli toolchain))
@@ -164,12 +162,6 @@
                       (str "v" (get-in manifest [:github :composite-action-release]))
                       "composite action release")))
 
-(defn verify-npm! []
-  (let [package-json (text "package.json")]
-    (check! (not (re-find #"(?m)^\s*\"(?:dependencies|devDependencies)\"\s*:"
-                          package-json))
-            "package.json unexpectedly declares npm dependencies; update the manifest if this changes")))
-
 (defn verify-removed-mirror! []
   (doseq [path ["README.md" "docs/user-guide.md" "src" "test"]]
     (let [file (io/file root path)]
@@ -188,7 +180,6 @@
   (verify-runtime!)
   (verify-model-hashes!)
   (verify-actions!)
-  (verify-npm!)
   (verify-removed-mirror!)
   (if (seq @errors)
     (do

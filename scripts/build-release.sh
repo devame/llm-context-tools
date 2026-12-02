@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run the repository-local release gates and prepare the Java/npm artifacts
+# Run the repository-local release gates and prepare the distribution artifacts
 # that do not depend on the platform-specific NextPlaid builds.
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -12,8 +12,8 @@ usage() {
 Usage: scripts/build-release.sh
 
 Runs the tests, builds the distribution JAR, verifies the packaged graph,
-smoke-tests the Unix installer, checks the npm package, and writes local
-checksums for the JAR and user guide into dist/.
+smoke-tests the Unix installer, and writes local checksums for the JAR and
+user guide into dist/.
 EOF
 }
 
@@ -29,7 +29,7 @@ require_command() {
   }
 }
 
-for command in clojure java npm; do
+for command in clojure java; do
   require_command "$command"
 done
 
@@ -46,25 +46,6 @@ sha256_file() {
 
 cd "$ROOT_DIR"
 
-# Windows Node/npm can be exposed through WSL PATH, but npm's pack command
-# cannot reliably resolve a WSL UNC working directory. Prefer an explicitly
-# selected Node toolchain, then the repository-local Linux toolchain installed
-# by scripts/install-dependencies.sh, before checking the ambient PATH.
-prepend_tool_dir() {
-  local executable=$1
-  if [[ -n "$executable" && ( -x "$executable" || -f "$executable" ) ]]; then
-    PATH="$(dirname -- "$executable"):$PATH"
-  fi
-}
-
-prepend_tool_dir "${LLM_CONTEXT_NPM_BIN:-}"
-prepend_tool_dir "${LLM_CONTEXT_NODE_BIN:-}"
-LOCAL_NODE_BIN="$ROOT_DIR/.llm-context/toolchain/node/current/bin"
-if [[ -x "$LOCAL_NODE_BIN/node" && -x "$LOCAL_NODE_BIN/npm" ]]; then
-  PATH="$LOCAL_NODE_BIN:$PATH"
-fi
-export PATH
-
 # The local release input is the Linux/WSL parser library. GitHub Actions
 # overlays the ARM Linux, macOS, and Windows variants before its release build.
 test -s resources/lib/x86_64-linux-gnu-tree-sitter-janet.so || {
@@ -74,9 +55,6 @@ test -s resources/lib/x86_64-linux-gnu-tree-sitter-janet.so || {
 
 echo "==> Verifying dependency manifest"
 clojure -M script/verify-dependencies.clj
-
-echo "==> Installing npm dependencies"
-npm ci
 
 echo "==> Running tests"
 clojure -M:test
@@ -90,16 +68,11 @@ scripts/verify-release-quality.sh "$DIST_DIR/llm-context.jar"
 echo "==> Smoke-testing Unix installer"
 test/install-unix.sh
 
-echo "==> Checking npm package contents"
-npm pack --dry-run
-
 if command -v gcc >/dev/null 2>&1; then
   echo "==> Building C fast-path CLI launcher"
   gcc -O2 -Wall -Wextra -o "$DIST_DIR/llm-context-fast" src-c/llm_context_fast.c
 fi
 
-# npm's prepack hook rebuilds dist/, so checksums must be written after the
-# package check rather than before it.
 echo "==> Writing release checksums"
 printf '%s  llm-context.jar\n' "$(sha256_file "$DIST_DIR/llm-context.jar")" \
   >"$DIST_DIR/llm-context.jar.sha256"

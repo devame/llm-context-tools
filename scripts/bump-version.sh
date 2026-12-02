@@ -55,7 +55,7 @@ SOURCE_VERSION=$(sed -n 's/^(def value "\(.*\)")$/\1/p' \
   exit 1
 }
 
-for file in build.clj package.json package-lock.json \
+for file in build.clj \
   resources/llm_context/dependencies.edn src/llm_context/version.clj; do
   OLD_VERSION="$SOURCE_VERSION" NEW_VERSION="$NEW_VERSION" \
     perl -0pi -e '
@@ -69,7 +69,6 @@ done
 OLD_VERSION="$SOURCE_VERSION" NEW_VERSION="$NEW_VERSION" \
   perl -0pi -e '
     s/(LLM_CONTEXT_VERSION=)\Q$ENV{OLD_VERSION}\E/$1$ENV{NEW_VERSION}/g;
-    s/(llm-context-)\Q$ENV{OLD_VERSION}\E(\.tgz)/$1$ENV{NEW_VERSION}$2/g
   ' README.md
 
 TEMP_CHANGELOG=$(mktemp)

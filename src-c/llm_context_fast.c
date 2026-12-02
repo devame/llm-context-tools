@@ -110,7 +110,7 @@ static int equals_ci_n(const char *a, size_t alen, const char *b) {
 }
 
 static int is_fast_path_allowed(int argc, char **argv) {
-    int local_flag = 0;
+    int no_service_flag = 0;
     int help_flag = 0;
     const char *cmd = NULL;
     char **cmd_args = calloc((size_t)(argc > 0 ? argc : 1), sizeof(char *));
@@ -126,8 +126,8 @@ static int is_fast_path_allowed(int argc, char **argv) {
                 return 0;
             }
             i += 2;
-        } else if (strcmp(a, "--local") == 0) {
-            local_flag = 1;
+        } else if (strcmp(a, "--no-service") == 0) {
+            no_service_flag = 1;
             i += 1;
         } else if (strcmp(a, "--global") == 0 || strcmp(a, "--no-autostart") == 0 ||
                    strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) {
@@ -151,7 +151,7 @@ static int is_fast_path_allowed(int argc, char **argv) {
     }
 
     int allowed = 0;
-    if (!local_flag) {
+    if (!no_service_flag) {
         const char *eff_cmd = (help_flag || cmd == NULL) ? "help" : cmd;
         const char *subcmd = (n_cmd > 0) ? cmd_args[0] : NULL;
         if (strcmp(eff_cmd, "help") == 0 || strcmp(eff_cmd, "version") == 0 ||
@@ -700,12 +700,6 @@ int main(int argc, char **argv) {
 
     const char *no_fast = getenv("LLM_CONTEXT_NO_FAST_PATH");
     if (no_fast && strcmp(no_fast, "1") == 0) {
-        fallback_java(argc, argv);
-    }
-
-    size_t mode_len = 0;
-    const char *mode = trimmed_bounds(getenv("LLM_CONTEXT_MODE"), &mode_len);
-    if (mode && equals_ci_n(mode, mode_len, "local")) {
         fallback_java(argc, argv);
     }
 

@@ -32,14 +32,9 @@ source_version=$(sed -n 's/^(def value "\(.*\)")$/\1/p' \
   "$ROOT_DIR/src/llm_context/version.clj")
 build_version=$(sed -n 's/^(def version "\(.*\)")$/\1/p' \
   "$ROOT_DIR/build.clj")
-package_version=$(sed -n 's/^[[:space:]]*"version": "\(.*\)",$/\1/p' \
-  "$ROOT_DIR/package.json" | head -1)
-lock_versions=$(sed -n 's/^[[:space:]]*"version": "\(.*\)",$/\1/p' \
-  "$ROOT_DIR/package-lock.json" | sort -u)
 jar_version=$(run_jar version)
 
-for version in "$source_version" "$build_version" "$package_version" \
-  "$lock_versions" "$jar_version"; do
+for version in "$source_version" "$build_version" "$jar_version"; do
   [[ "$version" == "$EXPECTED_VERSION" ]] || {
     echo "release version mismatch: expected $EXPECTED_VERSION, found $version" >&2
     exit 1

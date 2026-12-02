@@ -16,10 +16,6 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@13.6.1
         with:
           cli: 1.12.5.1664
-      - uses: actions/setup-node@v7.0.0
-        with:
-          node-version: "24"
-          cache: npm
       - name: Build and verify release artifacts
         run: scripts/build-release.sh
 
