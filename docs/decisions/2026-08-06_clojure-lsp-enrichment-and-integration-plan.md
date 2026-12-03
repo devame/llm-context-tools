@@ -296,8 +296,8 @@ reviewable and the current release remains unaffected.
 
 1. Select a pinned Clojure LSP release and record its bundled clj-kondo
    version, Java requirements, platform artifacts, and license.
-2. Run the CLI/API against the three public checkouts already used by the
-   evaluation suite: clojure-lsp, re-frame, and Metabase.
+2. Run the CLI/API against the two public checkouts already used by the
+   evaluation suite: clojure-lsp and re-frame.
 3. Capture only ignored local output: dump/API keys, project/source paths,
    dependency graph shape, external symbols, diagnostics, runtime, wall time,
    RSS, and classpath command behavior.
@@ -447,7 +447,7 @@ optional enrichment.
 > Review: The spike needs stop thresholds for wall time, RSS, output bytes, cache bytes, and repeated source-edit cost.
 
 Record cold and warm wall time, peak RSS, output cardinality, classpath size,
-and incremental invalidation cost for clojure-lsp, re-frame, and Metabase.
+and incremental invalidation cost for clojure-lsp and re-frame.
 These measurements are initially descriptive. Integration is not accepted if
 it causes unbounded external-symbol growth, repeated whole-classpath work on
 ordinary source edits, or memory pressure that threatens the existing
@@ -543,9 +543,9 @@ buffer or incremental unsaved-document support becomes a product requirement.
 > Review: No measured baseline shows that it optimizes anything or supplies a missing product capability.
 > Review: The only valid consequence is to stop implementation pending a replacement ARD grounded in spike evidence.
 
-This ARD does not block `0.11.0`. The current release should finish Metabase
-qualification, public evaluation, and release validation using the existing
-canonical analyzer.
+This ARD does not block `0.11.0`. The current release should finish
+large-repository qualification, public evaluation, and release validation using
+the existing canonical analyzer.
 
 Phase 1–2 should not change graph format or semantic document version. If a
 future phase persists new dependency or external-symbol entities, it must

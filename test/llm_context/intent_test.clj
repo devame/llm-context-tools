@@ -16,8 +16,8 @@
 (deftest repository-names-remain-meaningful-query-terms
   (is (contains? (:query-terms (intent/analyze "where is northwind configured?"))
                  "northwind"))
-  (is (contains? (:query-terms (intent/analyze "where is metabase configured?"))
-                 "metabase")))
+  (is (contains? (:query-terms (intent/analyze "where is acme configured?"))
+                 "acme")))
 
 (deftest advisory-shapes-require-structural-support
   (let [plan (intent/analyze "show the relevant code")
@@ -124,15 +124,15 @@
         candidates
         [{:id "impersonation" :name "set-role-if-supported!"
           :qualified-name
-          "metabase-enterprise.impersonation.driver/set-role-if-supported!"
+          "enterprise-app.impersonation.driver/set-role-if-supported!"
           :file "enterprise/backend/src/impersonation/driver.clj"
           :signature "[driver conn database]"}
          {:id "versions" :name "supported-db-versions"
-          :qualified-name "metabase.app-db.setup/supported-db-versions"
-          :file "src/metabase/app_db/setup.clj"}
+          :qualified-name "app.db.setup/supported-db-versions"
+          :file "src/app/db/setup.clj"}
          {:id "search" :name "supported-db?"
-          :qualified-name "metabase.search.appdb.core/supported-db?"
-          :file "src/metabase/search/appdb/core.clj"}]
+          :qualified-name "app.search.appdb.core/supported-db?"
+          :file "src/app/search/appdb/core.clj"}]
         results (:results (intent/qualify query candidates plan))
         advice (fn [shape]
                  {:provider :mixedbread-32m :status :available

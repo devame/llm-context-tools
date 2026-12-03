@@ -39,9 +39,9 @@ answer. Questions requiring an inventory, ownership claim, or complete process
 must clarify or abstain when the packet lacks the corresponding evidence.
 
 This architecture is repository-neutral. No production extractor, concept,
-alias, source path, symbol name, or ranking rule may mention Metabase or any
-other qualification repository. Metabase remains one regression fixture among
-at least three repositories with different languages or layouts.
+alias, source path, symbol name, or ranking rule may mention any specific
+qualification repository. Any single large project remains one regression
+fixture among at least three repositories with different languages or layouts.
 
 ## Context and problem
 
@@ -333,7 +333,7 @@ aggregate and evidence contracts with synthetic neutral fixtures and at least
 three real repositories. Every feature is ablated against symbol-only
 retrieval.
 
-Metabase's supported-database question is a regression case only. A passing
+The supported-database question is a regression case only. A passing
 result either selects a complete source-backed aggregate for the intended
 meaning or asks which meaning the user intended. It may not define the generic
 extractor, ontology, or ranker.

@@ -4,8 +4,8 @@
 
 (deftest repository-relative-paths-have-deterministic-source-roles
   (testing "common test conventions"
-    (doseq [file ["test/metabase/session/api_test.clj"
-                  "enterprise/backend/test/metabase/api.clj"
+    (doseq [file ["test/app/session/api_test.clj"
+                  "enterprise/backend/test/app/api.clj"
                   "src/widget_test.clj"
                   "src/widget.test.ts"
                   "spec/widget_spec.rb"

@@ -117,7 +117,7 @@ clojure -M:public-semantic-evaluation /path/to/checkouts
 
 The runner validates commits, corpus selectors, full semantic coverage,
 loopback runtime ownership, and ignored output state before evaluating
-clojure-lsp, re-frame, and Metabase. It reports descriptive aggregate and
+clojure-lsp and re-frame. It reports descriptive aggregate and
 slice metrics across FTS-only, LateOn-only, and hybrid modes; it is not a
 release gate.
 

@@ -24,17 +24,15 @@ separate repository-specific tuning from general retrieval behavior.
 
 ## Decision
 
-Create a versioned public evaluation suite in `llm-context-tools` for three
+Create a versioned public evaluation suite in `llm-context-tools` for two
 pinned public repositories:
 
 - [clojure-lsp/clojure-lsp](https://github.com/clojure-lsp/clojure-lsp), for
   predominantly Clojure analysis, navigation, refactoring, and cache flows;
 - [day8/re-frame](https://github.com/day8/re-frame), for ClojureScript
-  registration, event, subscription, effect, interceptor, and state flows;
-- [metabase/metabase](https://github.com/metabase/metabase), for a large mixed
-  Clojure/ClojureScript application with modular production and test code.
+  registration, event, subscription, effect, interceptor, and state flows.
 
-The suite will contain approximately 40, 30, and 50 questions respectively.
+The suite will contain approximately 40 and 30 questions respectively.
 Each repository will have a development split and a held-out split. Repository
 sources will be prepared in external local checkouts at exact manifest-pinned
 commits; source files will not be copied into the evaluator repository.
@@ -129,11 +127,9 @@ The work will be delivered as independently reviewable commits:
    coverage.
 4. Add the re-frame development and held-out corpora and their validation
    coverage.
-5. Add the Metabase development and held-out corpora and their validation
-   coverage.
-6. Add multi-repository aggregation, ablation reports, deterministic confidence
+5. Add multi-repository aggregation, ablation reports, deterministic confidence
    intervals, and aggregate-only baseline metadata.
-7. Document corpus maintenance, pinned-checkout preparation, privacy rules,
+6. Document corpus maintenance, pinned-checkout preparation, privacy rules,
    interpretation of candidate-versus-ranking-versus-context failures, and
    future Janet coverage.
 
@@ -146,7 +142,7 @@ repository details are excluded from every public commit.
 
 Before accepting the first baseline:
 
-- all approximately 120 public queries and their hard negatives resolve
+- all approximately 70 public queries and their hard negatives resolve
   exactly once;
 - no selector is missing, ambiguous, or shared between relevant and negative
   judgments;

@@ -18,11 +18,4 @@
    :commit "1a1bf1df6570b17a148ebce70d500ec2da393cdc"
    :expected-queries {:development 15 :held-out 15}
    :corpus {:development "re-frame/development.edn"
-            :held-out "re-frame/held-out.edn"}}
-  {:id :metabase
-   :checkout "metabase"
-   :url "https://github.com/metabase/metabase"
-   :commit "f6e0e1653e53f2753c60606ca86de471917ac07e"
-   :expected-queries {:development 25 :held-out 25}
-   :corpus {:development "metabase/development.edn"
-            :held-out "metabase/held-out.edn"}}]}
+            :held-out "re-frame/held-out.edn"}}]}

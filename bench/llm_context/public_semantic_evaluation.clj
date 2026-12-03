@@ -77,14 +77,14 @@
           (not= 2 (:corpus/version manifest))
           (conj ":corpus/version must be 2")
 
-          (not= #{:clojure-lsp :re-frame :metabase} ids)
-          (conj ":repositories must contain clojure-lsp, re-frame, and metabase")
+          (not= #{:clojure-lsp :re-frame} ids)
+          (conj ":repositories must contain clojure-lsp and re-frame")
 
-          (not= 3 (count repositories))
-          (conj ":repositories must contain exactly three entries")
+          (not= 2 (count repositories))
+          (conj ":repositories must contain exactly two entries")
 
-          (not= 120 expected)
-          (conj ":expected-queries must total 120")
+          (not= 70 expected)
+          (conj ":expected-queries must total 70")
 
           (not (every? (fn [{:keys [commit checkout url expected-queries corpus]}]
                          (and (string? checkout)

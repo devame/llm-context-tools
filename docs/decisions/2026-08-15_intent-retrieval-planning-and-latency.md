@@ -17,7 +17,7 @@ questions. It is structurally unable to answer set-shaped questions such as
 "what modules expose HTTP endpoints?" or broad workflow questions whose
 evidence is distributed across several files.
 
-The complete Metabase evaluation index illustrates four independent failure
+Large multi-module evaluation indexes illustrate four independent failure
 modes:
 
 1. A reasoning query can describe a set while the retrieval contract selects
@@ -67,8 +67,8 @@ Analyze every natural-language context request into an inspectable plan:
 ```
 
 The analyzer is repository-neutral. It uses question grammar, common software
-vocabulary, and explicit caller overrides; it never names Metabase paths or
-symbols.
+vocabulary, and explicit caller overrides; it never names repository-specific
+paths or symbols.
 
 - `:lookup` selects one seed.
 - `:set` selects several diverse qualifying seeds.
@@ -355,9 +355,9 @@ The corpus must include:
 - negative and adversarial lexical overlap;
 - timeout and unavailable-provider behavior.
 
-Metabase is one qualification repository, not a source of hard-coded rules.
-At least two smaller repositories with different layouts must exercise the same
-planner and reranker behavior.
+A large qualification repository is a test input, not a source of hard-coded
+rules. At least two smaller repositories with different layouts must exercise
+the same planner and reranker behavior.
 
 ## Compatibility and rollout
 
@@ -398,8 +398,8 @@ unqualified model dependency:
 - **Only increase the timeout:** improves availability but not relevance.
 - **Only fine-tune a model:** cannot fix absent candidates, missing structural
   facts, or a single-root contract.
-- **Metabase-specific route heuristics:** would improve one demo while weakening
-  the product architecture.
+- **Repository-specific route heuristics:** would improve one demo while
+  weakening the product architecture.
 - **Replace exact graph traversal with LLM exploration:** loses deterministic
   provenance and bounded behavior.
 

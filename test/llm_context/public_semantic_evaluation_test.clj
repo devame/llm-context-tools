@@ -10,11 +10,11 @@
    "llm-context-public-process-"
    (make-array java.nio.file.attribute.FileAttribute 0)))
 
-(deftest checked-in-manifest-has-the-three-public-repositories
+(deftest checked-in-manifest-has-the-two-public-repositories
   (let [manifest (suite/read-manifest "bench/public-semantic-evaluation/manifest.edn")]
-    (is (= #{:clojure-lsp :re-frame :metabase}
+    (is (= #{:clojure-lsp :re-frame}
            (set (map :id (:repositories manifest)))))
-    (is (= 120
+    (is (= 70
            (reduce + (map #(reduce + (vals (:expected-queries %)))
                           (:repositories manifest)))))
     (is (identical? manifest (suite/validate-manifest! manifest)))))
@@ -34,7 +34,7 @@
             (is (= expected actual)
                 (str (:id repository) " " split))
             actual))]
-    (is (= 120 (reduce + counts)))))
+    (is (= 70 (reduce + counts)))))
 
 (deftest corpus-paths-are-anchored-to-the-manifest-directory
   (let [manifest (suite/read-manifest

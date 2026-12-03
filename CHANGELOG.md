@@ -122,7 +122,7 @@
 ## 0.11.0
 
 - Added a pinned public cross-repository semantic evaluation suite for
-  clojure-lsp, re-frame, and Metabase, with development and held-out corpora,
+  clojure-lsp and re-frame, with development and held-out corpora,
   hard negatives, deterministic repeats, bootstrap confidence intervals, and
   aggregate-only output.
 - Added explicit `fts-only`, `lateon-only`, and `hybrid` retrieval modes with

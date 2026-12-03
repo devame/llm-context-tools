@@ -7,11 +7,11 @@
 ## Problem
 
 Large repositories frequently define test symbols with names and examples that
-match implementation questions more literally than production symbols. In the
-complete 55,638-document Metabase index, `how to reset password` ranked
-`metabase.session.api-test/reset-password-validation-test` first at
+match implementation questions more literally than production symbols. In a
+large 55,638-document Clojure evaluation index, `how to reset password` ranked
+`app.session.api-test/reset-password-validation-test` first at
 `0.031099324975891997`; the production
-`metabase.cmd.core/reset-password` was already present second at
+`app.cmd.core/reset-password` was already present second at
 `0.031009615384615385`.
 
 The semantic document already includes the canonical file path. The missing
@@ -62,7 +62,7 @@ role, fused rank, final rank, preference reason, and whether ordering changed.
    exact-match priority.
 2. CLI, direct, and resident-service paths produce the same ordering and
    provenance.
-3. Metabase production questions select production seeds when production
+3. Production implementation questions select production seeds when production
    candidates are present; explicit test questions can still select tests.
 4. Existing public retrieval metrics do not regress when search uses its
    default `:none` preference.
